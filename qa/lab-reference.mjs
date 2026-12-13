@@ -28,6 +28,7 @@ for(const [file,want] of Object.entries({
     const point=(line,code)=>{lines[line-1]=code+';'+lines[line-1];};
     // Separate the previous settlement's published multipliers from the
     // current payroll. Read-only observations, taken before today's tick.
+    point(92859,'if(window.qaDay)(window.qaDay.happiness??=[]).push([ci,housingCostAt488(ci,b),opportunityAccessAt491(ci).all,...happyParts.map(p=>p.val)])');
     point(92859,'if(window.qaDay&&!window.qaDay.dwelling)window.qaDay.dwelling=[ci,...happyParts.map(p=>p.val)]');
     point(92912,'if(window.qaDay&&window.qaDay.dwelling)window.qaDay.collected=tiles[window.qaDay.dwelling[0]].bld.h');
     point(103340,'if(window.qaDay)(window.qaDay.odCosts??=[]).push([q.purpose,q.o.key,q.d.key,trips,pair.walkCost,pair.carCost,pair.roadLoad,pair.parkingPressure,walkTake])');
@@ -39,7 +40,8 @@ for(const [file,want] of Object.entries({
     for(const [line,key] of [[93393,'beforeFire'],[93412,'beforeSpread'],[93425,'beforeBurn'],[93445,'beforeCrime'],[93473,'beforeSick'],[93491,'beforeDeath']]){
       point(line,'if(window.qaDay)window.qaDay.'+key+'=window.qaCount()');
     }
-    point(93675,'if(window.qaDay)Object.assign(window.qaDay,{income,upkeep,taxR,taxC,taxI,money,goodsMul284,commerceSalesMul481,industrialMarketMul481,indSupplyMul,steelTaxMul,fuelTaxMul,civicMul})');
+    point(93606,'if(window.qaDay&&b?.k===1)(window.qaDay.taxable??=[]).push([i,b.lv,b.we,LAND[i],residentPopulation488(i,b)])');
+    point(93675,'if(window.qaDay)Object.assign(window.qaDay,{purchasingPowerNow481,retailPressure481,income,upkeep,taxR,taxC,taxI,money,goodsMul284,commerceSalesMul481,industrialMarketMul481,indSupplyMul,steelTaxMul,fuelTaxMul,civicMul})');
     const html=lines.join('\n');
     if(html.split(mark).length!==2)throw Error('Unexpected QA export point');
     // Wrap only the isolated test world's random stream. Read the count,
@@ -47,6 +49,11 @@ for(const [file,want] of Object.entries({
     data=html.replace(mark,mark+`details:(i)=>({mood:tiles[i].bld?.h,commute:commutePenalty[i],land:LAND[i],cost:tiles[i].bld?.k===1?housingCostAt488(i,tiles[i].bld):0,fire:tiles[i].bld?.fire||0,crime:tiles[i].bld?.crime||0,sick:tiles[i].bld?.sick||0,leak:leakDays[i]||0,ill:tiles[i].bld?.sickDays||0,access:spatialLaborRoot491.get(i),op:opportunityAccessAt491(i),firm:enterpriseRootInfo489(i)}),
       ledger:()=>({night:nightCity487.happinessDelta,nightEvidence:nightCity487,purchase:economy481?.consumption?.purchasingPower,cash:money,grid:power471.periods,operating:power471.operatingCost,housing:housingSnapshot488(),market:economy482,trade:logistics485}),
       priorFinance:()=>({
+        mobility:mobility509.ready?mobility509.city:null,
+        growth:mobilityGrowthModifier509(),
+        intermediaries:balance510.intermediaries, households:balance510.households, accounts:balance510.firms,
+        context:[innovation507.city,gpn508.city],
+        survey:[social505,capability506,innovation507,gpn508,mobility509].map(k=>k.districts||[]),
         city:balance510.ready?balance510.city:null,
         districts:(mobility509.districts||[]).map(q=>({key:q.key,n:q.pop,share:q.newcomerShare,integration:q.integration,flows:[q.arrivals,q.departures]})),
         homes:(social505.districts||[]).map(q=>[q.key,q.pop,q.housing.cost,q.housing.displacementRisk,q.stocks.bonding]),

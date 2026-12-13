@@ -145,8 +145,17 @@ impl Plot<'_> {
         let left = (x - 2 * u, y - u - 9);
         let right = (x + 2 * v, y - v - 9);
         let top = (self.x - u + v, self.y - 17);
-        let deck = if self.snow { SNOW } else { mix(c, IVORY, 58) };
+        let deck = if self.snow { SNOW } else { mix(c, IVORY, 79) };
         self.p.poly(&[left, top, right, (x, y - 9)], deck);
+        if !self.snow {
+            // Rolled ribs run across the lid, perpendicular to the long side.
+            let axis = if u > v { 1 } else { -1 };
+            for k in (-7..8).step_by(3) {
+                let (a, b) = (self.x + axis * k, self.y - 9 + k / 2);
+                self.p
+                    .line(a - axis * 4, b + 2, a + axis * 4, b - 2, mix(c, IVORY, 54));
+            }
+        }
         self.p.line(left.0, left.1, top.0, top.1, INK);
         self.p.line(top.0, top.1, right.0, right.1, INK);
         for (dir, width, base) in [(-1, 2 * u, c), (1, 2 * v, mix(c, INK, 84))] {
@@ -280,6 +289,14 @@ impl Plot<'_> {
             }
             p.line(a, b - 14, x - sign * 5, z + 8, 0x782721);
             p.line(a, b - 15, x - sign * 5, z + 7, 0xde4d39);
+            p.line(a + 1, b - 14, x - sign * 5 + 1, z + 8, 0x762827);
+            // Saddle supports and a row of bright inspection steps.
+            for k in 0..4 {
+                let px = a - sign * (k + 1);
+                let py = b - 9 - 6 * k;
+                p.line(px - 2, py, px + 1, py - 1, 0xd36b50);
+            }
+            p.line(a - 2, b - 4, a + 2, b - 4, 0xe6b759);
             p.line(x + 5 * sign, z - 25, x + sign * 5, z + 7, INK);
             p.line(x + 6 * sign, z - 25, x + sign * 6, z + 7, 0xcc3e30);
         }
@@ -298,6 +315,19 @@ impl Plot<'_> {
                 z + 10 + j,
                 if j == 3 || j == -3 { INK } else { 0xc43b26 },
             );
+            // The upper transverse girder connects the leg heads to the
+            // machinery deck. The central beam remains visible behind it.
+            p.line(
+                x - 11,
+                z + j,
+                x + 11,
+                z + 11 + j,
+                match j {
+                    -3 | 3 => INK,
+                    -2 => 0xee7853,
+                    _ => 0xa42b23,
+                },
+            );
         }
         for j in [-7, 6] {
             p.line(x + j, z - 25, x + 34 * d, z - 15, INK);
@@ -315,12 +345,23 @@ impl Plot<'_> {
                 if i % 9 == 0 { IVORY } else { 0xad392e },
             );
             p.pixel(a, b - 2, 0xe57049);
+            if i % 7 == 0 {
+                p.line(a, b - 3, a, b - 5, 0x7d312b);
+            }
         }
-        p.rect(x - 7, z - 27, 15, 5, 0xca3e2f);
+        // A projecting maintenance beam supports the cable sheaves.
+        for i in 0..=14 {
+            let a = x + d * i;
+            let b = z - 25 - i / 2;
+            p.rect(a, b - 3, 1, 6, INK);
+            p.rect(a, b - 2, 1, 4, 0xb33927);
+            p.pixel(a, b - 2, 0xea7854);
+        }
+        p.line(x + 13 * d, z - 31, x + 34 * d, z - 16, INK);
         p.rect(x - 5, z - 30, 11, 9, INK);
         p.rect(x - 4, z - 29, 9, 7, 0xb33625);
         p.rect(x - 3, z - 28, 5, 3, 0xcc5933);
-        let (a, b) = (x - 16 * d, z + 8);
+        let (a, b) = (x - 15 * d, z + 10);
         p.poly(
             &[
                 (a - 9, b - 7),
@@ -355,7 +396,23 @@ impl Plot<'_> {
             &[(a + 8, b - 7), (a, b - 3), (a, b + 6), (a + 8, b + 2)],
             0xadafa7,
         );
-        for j in -6i32..=6 {
+        // Wrap an ivory operator's cab around the outboard platform.
+        for j in -10i32..=10 {
+            let sill = b + 7 - j.abs() / 2;
+            let roof = b - 5 - j.abs() / 2;
+            p.rect(
+                a + j,
+                roof,
+                1,
+                sill - roof + 1,
+                if j < 0 { 0xf6f3e9 } else { 0xb9b9b0 },
+            );
+            p.pixel(a + j, roof, if j < 0 { IVORY } else { 0xd2cfc1 });
+            p.pixel(a + j, sill, INK);
+            p.rect(a + j, sill - 3, 1, 3, 0xb43a2a);
+            p.pixel(a + j, sill - 3, 0xee6755);
+        }
+        for j in -7i32..=7 {
             let y = b - j.abs() / 2;
             p.rect(
                 a + j,
@@ -372,7 +429,7 @@ impl Plot<'_> {
                     0x445566
                 },
             );
-            p.pixel(a + j, y + 5, 0xae4136);
+            p.pixel(a + j, y + 2, if j < 0 { 0xfdf9ec } else { 0xbdbcb8 });
         }
         let hook = x + 26 * d;
         let reach = z + 3 + (self.t % 40).abs_diff(20) as i32 / 3;
@@ -541,7 +598,7 @@ impl Plot<'_> {
         for i in 0..columns {
             for j in 0..rows {
                 let a = 22 * i - (columns - 1) * 11;
-                let b = 14 * j - (rows - 1) * 7 + if port { 9 } else { 16 };
+                let b = 14 * j - (rows - 1) * 7 + if port { 8 } else { 15 };
                 if a.abs() + 11 > r || b.abs() + 6 > r {
                     continue;
                 }
@@ -559,12 +616,14 @@ impl Plot<'_> {
                 .wrapping_add((i * 113 + j * 19 + 3) as u32)
                 .wrapping_mul(0x97dc153b);
             let height = if port {
-                2 + u32::from(hash % 3 == 2)
+                2 + u32::from(hash % 3 == 2) + u32::from(n >= 4 && j == rows - 2)
             } else {
                 2 + u32::from(hash % 3 == 1)
             };
             for k in 0..height {
-                let c = if !port && k + 1 == height && (i + j) % 3 != 0 {
+                let c = if port && n >= 4 && k + 1 == height && j >= rows - 2 {
+                    [0x48848a, 0x376f63, 0xd5d6d3, 0xe0ddcb, 0xb06134][(i + 2 * j) as usize % 5]
+                } else if !port && k + 1 == height && (i + j) % 3 != 0 {
                     [0xab4531, 0x376d63, 0xad5241, 0xd6a543, 0x486e90][((j + 2 * i) as usize) % 5]
                 } else {
                     colors[((hash >> 8) as usize + 5 * k as usize) % colors.len()]
@@ -582,15 +641,16 @@ impl Plot<'_> {
             let berth = if n == 1 { -2 } else { -r / 3 - 6 };
             for j in 0..count {
                 let stride = (r / 3).min(25);
-                self.at((2 * j + 1 - count) * stride, berth, 0)
+                let inset = if n >= 4 { 7 } else { 0 };
+                self.at((2 * j + 1 - count) * stride - inset, berth - inset, 0)
                     .gantry(if n == 1 {
                         47
                     } else {
-                        59 + n * 5 + if j == 0 { 10 } else { 0 }
+                        54 + n * 5 + if j == 0 { 15 } else { 0 }
                     });
             }
             if n >= 3 {
-                self.at(r - 14, -r + 21, 0).house(11, 12, 27, White, Flat);
+                self.at(r - 14, -r + 16, 0).house(10, 10, 29, White, Flat);
                 self.at(-r + 21, r / 3, 0).delivery_truck(0xb44432);
             }
         }
@@ -603,6 +663,9 @@ impl Plot<'_> {
                 }
             }
             for j in (-r + 16..r - 13).step_by(34) {
+                if port && n >= 4 && j > 0 {
+                    continue;
+                }
                 if n >= 4 && j.abs() <= 15 {
                     continue;
                 }
@@ -613,8 +676,50 @@ impl Plot<'_> {
                         0xe1e2da
                     });
             }
-            self.at(r - 13, r - 14, 0)
-                .house(10, 11, if port { 12 } else { 17 }, White, Flat);
+            if port && n >= 4 {
+                // Gate canopy and the lane between the dispatch office and
+                // security hut. Line up compact cars nose-in with the kerb.
+                let mut gate = self.at(-r + 21, r - 14, 0);
+                for u in [-13, 13] {
+                    let (x, y) = gate.point(u, 0, 0);
+                    gate.p.rect(x - 1, y - 19, 3, 20, INK);
+                    gate.p.rect(x, y - 18, 1, 18, 0xcf5040);
+                }
+                gate.at(0, 0, 18).house(16, 7, 3, White, Flat);
+                for (j, paint) in [0x853834, 0xc8cac4, 0x354b64, 0xaea780]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let u = 8 + 10 * j as i32;
+                    let (a, b) = self.point(u - 5, r - 6, 0);
+                    let (c, d) = self.point(u - 5, r - 22, 0);
+                    self.p.line(a, b, c, d, 0xd6d2ba);
+                    let (x, y) = self.point(u, r - 13, 0);
+                    let axis = if self.turn & 1 == 0 { 1 } else { -1 };
+                    for k in -5i32..=5 {
+                        let left = x + axis * k;
+                        let row = y - k / 2;
+                        self.p.rect(left, row - 5, 1, 7, INK);
+                        self.p.rect(left, row - 5, 1, 5, paint);
+                        if k.abs() <= 3 {
+                            self.p.rect(
+                                left,
+                                row - 7,
+                                1,
+                                3,
+                                if k.abs() == 3 {
+                                    0x83a1b6
+                                } else {
+                                    mix(paint, IVORY, 79)
+                                },
+                            );
+                        }
+                    }
+                }
+                self.at(r - 19, r - 15, 0).house(15, 11, 12, White, Flat);
+            } else {
+                self.at(r - 13, r - 14, 0).house(10, 11, 17, White, Flat);
+            }
             if n > 2 {
                 for i in (-r + 18..r - 17).step_by(11) {
                     let (x, y) = self.point(r - 8, i, 0);
@@ -628,7 +733,7 @@ impl Plot<'_> {
                 }
                 self.at(r - 13, 8, 0).house(9, 13, 11, Steel, Flat);
                 if port {
-                    let mut office = self.at(-r / 5, r - 13, 0);
+                    let mut office = self.at(-r / 5, r - 16, 0);
                     office.house(14, 10, 24, White, Flat);
                     // A red band and small illuminated clerestory windows draw
                     // attention to the port office among the articulated lorries.
@@ -642,12 +747,19 @@ impl Plot<'_> {
                         for i in 1..width {
                             let x = office.x + u - v + side * i;
                             let y = office.y + (u + v) / 2 - i / 2;
+                            office.p.rect(
+                                x,
+                                y - 23,
+                                1,
+                                22,
+                                if side < 0 { 0xdfded6 } else { 0xadaba1 },
+                            );
                             office
                                 .p
                                 .pixel(x, y - 22, if side < 0 { 0xbc4c3e } else { 0x7a403a });
                             if i % 6 <= 2 {
                                 for z in [5, 12, 19] {
-                                    let c = if office.night && (i / 6 + z) % 4 == 1 {
+                                    let c = if office.night && (i / 6 + z) % 3 != 1 {
                                         LIGHT
                                     } else if side < 0 {
                                         0x537391
@@ -671,8 +783,8 @@ impl Plot<'_> {
                 }
             }
             for j in (-r + 8..r - 4).step_by(15) {
-                if j.abs() > 15 {
-                    self.at(j, r - 5, 0).tree(4);
+                if j.abs() > 15 && (!port || j < 0) {
+                    self.at(j, r - 5, 0).tree(if port { 4 } else { 5 });
                 }
             }
         } else {

@@ -302,7 +302,8 @@ impl Council {
                     plan.map_or(current, |p| p.target)
                 )
             } else {
-                spec.benefit.to_owned()
+                plan.and_then(|p| p.deployment())
+                    .unwrap_or_else(|| spec.benefit.to_owned())
             };
             u.text(18, y + 24, 13, MUTED, effect);
             if key < 3 && !pending {

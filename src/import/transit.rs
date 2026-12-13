@@ -56,7 +56,7 @@ struct Timetable {
     p: Option<String>,
 }
 
-struct Table<T, const N: usize>(BTreeMap<String, T>);
+pub(super) struct Table<T, const N: usize>(pub(super) BTreeMap<String, T>);
 impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Table<T, N> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Read<T, const N: usize>(PhantomData<T>);
@@ -301,7 +301,12 @@ pub(super) fn restore(source: &Lab, s: &mut State) -> Result<(), String> {
         let mut r = line(0, i + 1, config.and_then(|v| v.f).unwrap_or(default), stops);
         r.policy = service(config.and_then(|v| v.s.as_deref()));
         apply_ops(&mut r, source.ops501.as_ref(), t.n);
-        if !r.stops.is_empty() || r.fleet != default || r.policy != 1 || r.schedule != 0 {
+        if !r.stops.is_empty()
+            || r.fleet != default
+            || r.policy != 1
+            || r.schedule != 0
+            || r.upgrade > 0
+        {
             routes.push(r);
         }
     }

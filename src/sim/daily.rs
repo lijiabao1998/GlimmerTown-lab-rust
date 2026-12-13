@@ -6,6 +6,60 @@ const SCHOOL: u8 = 4;
 pub(super) const CLINIC: u8 = 8;
 const GREEN: u8 = 16;
 
+fn pollution_source(k: Kind, level: u8) -> Option<(usize, f64)> {
+    match k {
+        Factory if level > 0 => Some((5, 30.)),
+        Power => Some((6, 40.)),
+        _ => match k.id() {
+            "dump" => Some((5, 26.)),
+            "airport" => Some((6, 34.)),
+            "wasteIncinerator" => Some((7, 44.)),
+            "crematorium" => Some((2, 8.)),
+            "megaport" => Some((8, 40.)),
+            "gaswell" => Some((4, 22.)),
+            "fertplant" => Some((3, 14.)),
+            "fuelDepot" => Some((4, 18.)),
+            "gasDepot" => Some((4, 14.)),
+            "bulkTerminal" => Some((5, 18.)),
+            "containerPort" => Some((6, 20.)),
+            "brewery" => Some((3, 12.)),
+            "wind" => Some((3, 12.)),
+            "gasPlant" => Some((6, 22.)),
+            "biomass" => Some((4, 15.)),
+            _ => None,
+        },
+    }
+}
+
+// L90591–90612, L93257, L107397. A review samples its centre even if
+// the tile is not zoned. It also sees emitters built after the morning
+// appraisal. Query just these centres instead of allocating another grid.
+fn survey_pollution(t: &Town, center: usize) -> u8 {
+    let mut total = 0_u8;
+    let mut trees = 0_u8;
+    for j in around(center, t.n, 1, 8) {
+        let c = t.cells[j];
+        let d = (center % t.n)
+            .abs_diff(j % t.n)
+            .max((center / t.n).abs_diff(j / t.n));
+        if d <= 2 && c.kind == Tree {
+            trees += 1;
+        }
+        if let Some((radius, strength)) = pollution_source(c.kind, c.level)
+            && d <= radius
+        {
+            let value = (strength * (1. - d as f64 / (radius + 1) as f64)).round() as u8;
+            total = total.saturating_add(value);
+        }
+    }
+    let clean = (f32::from(total.saturating_sub(trees * 2)) * t.policy.pollution).round() as u8;
+    if t.recovery.leaks.contains_key(&center) {
+        clean.saturating_add(60)
+    } else {
+        clean
+    }
+}
+
 // L92863 and L93229: the HUD reports the census taken before new
 // construction. Keep that report through a native save and reload. The
 // utility maps and job sites used by the next simulation step remain live.
@@ -96,7 +150,7 @@ impl CensusClose {
     }
 }
 struct Day {
-    credit: (f64, f64, f64),
+    accounts: market::Payroll,
     city_happy: f64,
     home_happy: HashMap<usize, f64>,
     pressure: [f64; 3],
@@ -139,7 +193,47 @@ mod market;
 use market::active_commerce;
 pub use market::{MarketReport, MarketState};
 
+// L93700. Carry fractional cents between settlements. The displayed balance
+// uses Math.round, including its tie toward positive infinity for a loss.
+fn cash_carry(cents: f64) -> (i32, f64) {
+    let whole = ((cents + 50.) / 100.).floor();
+    (whole as i32, cents - whole * 100.)
+}
+
+#[test]
+fn closing_tax_preserves_subcent_carry_and_negative_ties() {
+    assert_eq!(cash_carry(-50.), (0, -50.));
+    assert_eq!(cash_carry(150.), (2, -50.));
+    let (mut total, mut residual) = (0, 0.);
+    for _ in 0..100 {
+        let (change, next) = cash_carry(residual + 0.501);
+        total += change;
+        residual = next;
+    }
+    assert_eq!(total, 1);
+    assert!((residual + 49.9).abs() < 1e-10);
+}
+
+pub(crate) struct ClosingSurvey {
+    openings: Vec<usize>,
+    accounts: market::Payroll,
+    census: Stats,
+    previous: MarketState,
+}
+
 impl Town {
+    pub(crate) fn book_transport(&mut self, amount: f64) -> i32 {
+        if self.sandbox || amount == 0. {
+            return 0;
+        }
+        let (delta, remainder) = cash_carry(self.market.remainder + amount * 100.);
+        self.market.remainder = remainder;
+        self.cash = self.cash.saturating_add(delta);
+        if self.n == N {
+            self.cash = self.cash.max(0);
+        }
+        delta
+    }
     pub(crate) fn opportunity(&self, i: usize) -> f64 {
         f64::from(self.opportunity_scores.get(&i).copied().unwrap_or_default()) / 100.
     }
@@ -246,19 +340,7 @@ impl Town {
             // L90591–90612. Polluting sites keep their footprint even
             // when a shortage disconnects them. Distance is Chebyshev.
             if !classic {
-                let src = match k {
-                    Factory if level > 0 => Some((5, 30.)),
-                    Power => Some((6, 40.)),
-                    _ => match k.id() {
-                        "dump" => Some((5, 26.)),
-                        "airport" => Some((6, 34.)),
-                        "brewery" => Some((3, 12.)),
-                        "wind" => Some((3, 12.)),
-                        "gasPlant" => Some((6, 22.)),
-                        "biomass" => Some((4, 15.)),
-                        _ => None,
-                    },
-                };
+                let src = pollution_source(k, level);
                 if let Some((radius, strength)) = src {
                     for j in around(i, self.n, 1, radius)
                         .filter(|&j| self.cells[j].kind.zone().is_some())
@@ -538,7 +620,7 @@ impl Town {
         );
         if closing && !classic {
             close.state.night_mood =
-                night::feedback(self, &close.report, grid.night_coverage, tourists);
+                night::feedback(self, &mut close.report, grid.night_coverage, tourists);
         }
         let jobs = if classic { jobs } else { close.jobs };
         let (food, goods, steel, fuel, steel_used) = if classic {
@@ -564,7 +646,7 @@ impl Town {
         };
         let waste = (self.waste + generated - disposal).clamp(0, 100_000_000);
         let pollution = (exposure / homes.max(1) + waste / 15 - parks).clamp(0, 100);
-        let (city_happy, home_happy) = moods.meals(close.report.supply[0], tourists);
+        let (city_happy, home_happy) = moods.meals(close.food_served_ratio, tourists);
         let happy = if classic {
             (60 + (parks * 5).min(20) + (shops * 3).min(12) - (pop - jobs).max(0) - outages * 4
                 + policy.happy)
@@ -603,10 +685,10 @@ impl Town {
             scale(pop + 2 * pop.min(jobs) + 2 * shops, self.tax) - (cost / 100) as i32
         } else {
             // L93700: carry fractions across days; round the displayed balance.
-            let cents = close.revenue - cost + i64::from(self.market.remainder);
-            let whole = (cents + 50).div_euclid(100);
-            close.state.remainder = (cents - whole * 100) as i32;
-            whole.clamp(-1_000_000_000, 1_000_000_000) as i32
+            let cents = close.revenue - cost as f64 + self.market.remainder;
+            let (whole, balance) = cash_carry(cents);
+            close.state.remainder = balance;
+            whole.clamp(-1_000_000_000, 1_000_000_000)
         } - self.installment.min(self.debt)
             - policy.daily_cost;
         // Display range 0..100 represents -1..1 in the demand model.
@@ -622,7 +704,7 @@ impl Town {
         };
         close.cycle(income);
         Day {
-            credit: close.credit,
+            accounts: close.accounts,
             city_happy,
             home_happy,
             pressure,
@@ -741,6 +823,14 @@ impl Town {
                 self.immigration = 6;
             }
         }
+        let growth = self.market.growth_modifier();
+        #[cfg(test)]
+        if trace {
+            println!(
+                "GROWTH,{},{},{growth},{},{},{}",
+                self.seed, self.day, d.pressure[0], d.pressure[1], d.pressure[2]
+            );
+        }
         let mut new = Vec::with_capacity(3);
         for i in zones {
             let land = market::land_at(self, i, &s.coverage, &s.fumes);
@@ -770,7 +860,7 @@ impl Town {
                 if new.len() >= 3 {
                     continue;
                 }
-                let chance = self.sequence.unit() * 10000.;
+                let chance = self.sequence.unit();
                 // L93228–49. Apply the housing demographic and happiness
                 // modifiers before the low-happiness threshold.
                 let mood = d.city_happy;
@@ -781,9 +871,12 @@ impl Town {
                 } else {
                     1.
                 };
-                let mut p = 1000. * (1. + 0.60 * pressure * hf);
+                let mut p = 0.10 * (1. + 0.60 * pressure * hf) * (1. + (land - 128.) / 128. * 0.40);
                 if home {
-                    p *= (1. + (mood - 0.62) * 0.55 + if self.immigration > 0 { 0.4 } else { 0. })
+                    p *= (1.
+                        + (mood - 0.62) * 0.55
+                        + if self.immigration > 0 { 0.4 } else { 0. }
+                        + growth)
                         .clamp(0.60, 1.60);
                     if mood < 0.40 {
                         p *= 0.50;
@@ -792,7 +885,6 @@ impl Town {
                 if office {
                     p *= 1.35;
                 }
-                p *= 1. + (land - 128.) / 128. * 0.40;
                 if pressure < -0.5 {
                     p = 0.;
                 }
@@ -804,8 +896,8 @@ impl Town {
                         self.day,
                         i,
                         z + 1,
-                        p / 10000.,
-                        chance / 10000.,
+                        p,
+                        chance,
                         self.sequence.state
                     );
                 }
@@ -853,6 +945,27 @@ impl Town {
     }
 
     pub fn tick(&mut self) {
+        if let Some(survey) = self.tick_before_survey() {
+            self.finish_survey(survey, BTreeMap::new(), BTreeMap::new());
+        }
+    }
+
+    // L92909 precedes T505–510. Use the latest T491 map and today's
+    // payroll, but keep the pay bands that were set at the start of the day.
+    pub(crate) fn finish_survey(
+        &mut self,
+        mut survey: ClosingSurvey,
+        access: BTreeMap<usize, [u8; 5]>,
+        parking: BTreeMap<usize, u8>,
+    ) {
+        survey.census.market.access_snapshot = access;
+        survey.census.market.parking_snapshot = parking;
+        let mut next = std::mem::replace(&mut self.market, survey.previous);
+        next.balance(self, &survey.census, &survey.openings, &survey.accounts);
+        self.market = next;
+    }
+
+    pub(crate) fn tick_before_survey(&mut self) -> Option<ClosingSurvey> {
         self.repair_step();
         self.roll_commute();
         self.age_deaths();
@@ -927,6 +1040,23 @@ impl Town {
             }
         }
         let opened = self.growth(&d);
+        if self.n != N {
+            let mut snapshot = BTreeMap::new();
+            let survey_day = self.day == 2
+                || self.day.is_multiple_of(5)
+                || self.day.is_multiple_of(7)
+                || self.day.saturating_sub(2).is_multiple_of(7);
+            for &i in opened
+                .iter()
+                .chain(s.market.residents.keys().filter(|_| survey_day))
+            {
+                if self.cells[i].kind == Home {
+                    snapshot.insert(i, market::land_at(self, i, &s.coverage, &s.fumes));
+                }
+            }
+            d.stats.market.land_snapshot = snapshot;
+        }
+        let s = &d.stats;
         self.redevelop(s);
         self.daily_risks(s, &opened);
         if self.n != N {
@@ -990,8 +1120,7 @@ impl Town {
                     profile.1 = target.clamp(profile.1.saturating_sub(1), profile.1 + 1);
                 }
             }
-            d.market.balance(self, s, &opened, d.credit);
-            self.market = d.market;
+            let previous = std::mem::replace(&mut self.market, d.market);
             // L93605–10 assesses existing and new sites *after* fires and
             // outbreaks. Keep the staffing and land values used this morning.
             let mut tax = market::Census::opening_tax(self, s, &opened, d.opening_rates);
@@ -1007,10 +1136,8 @@ impl Town {
                     *total += added;
                 }
                 let after = ledger.market.taxes.iter().sum::<f64>();
-                let cents = self.market.remainder + (after * 100.).round() as i32
-                    - (before * 100.).round() as i32;
-                let extra = (cents + 50).div_euclid(100);
-                self.market.remainder = cents - extra * 100;
+                let (extra, balance) = cash_carry(self.market.remainder + (after - before) * 100.);
+                self.market.remainder = balance;
                 self.cash = self.cash.saturating_add(extra);
                 ledger.income = ledger.income.saturating_add(extra);
             }
@@ -1067,7 +1194,14 @@ impl Town {
                 );
             }
             self.close = Some(CensusClose::new(self.day, &d.stats));
+            return Some(ClosingSurvey {
+                openings: opened,
+                accounts: d.accounts,
+                census: d.stats,
+                previous,
+            });
         }
+        None
     }
 
     /// A single affordable action per call. Reinforce the main grid before

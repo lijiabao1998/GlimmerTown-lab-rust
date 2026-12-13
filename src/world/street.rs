@@ -38,7 +38,7 @@ fn ribbon(p: &mut Canvas, x: i32, y: i32, edges: [bool; 4], w: i32, c: u32) {
 }
 fn rail(p: &mut Canvas, x: i32, y: i32, edges: [bool; 4], tram: bool) {
     if !tram {
-        ribbon(p, x, y, edges, 9, 0x73644d);
+        ribbon(p, x, y, edges, 11, 0x72604b);
     }
     for ((dx, dy), on) in STEPS.into_iter().zip(edges) {
         if !on {
@@ -48,13 +48,19 @@ fn rail(p: &mut Canvas, x: i32, y: i32, edges: [bool; 4], tram: bool) {
         if !tram {
             for j in 0..4 {
                 let (u, v) = (x + dx * j / 4, y + dy * j / 4);
-                p.line(u - 6, v + 3 * dir, u + 6, v - 3 * dir, 0x443c35);
+                p.line(u - 6, v + 3 * dir, u + 6, v - 3 * dir, 0x594937);
             }
         }
         for a in [-1, 1] {
-            let (u, v) = (x + a * 3, y - a * dir * 2);
-            p.line(u, v + 1, u + dx, v + dy + 1, 0x343337);
-            p.line(u, v, u + dx, v + dy, 0xc5c7c3);
+            let reach = if tram { 3 } else { 4 };
+            let (u, v) = (x + a * reach, y - a * dir * 2);
+            // A bright rail head with a shaded side stays visible when
+            // a distant stretch is sampled between two screen pixels.
+            p.line(u, v + 1, u + dx, v + dy + 1, 0x393837);
+            if !tram {
+                p.line(u, v - 1, u + dx, v + dy - 1, 0xc3bbb3);
+            }
+            p.line(u, v, u + dx, v + dy, if tram { 0xc5c7c3 } else { 0xefede4 });
         }
     }
 }
@@ -134,7 +140,7 @@ fn paving(p: &mut Canvas, pos: (i32, i32), d: (i32, i32), width: i32, junction: 
         for j in (first..8).step_by(2) {
             let (u, v) = (a + dx * j / 8, b + dy * j / 8);
             p.line(u, v, u + 2 * side, v - side * dir, 0x6b7270);
-            p.rect(u + 2 * side, v - side * dir - 1, 2, 1, 0xbabbb3);
+            p.rect(u + 2 * side, v - side * dir - 1, 2, 1, 0xa8aca4);
         }
     }
 }
@@ -360,18 +366,36 @@ pub(super) fn surface(s: &Scene, t: Tile, stamp: &mut Stamp, sky: &mut Sky) {
             signal(p, x + 6, y + 1, phase);
         }
 
-        // Keep the lamp, sign and signal in distinct curb slots. Match
-        // the halo to the centre of the lantern, even after rotation.
+        // L99985–91. Test the immutable world coordinates before rotation.
         let dir = if edges[0] && edges[2] { 1 } else { -1 };
-        let pole = junction || seed % 4 == 1 || planted;
-        let offset = if junction { 14 } else { width + 2 };
+        let pattern = |salt| landscape::spatial(t.i % s.town.n, t.i / s.town.n, salt);
+        let pole =
+            !bus && !bridge && !planted && id(c) != "hwy" && z >= 0.5 && pattern(1650) < 0.16;
+        let offset = if junction {
+            14
+        } else if seed & 8 == 0 {
+            width + 2
+        } else {
+            -width - 2
+        };
         let base = if junction { 3 } else { offset * dir / 2 };
         if pole {
-            lantern(p, x - offset, y + base, sky.night);
-            sky.lamp(
-                t.x + scaled(6 - offset, z),
-                t.y + scaled(base - 17, z),
-                scaled(19, z),
+            // N/S use screen x, E/W screen y. The lantern head has its
+            // own anchor on the arm; the halo stays centred at every zoom.
+            let side = if pattern(1653) < 0.5 { 1 } else { -1 };
+            let (u, v) = if edges[1] && edges[3] {
+                (11 * side, 0)
+            } else if edges[0] && edges[2] {
+                (0, 5 * side)
+            } else {
+                (8 * side, 4 * side)
+            };
+            lantern(p, x + u - 2, y + v - 2, sky.night);
+            sky.street_light(
+                t.x + scaled(u + 4, z),
+                t.y + scaled(v - 19, z),
+                scaled(24, z),
+                pattern(1651) < 0.5,
             );
         }
         if z >= 0.65 && !bridge && !elevated {

@@ -61,7 +61,7 @@ impl Mode {
     fn depot(self) -> &'static str {
         ["busDepot", "tramDepot", "railYard", "metroDepot"][self as usize]
     }
-    fn station(self, town: &Town, i: usize) -> bool {
+    pub(in crate::life) fn station(self, town: &Town, i: usize) -> bool {
         if i >= town.cells.len() {
             return false;
         }
@@ -481,6 +481,12 @@ impl Line {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Network {
+    #[serde(skip)]
+    pub(super) traffic: super::motion::Traffic,
+    #[serde(skip)]
+    pub district_scores: BTreeMap<usize, [u8; 5]>,
+    #[serde(skip)]
+    pub fare_trips: f64,
     pub lines: Vec<Line>,
     pub focus: usize,
     // Job opportunity percentages from the last completed mobility pass.
@@ -491,6 +497,10 @@ pub(super) struct Network {
     // used by today's trips as well as the one for the following day.
     #[serde(default)]
     pub buying_power: [f64; 2],
+    // L103338 assigns destinations using the previous parking ledger,
+    // then prices the chosen modes and job access with today's ledger.
+    #[serde(default)]
+    pub parking_costs: [BTreeMap<usize, f32>; 2],
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub combined: BTreeMap<usize, u8>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -502,7 +512,11 @@ pub(super) struct Network {
 }
 impl Network {
     pub fn validate(&self, size: usize) -> bool {
-        self.combined.iter().all(|(&i, &v)| i < size && v <= 100)
+        self.parking_costs
+            .iter()
+            .flatten()
+            .all(|(&i, &v)| i < size && (0.0..=16.25).contains(&v))
+            && self.combined.iter().all(|(&i, &v)| i < size && v <= 100)
             && self
                 .raw_access
                 .iter()
@@ -525,6 +539,37 @@ impl Network {
                         .iter()
                         .any(|r| r.slot == l.slot && r.mode == l.mode)
             })
+    }
+    // L93672–73, L106333–39. Fares round once for all surface routes.
+    // Retain fractions on vehicle costs through the city's cash settlement.
+    pub fn settlement(&self, town: &Town) -> f64 {
+        if town.n == 20 {
+            return f64::from(self.net());
+        }
+        let multiplier = if town.policy.fare == 0. {
+            0.
+        } else if town.policy.fare < 1. {
+            0.92
+        } else {
+            1.
+        };
+        let mut value = (self.fare_trips * 0.03 * multiplier).round();
+        for line in self.lines.iter().filter(|l| l.ready()) {
+            if line.mode == Metro {
+                value += f64::from(line.net);
+                continue;
+            }
+            let ratio = f64::from(line.depot) / f64::from(line.requested.max(1));
+            let fleet = (f64::from(line.fleet) * ratio.min(1.) * 100.).round() / 100.;
+            let cost = match line.mode {
+                Bus => 0.55 * [0.72, 1., 1.45][line.policy],
+                Tram => 0.8,
+                Rail => 1.6,
+                Metro => unreachable!(),
+            };
+            value -= fleet * cost * [1., 1.03, 1.12, 1.16, 0.78][line.schedule];
+        }
+        value
     }
     pub fn net(&self) -> i32 {
         self.lines.iter().filter(|l| l.ready()).map(|l| l.net).sum()

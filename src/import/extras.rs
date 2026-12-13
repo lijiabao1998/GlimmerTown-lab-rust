@@ -145,6 +145,55 @@ fn mark(t: &mut Town, i: usize, kind: usize, days: u8) {
 // transient on the web too. Native incidents model temporary service interruption.
 fn conditions(src: &Lab, t: &mut Town) -> Result<(), String> {
     t.weather = 0;
+    // L105827–34, L106081–86. Only the matching occupied roots may
+    // receive household flags. Death takes precedence over illness.
+    let read = |field: &Option<String>, max| match field {
+        Some(data) => super::channel(data, t.cells.len(), src.z == 1, max),
+        None => Ok(Vec::new()),
+    };
+    let sick = read(&src.sk, 1)?;
+    let sick_days = read(&src.skd, 9)?;
+    let dead = read(&src.dt, 1)?;
+    let death_age = read(&src.dtd, 9)?;
+    let crime = read(&src.cm, 1)?;
+    let ruins = read(&src.rn, 1)?;
+    let craters = read(&src.ctr, 1)?;
+    let flood = read(&src.fl, 1)?;
+    for (i, c) in t.cells.iter().enumerate() {
+        if craters.get(i) == Some(&1) {
+            t.recovery.craters.insert(i);
+        }
+        if flood.get(i) == Some(&1) {
+            t.recovery.flood.insert(i);
+        }
+        if !matches!(c.kind, Kind::Home | Kind::Shop | Kind::Factory)
+            || t.anchor(i) != i
+            || t.towers.contains_key(&i)
+        {
+            continue;
+        }
+        if c.level == 0 {
+            if ruins.get(i) == Some(&1) {
+                t.recovery.ruins.insert(i);
+                t.incidents.insert(i, 1);
+            }
+            continue;
+        }
+        if crime.get(i) == Some(&1) {
+            t.recovery.crime.insert(i);
+        }
+        if c.kind == Kind::Home {
+            if dead.get(i) == Some(&1) {
+                t.deaths
+                    .insert(i, death_age.get(i).copied().unwrap_or_default());
+            } else if sick.get(i) == Some(&1) {
+                t.ailments.insert(i);
+                if let Some(&days) = sick_days.get(i).filter(|&&v| v > 0) {
+                    t.sick_days.insert(i, days);
+                }
+            }
+        }
+    }
     for lot in &src.bl.0 {
         if (1..=3).contains(&lot.code)
             && let Some(age @ 1..=4) = lot.fire_or_size
@@ -153,6 +202,9 @@ fn conditions(src: &Lab, t: &mut Town) -> Result<(), String> {
                 Kind::Home | Kind::Factory | Kind::Office | Kind::Shop
             )
         {
+            if t.cells[lot.tile].kind != Kind::Office && t.cells[lot.tile].level > 0 {
+                t.recovery.fires.insert(lot.tile, age);
+            }
             mark(t, lot.tile, 2, 5 - age);
         }
     }
@@ -165,11 +217,19 @@ fn conditions(src: &Lab, t: &mut Town) -> Result<(), String> {
         }
         for &i in &data.cells.0 {
             let cell = t.cells.get(i).ok_or("災害位置超出地圖")?;
-            if cell.kind == Kind::Home
+            let anchor = t.anchor(i);
+            let group = if kind == 5 {
+                &mut t.recovery.riots
+            } else {
+                &mut t.recovery.sick
+            };
+            if group.len() < 10
+                && cell.kind == Kind::Home
                 && cell.level > 0
-                && t.anchor(i) == i
+                && anchor == i
                 && !t.towers.contains_key(&i)
             {
+                group.insert(i);
                 mark(t, i, kind, data.days.clamp(1, 30) as u8);
             }
         }

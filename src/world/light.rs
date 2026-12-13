@@ -10,6 +10,7 @@ pub(super) struct Sky {
     dusk: f32,
     lean: i32,
     lamps: Vec<(i32, i32, i32)>,
+    streets: Vec<(i32, i32, i32, bool)>,
 }
 impl Sky {
     pub(super) fn new(s: &Scene) -> Self {
@@ -32,6 +33,7 @@ impl Sky {
             dusk: dusk.max(0.),
             lean: if phase <= 0.5 { 1 } else { -1 },
             lamps: Vec::new(),
+            streets: Vec::new(),
         }
     }
     pub(super) fn clear(&self, p: &mut Canvas) {
@@ -74,6 +76,11 @@ impl Sky {
             for u in (x - span + dx).max(0)..=(x + span + dx).min(p.w - 1) {
                 blend(p, u, cy, 0x101c32, alpha);
             }
+        }
+    }
+    pub(super) fn street_light(&mut self, x: i32, y: i32, r: i32, warm: bool) {
+        if self.night && r > 1 {
+            self.streets.push((x, y, r, warm));
         }
     }
     pub(super) fn lamp(&mut self, x: i32, y: i32, r: i32) {
@@ -144,6 +151,45 @@ impl Sky {
                 *c = r[(*c >> 16 & 255) as usize]
                     | g[(*c >> 8 & 255) as usize]
                     | b[(*c & 255) as usize];
+            }
+        }
+        // Composite the static street lamp after the dusk pass. A tapered
+        // shaft reaches the road beneath a broad, soft falloff at the bulb.
+        let depth = ((0.72 - self.sun) / 0.38).clamp(0., 1.);
+        for &(x, y, r, warm) in &self.streets {
+            if x < -r || x >= p.w + r || y < -2 * r || y >= p.h + r {
+                continue;
+            }
+            let light = if warm { 0xffda9e } else { 0xdce9fc };
+            for v in (-r).max(-y)..=(r * 2).min(p.h - 1 - y) {
+                let h = v as f32 / r as f32;
+                let width = (0.04 + 0.33 * h).max(0.01);
+                for u in (-r).max(-x)..=r.min(p.w - 1 - x) {
+                    let w = u as f32 / r as f32;
+                    let fade = (1. - (w * w + h * h).sqrt()).max(0.);
+                    if fade > 0. {
+                        blend(
+                            p,
+                            x + u,
+                            y + v,
+                            0xffce8a,
+                            (depth * fade * (54. + 91. * fade)) as u32,
+                        );
+                    }
+                    if h >= 0. {
+                        let beam = (1. - w.abs() / width).max(0.) * (1. - h / 1.4).max(0.);
+                        let pool = (1. - w * w * 5. - (h - 1.45).powi(2) * 10.).max(0.);
+                        if beam + pool > 0. {
+                            blend(
+                                p,
+                                x + u,
+                                y + v,
+                                light,
+                                (depth * (beam * 55. + pool * 20.)) as u32,
+                            );
+                        }
+                    }
+                }
             }
         }
         for &(x, y, r) in &self.lamps {

@@ -154,3 +154,55 @@ for(const [seed,day,purpose,lab,rust,pairs,trips,modes] of odTable.slice(1)){
   check.deepEqual([rust,pairs,trips,modes],[lab,lab,lab,lab],
     'Inspect origin, destination and mode at '+seed+', day '+day+', '+purpose);
 }
+
+// Keep raw thresholds distinct from the observed result of each draw.
+// A city with the same new homes can still have a different growth model.
+const factors=series('GROWTH');
+check.equal(factors.length,60);
+const sensitivity=[['seed','day','growth_lab','growth_rust','demand_r_lab','demand_r_rust',
+  'demand_c_lab','demand_c_rust','demand_i_lab','demand_i_rust',
+  'attempts_r','equal_r_9dp','attempts_c','equal_c_9dp','attempts_i','equal_i_9dp',
+  'max_delta_r','max_delta_c','max_delta_i','prior_mortgage_lab','prior_mortgage_rust',
+  'prior_housing_lab','prior_housing_rust','prior_first_buyer_lab','prior_first_buyer_rust','npl_lab','npl_rust']];
+for(const {seed,detail} of source){
+  for(const ref of detail.slice(1)){
+    const day=ref.day, today=([s,d])=>s===seed && d===day;
+    const [, ,growth,...p]=factors.find(today);
+    const actual=trials.filter(today);
+    const gaps=[[],[],[]];
+    check.equal(actual.length,ref.trials.length);
+    ref.trials.forEach(([i,k,land,prob,,roll],j)=>{
+      const [, ,root,zone,value,,threshold,draw]=actual[j];
+      check.deepEqual([root,zone,value,draw],[i,k,land,roll]);
+      gaps[k-1].push([prob,threshold]);
+    });
+    const prev=credit.find(([s,d])=>s===seed && d===day-1);
+    const c=ref.finance.city;
+    const row=[seed,day,ref.finance.growth,growth,...p.flatMap((x,i)=>[ref.dem[i+1],x]),
+      ...gaps.flatMap(a=>[a.length,a.filter(([x,y])=>x.toFixed(9)===y.toFixed(9)).length]),
+      ...gaps.map(a=>Math.max(0,...a.map(([x,y])=>Math.abs(x-y)))),
+      c?.mortgageBurden,prev?.[4],c?.housingPressure,prev?.[5],c?.firstBuyerAccess,prev?.[6],c?.npl,prev?.[7]];
+    check.equal(row.length,sensitivity[0].length);
+    check(row.every(x=>x===undefined || Number.isFinite(x)));
+    sensitivity.push(row.map(x=>x===undefined?'':+x.toFixed(9)));
+  }
+}
+writeFileSync(path('aligned/feedback.csv'),sensitivity.map(r=>r.join(',')).join('\n')+'\n');
+
+// Missing overlapping addresses must fail too, even if every surviving row agrees.
+const sum = (rows, index) => rows.slice(1).reduce((n,r)=>n+r[index],0);
+check.equal(sum(sectors,2),1019);
+check.equal(sum(sectors,18),603);
+for (const i of [9,11]) check.equal(sectors.slice(1).filter(r=>Number.isFinite(r[i])).length,58);
+check.equal(sensitivity.slice(1).filter(r=>Number.isFinite(r[25])).length,58);
+for (const r of sensitivity.slice(1)){
+  for(const i of [2,4,6,8,10,12,14,19,21,23,25]){
+    check.equal(r[i],r[i+1], sensitivity[0][i]+' at '+r[0]+' D'+r[1]);
+  }
+}
+for (const r of results.slice(1)){
+  for(const i of [8,10,12,14,16])check.equal(r[i],r[i+1], header[i]+' at '+r[0]+' D'+r[1]);
+}
+for (const r of sectors.slice(1)){
+  for(const i of [9,11,18])check.equal(r[i],r[i+1], sectors[0][i]+' at '+r[0]+' D'+r[1]);
+}

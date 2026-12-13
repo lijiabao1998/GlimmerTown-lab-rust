@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "reviews.rs"]
 mod reviews;
+#[path = "streets.rs"]
+pub(crate) mod streets;
 use reviews::{Baseline, family, shock_observed};
 
 /// A pending change retains the previous setting until work has finished.
@@ -27,11 +29,23 @@ pub(super) struct Plan {
     pub confidence: u8,
     #[serde(default)]
     pub score: i16,
+    /// T504 L107030 stores score and confidence to three decimal places.
+    /// Earlier Rust saves have only the two display values above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_milli: Option<[i16; 2]>,
     #[serde(default)]
     pub breached: bool,
+    #[serde(default)]
+    road: Option<streets::Rollout>,
 }
 
 impl Plan {
+    pub fn deployment(&self) -> Option<String> {
+        self.road.as_ref().map(|q| {
+            let (done, total, control) = q.counts();
+            format!("路口 {done}/{total}　對照 {control}")
+        })
+    }
     pub fn percent(&self, spec: &Program) -> i32 {
         (self.work / (10 * spec.days)).min(100) as i32
     }
@@ -51,25 +65,6 @@ impl Plan {
             _ => "觀察中".into(),
         }
     }
-}
-
-fn has_junction(t: &Town) -> bool {
-    t.occupied().any(|i| {
-        if !t.cells[i].kind.is_road() {
-            return false;
-        }
-        let (x, y) = (i % t.n, i / t.n);
-        [
-            x > 0 && t.cells[i - 1].kind.is_road(),
-            x + 1 < t.n && t.cells[i + 1].kind.is_road(),
-            y > 0 && t.cells[i - t.n].kind.is_road(),
-            y + 1 < t.n && t.cells[i + t.n].kind.is_road(),
-        ]
-        .into_iter()
-        .filter(|v| *v)
-        .count()
-            >= 3
-    })
 }
 
 impl Council {
@@ -92,6 +87,16 @@ impl Council {
                     && valid(p.target)
                     && p.target != p.old
                     && (key < 29 || (p.old == 0 && p.target == 1))
+                    && p.road
+                        .as_ref()
+                        .is_none_or(|r| (29..35).contains(&key) && r.valid())
+                    && p.review_milli.is_none_or(|[score, confidence]| {
+                        p.reviews > 0
+                            && (-2000..=2000).contains(&score)
+                            && (0..=1000).contains(&confidence)
+                            && score.abs_diff(p.score.saturating_mul(10)) <= 5
+                            && (confidence - i16::from(p.confidence) * 10).abs() <= 5
+                    })
                     && p.confidence <= 100
                     && (-200..=200).contains(&p.score)
                     && (!p.retained || p.next == 0)
@@ -117,7 +122,9 @@ impl Council {
     }
 
     pub(super) fn commission_plan(&mut self, key: u8, change: i32, t: &mut Town, s: &Stats) {
-        let spec = &PROGRAMS[usize::from(key)];
+        let Some(spec) = PROGRAMS.get(usize::from(key)) else {
+            return;
+        };
         let old = self.setting(key);
         if self
             .plans
@@ -150,10 +157,21 @@ impl Council {
             self.ui.note = "稅率倍率只能在 50% 到 200% 之間調整".into();
             return;
         }
-        if (29..35).contains(&key) && !has_junction(t) {
-            self.ui.note = "道路方案至少需要一個三向或四向路口".into();
-            return;
-        }
+        let road = if (29..35).contains(&key) {
+            let Some(group) = streets::Rollout::new(key, t, s, &self.junctions) else {
+                self.ui.note = match key {
+                    31 => "路口四格內須有學校或幼兒園",
+                    32 => "路口兩格內須有工業或公用設施",
+                    34 => "路口兩格內須有已入住的住宅",
+                    _ => "未找到可套用的目標路口",
+                }
+                .into();
+                return;
+            };
+            Some(group)
+        } else {
+            None
+        };
         if (96..102).contains(&key) && self.plans.keys().all(|k| (96..102).contains(k)) {
             self.ui.note = "請先提出一項非參與類政策，才能啟動公民參與".into();
             return;
@@ -183,7 +201,9 @@ impl Council {
                 sample: Some(Baseline::capture(t, s, self.riders)),
                 confidence: 0,
                 score: 0,
+                review_milli: None,
                 breached: false,
+                road,
             },
         );
         self.record(
@@ -198,7 +218,7 @@ impl Council {
         let staff = s.market.public_staff_fill.unwrap_or(0.78).clamp(0., 1.);
         let fiscal = if t.cash < 0 {
             0.55
-        } else if s.income < 0 {
+        } else if f64::from(s.income) + s.market.transport_balance < 0. {
             0.82
         } else {
             1.
@@ -226,6 +246,15 @@ impl Council {
             }
             if p.live == 0 {
                 p.work += capacity;
+                if let Some(r) = &mut p.road {
+                    r.apply(
+                        t,
+                        &mut self.junctions,
+                        key,
+                        p.work.min(spec.days * 1000),
+                        spec.days,
+                    );
+                }
                 // T793 accepts a programme when it reaches 99.9% progress.
                 if p.work >= spec.days * 999 {
                     p.work = spec.days * 1000;
@@ -239,7 +268,18 @@ impl Council {
             } else if p.next != 0 && t.day >= p.next {
                 let sample = current.get_or_insert_with(|| Baseline::capture(t, s, self.riders));
                 p.delta = spec.metric.read(s, self.riders).saturating_sub(p.baseline);
-                p.review(key, sample, t.day, capacity, families[family(key)] - 1);
+                let junction = p
+                    .road
+                    .as_ref()
+                    .map(|q| q.outcome(key, t, s, &self.junctions));
+                p.review(
+                    key,
+                    sample,
+                    t.day,
+                    capacity,
+                    families[family(key)] - 1,
+                    junction,
+                );
                 p.reviews = p.reviews.saturating_add(1);
                 p.next = spec
                     .checks
@@ -287,6 +327,9 @@ impl Council {
             }
             2 => {
                 let pending = p.live == 0;
+                if let Some(r) = &p.road {
+                    r.restore(&mut self.junctions);
+                }
                 if !pending && key < 29 {
                     self.last_changes.insert(key, day);
                 }

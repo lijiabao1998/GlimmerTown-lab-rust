@@ -163,7 +163,10 @@ impl Graph {
     }
     // T502 uses the eight closest walk / bicycle nodes around the block centre.
     fn entrances(&self, i: usize, k: usize) -> Vec<(u32, usize)> {
-        let mut nodes: Vec<_> = around(i, self.n, 4)
+        self.near_nodes(i, k, 4)
+    }
+    fn near_nodes(&self, i: usize, k: usize, radius: usize) -> Vec<(u32, usize)> {
+        let mut nodes: Vec<_> = around(i, self.n, radius)
             .filter(|&j| self.nodes[j].cost[k] > 0)
             .map(|j| ((dist(i, j, self.n) * 100) as u32, j))
             .collect();
@@ -236,20 +239,26 @@ impl Graph {
         self.nodes[i].rack as usize
     }
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Ride {
     pub cost: f32,
     leg: usize,
-    transfer: Option<usize>,
-    pub first: usize,
     pub second: Option<usize>,
 }
-#[derive(Clone, Copy)]
+impl Ride {
+    const NONE: Self = Self {
+        cost: INF,
+        leg: 0,
+        second: None,
+    };
+}
+type Ref = (usize, usize);
+type Seed = (u32, usize);
 struct Stop {
     tile: usize,
-    portal: usize,
     pos: usize,
-    rack: bool,
+    walk: Vec<Seed>,
+    bike: Vec<Seed>,
 }
 struct Route {
     left: f32,
@@ -263,20 +272,150 @@ impl Route {
             return INF;
         }
         self.fixed
-            + self.stops[a].pos.abs_diff(self.stops[b].pos) as f32
+            + self.stops[a].pos.abs_diff(self.stops[b].pos).max(1) as f32
                 * [0.95, 0.72, 0.58, 0.52][self.mode]
     }
 }
 type Access = Vec<Option<(usize, f32)>>;
+type Hub = (usize, usize, f32);
+type Changes = BTreeMap<(usize, usize), Vec<Hub>>;
 pub(super) struct Services {
     lines: Vec<Route>,
-    changes: Vec<(usize, usize, usize, usize, f32)>,
+    changes: Changes,
+}
+#[derive(Default)]
+pub(super) struct Allocation {
+    pub walk: f32,
+    pub direct: f32,
+    pub transfer: f32,
+    pub surface: f32,
+    pub board: [f32; 4],
+}
+fn access_cost(seeds: &[Seed], path: &Paths, mode: usize) -> f32 {
+    seeds
+        .iter()
+        .map(|&(d, i)| path.cost(i, mode) + d as f32 / 100.)
+        .fold(INF, f32::min)
+}
+// L106425/431. Resolve a surface facility to specific station references.
+// Rust saves contain the facility tile but not the historical reference.
+fn nearest(refs: &[Ref], tile: usize, n: usize, radius: usize, limit: usize) -> Vec<Ref> {
+    let mut near: Vec<_> = refs
+        .iter()
+        .filter_map(|&(mode, station)| {
+            let distance = dist(tile, station, n);
+            (distance <= radius).then_some((distance, mode, station))
+        })
+        .collect();
+    near.sort_by_cached_key(|&(d, m, i)| (d, [0, 3, 2, 1][m], i.to_string()));
+    let mut result = vec![];
+    for (_, mode, station) in near.into_iter().take(limit) {
+        if !result.contains(&(mode, station)) {
+            result.push((mode, station));
+        }
+    }
+    result
+}
+// L103178–183: a complex includes all stations connected by a chain of
+// two-tile links. Non-running stations can join the cluster, not the ride.
+fn complexes(lines: &[Route], refs: &[Ref], n: usize, integrated: bool) -> Changes {
+    let mut pending: std::collections::BTreeSet<_> = refs.iter().map(|p| p.1).collect();
+    let mut roots = BTreeMap::new();
+    while let Some(root) = pending.pop_first() {
+        let mut frontier = vec![root];
+        while let Some(i) = frontier.pop() {
+            roots.insert(i, root);
+            for j in around(i, n, 2) {
+                if pending.remove(&j) {
+                    frontier.push(j);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, BTreeMap<usize, usize>> = BTreeMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        for (j, s) in l.stops.iter().enumerate() {
+            // L103194: all member stations tie at distance zero, first wins.
+            groups
+                .entry(roots[&s.tile])
+                .or_default()
+                .entry(i)
+                .or_insert(j);
+        }
+    }
+    let mut changes = Changes::new();
+    let cost = if integrated { 3.5 } else { 7.5 };
+    for members in groups.values() {
+        for (&i, &a) in members {
+            for (&k, &b) in members {
+                if i != k {
+                    changes.entry((i, k)).or_default().push((a, b, cost));
+                }
+            }
+        }
+    }
+    changes
+}
+// L103279, 106470: a passage can improve the hub selected for an existing
+// ordered line pair. A passage alone never adds a new pair to T491.
+fn passage(changes: &mut Changes, lines: &[Route], first: Ref, second: Ref) {
+    let find = |i: usize, r: Ref| {
+        lines[i]
+            .stops
+            .iter()
+            .position(|s| (lines[i].mode, s.tile) == r)
+    };
+    for (&(i, k), hubs) in changes.iter_mut() {
+        for (a, b) in [(first, second), (second, first)] {
+            if let (Some(x), Some(y)) = (find(i, a), find(k, b)) {
+                if !hubs.contains(&(x, y, 4.5)) {
+                    hubs.push((x, y, 4.5));
+                }
+                break;
+            }
+        }
+    }
 }
 impl Services {
     pub(super) fn new(l: &Life, t: &Town, g: &Graph) -> Self {
         let mut lines = vec![];
-        for line in &l.network.lines {
-            if !line.ready() || line.cap.iter().sum::<i32>() <= 0 {
+        let mut configured: Vec<_> = l.network.lines.iter().collect();
+        // Bus, rail, tram, metro. Preserve the source tie order.
+        configured.sort_by_key(|line| ([0, 2, 1, 3][line.mode as usize], line.slot));
+        let mut refs = vec![];
+        let mut facilities = std::collections::BTreeSet::new();
+        for line in &configured {
+            if !line.built {
+                continue;
+            }
+            for &tile in &line.stations {
+                if !line.mode.station(t, tile) {
+                    continue;
+                }
+                refs.push((line.mode as usize, tile));
+                facilities.extend(
+                    around(tile, t.n, 5).filter(|&j| g.nodes[j].entrance || g.nodes[j].transfer),
+                );
+            }
+        }
+        let mut entries = BTreeMap::<Ref, Vec<usize>>::new();
+        let mut passages = vec![];
+        for i in facilities {
+            if g.nodes[i].entrance
+                && let [r] = nearest(&refs, i, t.n, 4, 1).as_slice()
+            {
+                entries.entry(*r).or_default().push(i);
+            }
+            if g.nodes[i].transfer
+                && let [a, b, ..] = nearest(&refs, i, t.n, 5, 6).as_slice()
+            {
+                passages.push((*a, *b));
+            }
+        }
+        for line in configured {
+            let cap = line.cap.iter().sum::<i32>();
+            if !line.ready() || cap <= 0 || line.stations.iter().any(|&i| !line.mode.station(t, i))
+            {
                 continue;
             }
             let mode = line.mode as usize;
@@ -291,91 +430,69 @@ impl Services {
                 } else {
                     1
                 };
-                let Some(portal) = around(tile, t.n, 4)
-                    .filter(|&q| g.nodes[q].entrance)
-                    .min_by_key(|&q| dist(q, tile, t.n))
-                    .or_else(|| g.portal(tile, size))
-                else {
-                    continue;
-                };
+                let portal = g.portal(tile, size);
                 if let Some(off) = line.path[cursor..]
                     .iter()
-                    .position(|&p| p == portal || p == tile)
+                    .position(|&p| p == tile || Some(p) == portal)
                 {
                     cursor += off;
                 } else {
                     cursor = (cursor + 1).min(line.path.len() - 1);
                 }
+                // L106447–451. Query block distances in reverse: edge costs
+                // are symmetric; only the two endpoint seed costs differ.
+                let seeds = |k| {
+                    let mut out: Vec<Seed> = vec![];
+                    if let Some(doors) = entries.get(&(mode, tile)) {
+                        for &e in doors {
+                            for (d, v) in g.near_nodes(e, k, 1) {
+                                if !out.iter().any(|&(_, p)| p == v) {
+                                    out.push((d * 3 / 10, v));
+                                }
+                            }
+                        }
+                    }
+                    if out.is_empty() {
+                        g.near_nodes(tile, k, 3)
+                    } else {
+                        out
+                    }
+                };
+                let bike = if around(tile, t.n, 6).any(|i| g.nodes[i].rack > 0) {
+                    seeds(1)
+                } else {
+                    vec![]
+                };
                 stops.push(Stop {
                     tile,
-                    portal,
                     pos: cursor,
-                    rack: around(tile, t.n, 6).any(|i| g.nodes[i].rack > 0),
+                    walk: seeds(0),
+                    bike,
                 });
             }
             if stops.len() < 2 {
                 continue;
             }
-            let crowd = match line.status() {
-                "超載" => 8.,
-                "擁擠" => 3.,
-                _ => 0.,
-            };
-            let fare = [2., 2.4, 3.4, 2. + (line.path.len() as f32 / 30.).round()][mode]
-                * [0.75, 1., 1.35][line.fare]
-                * t.policy.fare;
+            // L103189, L103192–196. Bus fares are fixed for route choice.
+            // The daily dispatcher creates fresh services with no peak load.
+            let fare = [
+                2.,
+                2.4,
+                3.4,
+                (2. + (line.path.len() as f32 / 30.).round()) * [0.75, 1., 1.35][line.fare],
+            ][mode];
             lines.push(Route {
-                left: line.cap.iter().sum::<i32>() as f32,
+                left: cap as f32,
                 mode,
                 stops,
-                fixed: line.interval as f32 * 0.5 + fare * 1.8 + crowd,
+                fixed: line.interval as f32 * 0.5 + fare * 1.8,
             });
         }
-        let mut locations = BTreeMap::<usize, Vec<(usize, usize)>>::new();
-        let mut changes = vec![];
-        for (i, a) in lines.iter().enumerate() {
-            for (j, s) in a.stops.iter().enumerate() {
-                for tile in around(s.tile, t.n, 2) {
-                    let Some(nearby) = locations.get(&tile) else {
-                        continue;
-                    };
-                    for &(k, h) in nearby {
-                        if k == i {
-                            continue;
-                        }
-                        let b = lines[k].stops[h];
-                        let link = g.shortest(s.portal, 0, 550);
-                        if !link.contains_key(&b.portal) {
-                            continue;
-                        }
-                        let price = if link.keys().any(|&p| g.nodes[p].transfer) {
-                            4.5
-                        } else if t.policy.fare < 1. {
-                            3.5
-                        } else {
-                            7.5
-                        };
-                        changes.push((i, j, k, h, price));
-                        changes.push((k, h, i, j, price));
-                    }
-                }
-                locations.entry(s.tile).or_default().push((i, j));
-            }
+        let mut changes = complexes(&lines, &refs, t.n, t.policy.fare > 0. && t.policy.fare < 1.);
+        for (a, b) in passages {
+            passage(&mut changes, &lines, a, b);
         }
         Self { lines, changes }
-    }
-    // T491 charges capacity to every line involved in a journey.
-    pub(super) fn board(&mut self, ride: Ride, want: f32) -> f32 {
-        if want <= 0.001 || !ride.cost.is_finite() {
-            return 0.;
-        }
-        let mut take = want.min(self.lines[ride.leg].left);
-        if let Some(j) = ride.transfer {
-            take = take.min(self.lines[j].left);
-            self.lines[j].left -= take;
-        }
-        self.lines[ride.leg].left -= take;
-        take
     }
     pub(super) fn empty(&self) -> bool {
         self.lines.is_empty()
@@ -388,10 +505,10 @@ impl Services {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, s)| {
-                        let wd = path.cost(s.portal, 0);
-                        let bd = path.cost(s.portal, 1);
+                        let wd = access_cost(&s.walk, path, 0);
+                        let bd = access_cost(&s.bike, path, 1);
                         let mut best = if wd <= 22. { wd * 1.05 } else { INF };
-                        if s.rack && bd <= 45. {
+                        if bd <= 45. {
                             best = best.min(bd * 0.52 + 2.8);
                         }
                         best.is_finite().then_some((i, best))
@@ -401,39 +518,215 @@ impl Services {
             .collect()
     }
     pub(super) fn best(&self, from: &Access, to: &Access) -> Ride {
-        let mut best = Ride {
-            cost: INF,
-            ..Ride::default()
+        self.options(from, to)[0]
+    }
+    pub(super) fn options(&self, from: &Access, to: &Access) -> [Ride; 3] {
+        let mut best = [Ride::NONE; 3];
+        let mut consider = |ride: Ride| {
+            if let Some(j) = best.iter().position(|other| ride.cost < other.cost) {
+                best[j..].rotate_right(1);
+                best[j] = ride;
+            }
         };
-        for (i, l) in self.lines.iter().enumerate() {
+        for (i, line) in self.lines.iter().enumerate() {
             if let (Some((a, w)), Some((b, e))) = (from[i], to[i]) {
-                let cost = l.leg(a, b) + w * 1.35 + e * 1.15;
-                if cost < best.cost {
-                    best = Ride {
-                        cost,
-                        leg: i,
-                        transfer: None,
-                        first: l.mode,
-                        second: None,
-                    };
-                }
+                consider(Ride {
+                    cost: line.leg(a, b) + w * 1.35 + e * 1.15,
+                    leg: i,
+                    second: None,
+                });
             }
         }
-        for &(i, x, k, y, fee) in &self.changes {
+        for (&(i, k), hubs) in &self.changes {
             if let (Some((a, w)), Some((b, e))) = (from[i], to[k]) {
-                let cost =
-                    self.lines[i].leg(a, x) + self.lines[k].leg(y, b) + fee + w * 1.35 + e * 1.15;
-                if cost < best.cost {
-                    best = Ride {
-                        cost,
-                        leg: i,
-                        transfer: Some(k),
-                        first: self.lines[i].mode,
-                        second: Some(self.lines[k].mode),
-                    };
-                }
+                let cost = hubs
+                    .iter()
+                    .map(|&(x, y, fee)| {
+                        self.lines[i].leg(a, x)
+                            + self.lines[k].leg(y, b)
+                            + fee
+                            + w * 1.35
+                            + e * 1.15
+                    })
+                    .fold(INF, f32::min);
+                consider(Ride {
+                    cost,
+                    leg: i,
+                    second: Some(k),
+                });
             }
         }
         best
+    }
+    // L103339–341: capacity limits apply after inverse-square mode choice.
+    // A full service retains its weight. Never re-auction its excess riders.
+    pub(super) fn allocate(
+        &mut self,
+        rides: [Ride; 3],
+        walk: f32,
+        car: f32,
+        trips: f32,
+    ) -> Allocation {
+        let mut out = Allocation::default();
+        let weight = |v: f32| if v.is_finite() { 1. / (v * v) } else { 0. };
+        let weights = rides.map(|r| {
+            if r.cost <= car * 1.65 {
+                weight(r.cost)
+            } else {
+                0.
+            }
+        });
+        let den = weight(walk) + weight(car) + weights.iter().sum::<f32>();
+        if den <= 0. {
+            return out;
+        }
+        out.walk = trips * weight(walk) / den;
+        for (ride, w) in rides.into_iter().zip(weights) {
+            if w <= 0. {
+                continue;
+            }
+            let mut take = (trips * w / den).min(self.lines[ride.leg].left);
+            if let Some(k) = ride.second {
+                take = take.min(self.lines[k].left);
+            }
+            if take <= 0.001 {
+                continue;
+            }
+            for i in [Some(ride.leg), ride.second].into_iter().flatten() {
+                self.lines[i].left -= take;
+                out.board[self.lines[i].mode] += take;
+            }
+            if ride.second.is_some() {
+                out.transfer += take;
+            } else {
+                out.direct += take;
+                if self.lines[ride.leg].mode != 3 {
+                    out.surface += take;
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(mode: usize, tiles: [usize; 2], fixed: f32, capacity: f32) -> Route {
+        Route {
+            mode,
+            left: capacity,
+            fixed,
+            stops: tiles
+                .into_iter()
+                .map(|tile| Stop {
+                    tile,
+                    pos: tile - tiles[0],
+                    walk: vec![],
+                    bike: vec![],
+                })
+                .collect(),
+        }
+    }
+    fn close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+    }
+    #[test]
+    fn two_leg_cost_uses_only_the_bound_passage_and_not_a_nearby_path() {
+        // L103196–198. Ten-minute bus, twelve-minute tram. Each line
+        // contributes 27.6 before transfer and the two access walks.
+        let lines = vec![
+            service(0, [4, 24], 5. + 2. * 1.8, 16.),
+            service(1, [26, 50], 6. + 2.4 * 1.8, 7.),
+        ];
+        let refs = [(0, 4), (0, 24), (1, 26), (1, 50)];
+        let changes = complexes(&lines, &refs, 72, false);
+        let mut s = Services { lines, changes };
+        let from = vec![Some((0, 2.)), None];
+        let to = vec![None, Some((1, 1.5))];
+        close(s.best(&from, &to).cost, 67.125);
+        passage(&mut s.changes, &s.lines, (0, 24), (1, 27));
+        close(s.best(&from, &to).cost, 67.125);
+        passage(&mut s.changes, &s.lines, (0, 24), (1, 26));
+        close(s.best(&from, &to).cost, 64.125);
+        s.changes = complexes(&s.lines, &refs, 72, true);
+        passage(&mut s.changes, &s.lines, (0, 24), (1, 26));
+        close(s.best(&from, &to).cost, 63.125);
+        assert!(!s.best(&vec![Some((1, 0.)), None], &to).cost.is_finite());
+        assert!(!s.best(&from, &vec![None, Some((0, 0.))]).cost.is_finite());
+        let offers = s.options(&from, &to);
+        assert!(!offers[1].cost.is_finite(), "one offer per ordered pair");
+        let used = s.allocate(offers, INF, INF, 20.);
+        assert_eq!(
+            (used.transfer, used.direct, used.board),
+            (7., 0., [7., 7., 0., 0.])
+        );
+        assert_eq!((s.lines[0].left, s.lines[1].left), (9., 0.));
+        assert_eq!(s.allocate(offers, INF, INF, 20.).transfer, 0.);
+        assert_eq!(s.lines[0].left, 9.);
+    }
+    #[test]
+    fn passage_cannot_invent_a_pair_but_chained_station_complex_can() {
+        let lines = vec![service(0, [4, 24], 5., 8.), service(1, [28, 50], 6., 7.)];
+        let mut refs = vec![(0, 4), (0, 24), (1, 28), (1, 50)];
+        let mut changes = complexes(&lines, &refs, 72, false);
+        passage(&mut changes, &lines, (0, 24), (1, 28));
+        assert!(changes.is_empty());
+        // The inactive rail platform groups the two active lines without
+        // becoming an active service or an extra candidate in its own right.
+        refs.push((2, 26));
+        let connected = complexes(&lines, &refs, 72, false);
+        assert_eq!(connected.len(), 2);
+        assert_eq!(connected[&(0, 1)], vec![(1, 0, 7.5)]);
+        assert_eq!(connected[&(1, 0)], vec![(0, 1, 7.5)]);
+        let duplicate = [(0, 24), (0, 24), (1, 26), (1, 31)];
+        assert_eq!(nearest(&duplicate, 25, 72, 5, 6), vec![(0, 24), (1, 26)]);
+    }
+    #[test]
+    fn three_cheapest_direct_routes_share_weights_even_when_full() {
+        let lines = (0..4).map(|_| service(0, [4, 8], 6.2, 100.)).collect();
+        let mut s = Services {
+            lines,
+            changes: Changes::new(),
+        };
+        let origin = vec![Some((0, 0.)); 4];
+        let dest = vec![Some((1, 0.)); 4];
+        let rides = s.options(&origin, &dest);
+        assert_eq!(rides.map(|r| r.leg), [0, 1, 2]);
+        assert!(
+            s.options(&origin, &origin)
+                .iter()
+                .all(|r| !r.cost.is_finite())
+        );
+        // Each of five equally weighted alternatives gets one fifth.
+        s.lines[0].left = 3.;
+        let used = s.allocate(rides, 10., 10., 100.);
+        close(used.walk, 20.);
+        close(used.direct, 43.);
+        close(100. - used.walk - used.direct, 37.);
+        close(s.lines[3].left, 100.);
+        // A fully saturated line still has a share in the next OD row.
+        let repeat = s.allocate(rides, 10., 10., 100.);
+        close(repeat.direct, 40.);
+        close(repeat.walk, 20.);
+    }
+    #[test]
+    fn road_filter_includes_exactly_one_point_six_five_times_car_cost() {
+        let lines = vec![
+            service(0, [4, 8], 12.7, 100.),
+            service(0, [4, 8], 12.71, 100.),
+        ];
+        let mut s = Services {
+            lines,
+            changes: Changes::new(),
+        };
+        let rides = s.options(&vec![Some((0, 0.)); 2], &vec![Some((1, 0.)); 2]);
+        close(rides[0].cost, 16.5);
+        let used = s.allocate(rides, INF, 10., 100.);
+        close(used.direct, 100. / (1. + 1.65 * 1.65));
+        assert_eq!(s.lines[1].left, 100.);
+        close(s.allocate(rides, INF, INF, 10.).direct, 10.);
+        assert!(s.lines[1].left < 100.);
     }
 }

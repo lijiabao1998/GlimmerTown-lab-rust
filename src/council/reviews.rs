@@ -22,7 +22,9 @@ pub(super) fn shock_observed(id: &str, t: &Town, s: &Stats) -> bool {
         // Earthquake, flood, tornado, unrest, plague, drought, blizzard.
         // Routine fires, meteor strikes and leaks are not T793 review gates.
         "insurance" => [0, 1, 3, 5, 6, 7, 8].into_iter().any(hazard),
-        "spongeCity" => t.weather == 2 || hazard(1),
+        "spongeCity" => {
+            t.weather == 2 || t.recovery.rain >= 3 || !t.recovery.flood.is_empty() || hazard(1)
+        }
         // L106994: exactly 12% unmet demand does not open the review.
         // A zero stock balance can coexist with fully satisfied demand.
         "emergencyStockpile492" if s.market.indicators.is_some() => {
@@ -264,20 +266,41 @@ impl Baseline {
 }
 
 impl Plan {
-    pub(super) fn review(&mut self, key: u8, now: &Baseline, day: u32, capacity: u32, peers: u8) {
+    pub(super) fn review(
+        &mut self,
+        key: u8,
+        now: &Baseline,
+        day: u32,
+        capacity: u32,
+        peers: u8,
+        junction: Option<(f64, bool)>,
+    ) {
         // Use a single observed proxy for specialist programmes, or for a
         // pre-migration save that lacks the multi-indicator baseline.
         let scale = (f64::from(self.baseline).abs() * 0.1).max(1.);
         let fallback = (f64::from(self.delta) / scale).clamp(-2., 2.);
-        let (score, breached) = self.sample.as_ref().map_or((fallback, false), |old| {
-            now.compare(old, key, self.target > self.old, fallback)
+        let (score, breached) = junction.unwrap_or_else(|| {
+            self.sample.as_ref().map_or((fallback, false), |old| {
+                now.compare(old, key, self.target > self.old, fallback)
+            })
         });
         let days = f64::from(day.saturating_sub(self.live).max(1));
-        let control = if (29..35).contains(&key) { 0. } else { 0.1 };
-        let confidence =
-            (0.25 + (days / 60.).min(0.25) + 0.20 + f64::from(capacity) * 0.00015 + control
-                - f64::from(peers) * 0.08)
-                .clamp(0., if self.shock { 1. } else { 0.38 });
+        let (coverage, control) = if let Some(q) = &self.road {
+            let (applied, n, controls) = q.counts();
+            (
+                applied as f64 / n.max(1) as f64,
+                if controls >= n.min(3) { 0.1 } else { 0. },
+            )
+        } else {
+            (1., if (29..35).contains(&key) { 0. } else { 0.1 })
+        };
+        let confidence = (0.25
+            + (days / 60.).min(0.25)
+            + 0.20 * coverage
+            + f64::from(capacity) * 0.00015
+            + control
+            - f64::from(peers) * 0.08)
+            .clamp(0., if self.shock { 1. } else { 0.38 });
         self.verdict = if confidence < 0.45 {
             4
         } else if breached || score < -0.2 {
@@ -289,6 +312,11 @@ impl Plan {
         };
         self.confidence = (confidence * 100.).round() as u8;
         self.score = (score * 100.).round() as i16;
+        // Verdict and HUD both use the raw value, not the rounded record.
+        self.review_milli = Some([score, confidence].map(|v| {
+            let magnitude = crate::sim::fixed(v.abs(), 1000.);
+            (magnitude.copysign(v) * 1000.).round() as i16
+        }));
         self.breached = breached;
     }
 }

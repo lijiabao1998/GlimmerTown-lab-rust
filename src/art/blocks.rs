@@ -184,7 +184,7 @@ pub fn block(
                 2 => wings.push(Wing::new(
                     4 * a / 5,
                     b - 2,
-                    h + h / 3 + if w.max(d) >= 3 { 6 } else { 2 },
+                    if w.max(d) >= 3 { h + 5 } else { h + h / 3 + 1 },
                     if seed.is_multiple_of(2) && span > 1 {
                         RedBrick
                     } else {
@@ -196,7 +196,7 @@ pub fn block(
                 _ => wings.push(Wing::new(
                     4 * a / 5,
                     4 * b / 5,
-                    h + h / 4 + 3,
+                    h + h / 4 + 2,
                     Sandstone,
                     Pitched,
                 )),
@@ -318,14 +318,19 @@ pub fn block(
         (Kind::Shop, 2) => {
             let h = 20 + 4 * span;
             let (u, v, height, skin) = match style {
-                0 => (a - 2, 4 * b / 5, h + 19, RedBrick),
+                0 => (
+                    a - 2,
+                    4 * b / 5,
+                    h + if span >= 2 { 6 } else { 17 },
+                    RedBrick,
+                ),
                 1 => (
                     2 * a / 3,
                     4 * b / 5,
-                    h * 3 / 2 + if w == d { 6 } else { 0 },
+                    h * 3 / 2 + if w == d { 1 } else { -2 },
                     if w < d { Plaster } else { RedBrick },
                 ),
-                2 => (a - 1, b - 1, h + 9, Arcade),
+                2 => (a - 1, b - 1, h + 13, Arcade),
                 3 => (2 * a / 3, 2 * b / 3, h + 4, Ribbon),
                 _ => (7 * a / 8, 4 * b / 5, h * 3 / 2, Hotel),
             };
@@ -337,7 +342,7 @@ pub fn block(
                     height - 1,
                 ));
             } else if skin == Arcade && d >= 2 {
-                let annex = b / 3;
+                let annex = b / 4;
                 wings.push(Wing::new(u, annex, height / 2, skin, Deck).shift(0, annex - b, 0));
                 wings.push(Wing::new(u, b - annex - 1, height, skin, Deck).shift(0, annex, 0));
             } else if style == 0 && w.max(d) > 1 {
@@ -429,10 +434,17 @@ pub fn block(
         let half = body.v / 2;
         body.v = (half - 1).max(3);
         body.b += half;
+        // A low service wing closes the back of deep residential
+        // terraces, leaving roof ridges only over the street houses.
+        let service = kind == Kind::Home && body.cap == Pitched && l == 2;
         let back = Wing {
+            skin: if service { Brownstone } else { body.skin },
+            cap: if service { Deck } else { body.cap },
             b: body.b - 2 * half,
-            h: if body.skin == Brownstone {
-                body.h - 1
+            h: if service {
+                body.h + 2
+            } else if body.skin == Brownstone {
+                body.h - 3
             } else {
                 body.h * 4 / 5
             },
@@ -468,7 +480,7 @@ pub fn block(
             && (m.cap == Pitched
                 || span >= 2
                     && l == 2
-                    && (matches!(style, 1 | 4) || style == 0 && m.b >= 0)
+                    && (style == 1 || matches!(style, 0 | 4) && m.b >= 0)
                     && m.h >= 20)
         {
             m.cap = Pitched;
@@ -526,8 +538,13 @@ impl Plot<'_> {
             let lo = m.a - m.u;
             let hi = m.a + m.u;
             let step = if m.skin == Brownstone { 12 } else { 20 };
+            let end = if m.skin == Brownstone && gap > 15 {
+                front + 6
+            } else {
+                d
+            };
             for a in (lo + step / 2..hi).step_by(step as usize) {
-                for b in (front + 1..d).step_by(3) {
+                for b in (front + 1..end).step_by(3) {
                     let (x, y) = self.point(a, b, 0);
                     self.p.line(
                         x - 2,
@@ -539,14 +556,18 @@ impl Plot<'_> {
                     self.p.line(x - 2, y, x + 2, y + 2, 0xa29681);
                 }
             }
-            if gap >= 6 {
+            if gap >= 6 && m.cap != Hipped {
                 for a in [lo + 2, hi - 2] {
                     self.at(a, front + 3, 0).shrub(3);
                 }
             }
         }
         // Low street fence, interrupted by the entrance paths.
-        if gap >= 5 && matches!(m.skin, Plaster | RedBrick | Brownstone) {
+        if gap >= 5
+            && matches!(m.skin, Plaster | RedBrick | Brownstone)
+            && m.cap != Hipped
+            && m.b >= 0
+        {
             let step = if m.skin == Brownstone { 12 } else { 20 };
             for a in m.a - m.u..m.a + m.u {
                 let t = (a - m.a + m.u) % step;
@@ -588,9 +609,9 @@ impl Plot<'_> {
         let shop = kind == Kind::Shop;
         let street = shop && m.z == 0;
         let pal = match skin {
-            Sandstone if self.seed % 3 == 1 => (0xddc4a1, 0x94735c, 0x9f392b),
-            Sandstone if self.seed % 3 == 2 => (0xdac6ac, 0x8e7262, 0x9f392b),
-            Sandstone => (0xe3d2b6, 0x97765a, 0x9f392b),
+            Sandstone if self.seed % 3 == 1 => (0xddc4a1, 0x785f51, 0x9f392b),
+            Sandstone if self.seed % 3 == 2 => (0xdac6ac, 0x806452, 0x9f392b),
+            Sandstone => (0xe3d2b6, 0x84664e, 0x9f392b),
             RedBrick if cap == Hipped => (0xf0ddc0, 0xb3a384, 0xaf5835),
             RedBrick if shop && !self.seed.is_multiple_of(2) => (0x9c5639, 0x642f22, 0x705a4a),
             RedBrick => (0x96492f, 0x693125, 0x505564),
@@ -602,7 +623,7 @@ impl Plot<'_> {
             Arcade => [
                 (0x9bbcd0, 0x3e5972, 0x334960),
                 (0x9ad0cd, 0x4e898a, 0x31545c),
-                (0xaaa9ce, 0x666594, 0x484563),
+                (0xaaa9ce, 0x666594, 0x44415f),
             ][self.seed as usize % 3],
             Hotel => (0xe3cca5, 0x725942, 0x745540),
             Mill => (0xbe8367, 0x825341, 0x82422e),
@@ -639,6 +660,10 @@ impl Plot<'_> {
             let rim = mix(base, IVORY, 142);
             let pane = if dir < 0 { 0x506579 } else { 0x364353 };
             let full = matches!(skin, Arcade | Hotel);
+            let glazing = skin == Arcade && h >= 30 && self.seed % 3 == 2 && street;
+            // Reserve the ribbon for small setback pavilions. A tower
+            // above a podium still needs its full stack of windows.
+            let upper = skin == Arcade && m.z > 0 && h <= 26;
             let front = dir < 0 && self.turn == 0 || dir > 0 && self.turn == 3;
             let bay = match skin {
                 Ribbon => 6,
@@ -696,11 +721,14 @@ impl Plot<'_> {
                     let val = (self.seed ^ (floor * 349 + col * 47 + dir * 5) as u32)
                         .wrapping_mul(0x83d2e9ab);
                     let chance = match skin {
+                        Ribbon if !shop && h > 20 => 19,
                         Ribbon => 0,
-                        Mill | Warehouse => 5,
-                        Arcade | Hotel => 32,
-                        RedBrick if shop => 14,
-                        RedBrick | Brownstone => 22,
+                        Mill | Warehouse => 4,
+                        Arcade | Hotel => 29,
+                        RedBrick if shop => 13,
+                        Sandstone if !front && width >= 48 => 49,
+                        Brownstone => 33,
+                        RedBrick => 24,
                         _ => 29,
                     };
                     let lit = self.night && (val ^ (val >> 11)) % 100 < chance;
@@ -712,25 +740,110 @@ impl Plot<'_> {
                         pane
                     };
                     let bottom = b - z - 2;
-                    if skin == Ribbon {
-                        p.rect(
-                            a,
-                            b - z - ht + 1,
-                            1,
-                            ht - 2,
-                            if lit {
-                                LIGHT
-                            } else if dir < 0 {
-                                if val % 4 == 1 { 0x7894ad } else { 0x607e9c }
-                            } else if val % 4 == 1 {
-                                0x4c6580
+                    if glazing || upper {
+                        // Deep lintels shade the glazing. Stagger the blinds
+                        // between neighbouring bays and keep the top row cool.
+                        let z = if upper { 1 } else { h / 2 };
+                        let trim = if dir < 0 { 0x68648c } else { 0x39375a };
+                        let pane = if dir < 0 { 0xafd1ef } else { 0x82aec8 };
+                        let divider = k == 0;
+                        let blind = (val >> 17) % 6;
+                        let warm = self.night && blind < if dir > 0 { 4 } else { 2 };
+                        let tint = if divider {
+                            trim
+                        } else if self.night {
+                            if dir < 0 { 0x96b0d4 } else { 0x7284a3 }
+                        } else if blind < 2 {
+                            mix(pane, IVORY, 74)
+                        } else {
+                            pane
+                        };
+                        if floor == 0 {
+                            p.rect(a, b - h + 1, 1, h - 1, trim);
+                            let gallery = h - z;
+                            let glass_height = if upper {
+                                (gallery - 3).clamp(5, 10)
                             } else {
-                                0x425871
-                            },
-                        );
+                                (gallery / 2).clamp(5, 9)
+                            };
+                            let head = b - h + 3;
+                            let opening = if dir > 0 {
+                                (glass_height - 2).max(4)
+                            } else {
+                                glass_height
+                            };
+                            p.rect(a, head, 1, opening, tint);
+                            if !divider {
+                                let shade = (blind % 3) as i32;
+                                if warm {
+                                    p.rect(a, head + 1 + shade, 1, opening - 1 - shade, LIGHT);
+                                }
+                                p.pixel(a, head, mix(trim, pane, 108));
+                                p.pixel(a, head + opening / 2, mix(tint, IVORY, 122));
+                            }
+                            p.pixel(a, head - 1, mix(rim, trim, 98));
+                            p.pixel(a, head + opening, edge);
+                            p.pixel(a, head + opening + 1, mix(trim, IVORY, 65));
+                            if !upper {
+                                p.rect(
+                                    a,
+                                    b - z - 2,
+                                    1,
+                                    3,
+                                    if dir < 0 { 0xa79ac1 } else { 0x827fa9 },
+                                );
+                                p.rect(a, b - z + 2, 1, z - 4, mix(base, INK, 74));
+                                if dir < 0 {
+                                    p.rect(
+                                        a,
+                                        b - z + 3,
+                                        1,
+                                        (z / 2).max(3),
+                                        if divider {
+                                            trim
+                                        } else if self.night {
+                                            0x869acc
+                                        } else {
+                                            0xb0d1ea
+                                        },
+                                    );
+                                    p.rect(
+                                        a,
+                                        b - 5,
+                                        1,
+                                        3,
+                                        if divider {
+                                            INK
+                                        } else if lit {
+                                            LIGHT
+                                        } else {
+                                            pane
+                                        },
+                                    );
+                                }
+                                p.pixel(a, b - z + 1, rim);
+                            }
+                        }
+                    } else if skin == Ribbon {
+                        let glass = if dir < 0 {
+                            if val % 4 == 1 { 0x7894ad } else { 0x607e9c }
+                        } else if val % 4 == 1 {
+                            0x4c6580
+                        } else {
+                            0x425871
+                        };
+                        p.rect(a, b - z - ht + 1, 1, ht - 2, glass);
+                        if lit && k >= 2 {
+                            p.rect(a, b - z - ht + 1, 1, 2, LIGHT);
+                        }
                         if shop && m.z == 0 && h > 17 && z == 0 && i < 13 {
-                            let paint = [0xc96f54, 0xcb956e, 0xdd7593][self.seed as usize % 3];
-                            p.rect(a, b - z - 4, 1, 2, paint);
+                            p.rect(
+                                a,
+                                b - 4,
+                                1,
+                                2,
+                                [0xc96f54, 0xcb956e, 0xdd7593][self.seed as usize % 3],
+                            );
                         }
                         p.pixel(a, b - z - 1, edge);
                     } else if cap == Hipped {
@@ -761,8 +874,14 @@ impl Plot<'_> {
                         if !front && floor == 1 {
                             p.rect(a, b - z - ht + 2, 1, ht - 3, mix(base, INK, 53));
                         }
-                        let glazed = ground || floor == 1 && h >= 27 && (col + 1) % 3 != 0;
-                        if glazed && (2..=4).contains(&k) && i < width - 1 {
+                        // A continuous run of deep bays on the long elevation
+                        // contrasts with the sparse small openings in the gable end.
+                        let glazed = ground
+                            || floor == 1
+                                && h >= 27
+                                && (!front || width > 35)
+                                && (col + 1) % 4 != 0;
+                        if glazed && (2..=if front { 4 } else { 5 }).contains(&k) && i < width - 1 {
                             let top = bottom - ht + 4;
                             p.rect(a, top - 1, 1, ht - 3, mortar);
                             p.rect(
@@ -783,7 +902,7 @@ impl Plot<'_> {
                             }
                             p.pixel(a, bottom, mix(base, IVORY, 95));
                         }
-                        if k == 0 && col % 3 == 0 && floor < 2 {
+                        if k == 0 && col % 4 == 0 && floor < 2 {
                             p.rect(a, b - z - ht + 2, 1, ht - 3, mix(base, INK, 72));
                         }
                     } else if skin == Brownstone && !front && !shop {
@@ -826,7 +945,7 @@ impl Plot<'_> {
                         p.pixel(a, b - z - ht + 1, rim);
                     } else if ind {
                         if floor == 0 {
-                            p.pixel(a, b - 1, if i % 4 < 2 { 0x4b4236 } else { 0xf3be4f });
+                            p.rect(a, b - 2, 1, 2, if i % 4 < 2 { 0x4b4236 } else { 0xf3be4f });
                             if front && i % 22 > 8 {
                                 p.rect(a, b - 6, 1, 5, if i % 22 == 9 { INK } else { edge });
                             }
@@ -893,23 +1012,35 @@ impl Plot<'_> {
             if cap == Pitched && skin == Sandstone {
                 for f in 1..courses {
                     let z = h * f / courses;
-                    p.line(x, y - z - 1, end, rear - z - 1, mix(base, INK, 72));
-                    p.line(x, y - z, end, rear - z, mix(base, INK, 146));
+                    p.line(
+                        x,
+                        y - z - 1,
+                        end,
+                        rear - z - 1,
+                        mix(base, INK, if front { 44 } else { 101 }),
+                    );
+                    p.line(
+                        x,
+                        y - z,
+                        end,
+                        rear - z,
+                        mix(base, INK, if front { 93 } else { 150 }),
+                    );
                     p.line(x, y - z + 1, end, rear - z + 1, mix(base, IVORY, 104));
                 }
+                p.line(x, y - h + 1, end, rear - h + 1, mix(base, INK, 146));
                 p.line(x, y - h + 2, end, rear - h + 2, mix(base, INK, 93));
+                if !front {
+                    // Recess the wall immediately below the overhanging tiles.
+                    p.line(x, y - h + 3, end, rear - h + 3, mix(base, INK, 86));
+                    p.line(x, y - h + 4, end, rear - h + 4, mix(base, IVORY, 96));
+                }
             }
             if street && cap == Deck {
                 let stone = if dir < 0 { 0xe4d8bb } else { 0xb1a189 };
                 p.line(x, y - 1, end, rear - 1, stone);
                 p.line(x, y - 2, end, rear - 2, mix(stone, INK, 78));
-                if skin == Arcade && h >= 30 && self.seed % 3 == 2 {
-                    for s in 0..4 {
-                        let col = if s == 3 { rim } else { mix(base, INK, 161) };
-                        p.line(x, y - 14 + s, end, rear - 14 + s, col);
-                    }
-                }
-                if full && h >= 17 {
+                if full && !glazing && h >= 17 {
                     let sill = y - h + 12;
                     p.line(x, sill, end, sill - width / 2, mix(base, INK, 135));
                     p.line(x, sill + 1, end, sill + 1 - width / 2, rim);
@@ -957,16 +1088,16 @@ impl Plot<'_> {
                 p.line(x, y - h + 2, end, rear - h + 2, stone);
                 p.line(x, y - 7, end, rear - 7, stone);
             }
-            if self.night && street && front && width >= 14 {
+            if self.night && street && !glazing && front && width >= 14 {
                 let neon = [0xc96091, 0x78d5da, 0x9483ce, 0x78d5da, 0xc96091, 0xffb865]
                     [(self.seed as usize + u as usize / 4 + v as usize) % 6];
-                let a = x + dir * 6;
+                let a = x + dir * (width / 3).clamp(6, 14);
                 if h > 18 {
                     p.rect(a - 4, y - 21, 10, 11, mix(base, neon, 126));
                     p.rect(a - 2, y - 23, 6, 15, mix(base, neon, 220));
                     p.rect(a - 1, y - 22, 4, 13, neon);
                     for dy in [0, 5, 9] {
-                        p.pixel(a, y - 22 + dy, IVORY);
+                        p.rect(a, y - 22 + dy, 2, 2, if dy == 5 { 0xffd693 } else { IVORY });
                     }
                 } else {
                     p.rect(a - 7, y - 11, 11, 5, mix(neon, IVORY, 88));
@@ -1193,7 +1324,7 @@ impl Plot<'_> {
         let sign = if matches!(self.turn, 0 | 3) { 1 } else { -1 };
         let step = if self.turn < 2 { 1 } else { -1 };
         let rise = (8 + m.u / m.bays / 3).min(11);
-        let roof = [0xba5338, 0x962a1f, 0xc4623c, 0x932319, 0xc2794e, 0xa53728];
+        let roof = [0xb24d35, 0x902619, 0xbe5d38, 0x871e19, 0xc2794e, 0xa53728];
         for j in 0..m.bays {
             let a = step * (-m.u + 2 * m.u * j / m.bays);
             let b = step * (-m.u + 2 * m.u * (j + 1) / m.bays);
@@ -1211,7 +1342,7 @@ impl Plot<'_> {
             let (light, shade) = if self.snow {
                 (SNOW, 0xbaced1)
             } else {
-                (mix(base, IVORY, 43), mix(base, 0x71241a, 34))
+                (mix(base, IVORY, 46), mix(base, 0x6a1b14, 45))
             };
             let p = &mut self.p;
             p.poly(&[l, back_l, rear, q], light);
@@ -1224,16 +1355,39 @@ impl Plot<'_> {
                 p.pixel(q.0, q.1 + 5, mix(tint, INK, 116));
                 p.line(l.0, l.1 + 1, r.0, r.1 + 1, mix(endwall, IVORY, 97));
             }
-            p.line(l.0, l.1, q.0, q.1, mix(base, INK, 100));
-            p.line(q.0, q.1, r.0, r.1, base);
-            p.line(r.0, r.1, back_r.0, back_r.1, 0x693f33);
+            p.line(l.0, l.1, q.0, q.1, mix(base, INK, 158));
+            p.line(q.0, q.1, r.0, r.1, mix(base, INK, 76));
             p.line(l.0, l.1, r.0, r.1, 0x836552);
-            p.line(q.0, q.1, rear.0, rear.1, mix(light, IVORY, 48));
+            // Ridge tiles have a dark back edge. A narrow projecting
+            // fascia casts a continuous shadow across the long elevation.
+            let ridge = if self.snow {
+                0xb0c6d8
+            } else {
+                mix(base, INK, 177)
+            };
+            p.line(q.0, q.1, rear.0, rear.1, ridge);
+            p.line(q.0, q.1 + 1, rear.0, rear.1 + 1, mix(light, IVORY, 43));
+            p.line(rear.0, rear.1, back_r.0, back_r.1, INK);
+            p.line(r.0, r.1 - 1, back_r.0, back_r.1 - 1, mix(shade, INK, 114));
+            p.line(r.0, r.1, back_r.0, back_r.1, 0x442b29);
             if j == 0 {
                 p.line(l.0, l.1, back_l.0, back_l.1, INK);
+                p.line(back_l.0, back_l.1, rear.0, rear.1, INK);
             }
-            let (x, y) = (q.0 + (rear.0 - q.0) / 16, q.1 + (rear.1 - q.1) / 16);
-            let z = y - 8 - j.rem_euclid(2);
+            // Tile seams fade toward the eaves. The stacks sit slightly
+            // back from the gable so they never conceal the attic vents.
+            if !self.snow {
+                let d = (rear.0 - q.0).abs();
+                let way = (rear.0 - q.0).signum();
+                for run in (3..d - 2).step_by(6) {
+                    let px = q.0 + way * run;
+                    let py = q.1 + (rear.1 - q.1) * run / d;
+                    p.pixel(px, py + 2, mix(shade, light, 86));
+                    p.pixel(px + way, py + 2, mix(shade, INK, 29));
+                }
+            }
+            let (x, y) = (q.0 + (rear.0 - q.0) / 18, q.1 + (rear.1 - q.1) / 18);
+            let z = y - 9 - j.rem_euclid(2);
             p.rect(x - 2, z, 5, y - z + 4, 0x643e30);
             p.rect(x - 2, z, 2, y - z + 3, 0x90563b);
             p.rect(x - 3, z - 1, 6, 2, INK);

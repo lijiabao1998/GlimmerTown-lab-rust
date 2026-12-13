@@ -777,7 +777,7 @@ impl Game {
         if self.state.town.n != 20 && self.state.town.day.saturating_add(1).is_multiple_of(4) {
             self.state.town.commute = self.state.life.commute_penalties(&self.state.town);
         }
-        self.state.town.tick();
+        let survey = self.state.town.tick_before_survey();
         if self.mayor && self.state.town.day.is_multiple_of(self.pace) {
             self.mayor_step();
         }
@@ -792,6 +792,13 @@ impl Game {
             let t = &mut self.state.town;
             t.access_jobs = self.state.life.labor_access(t, &self.stats);
             t.opportunity_scores = self.state.life.opportunity_scores(t);
+            if let Some(survey) = survey {
+                t.finish_survey(
+                    survey,
+                    self.state.life.take_district_scores(),
+                    self.state.life.district_parking(),
+                );
+            }
             // Initial network build and first day each consume one grace step.
             let steps = if t.day == 2 && t.mobility_grace == 14 {
                 2
@@ -800,15 +807,12 @@ impl Game {
             };
             t.mobility_grace = t.mobility_grace.saturating_sub(steps);
         }
-        self.state.council.set_riders(self.state.life.riders());
-        self.state.council.tick(&mut self.state.town, &self.stats);
         let t = &mut self.state.town;
-        if !t.sandbox {
-            t.cash = t.cash.saturating_add(self.state.life.revenue());
-            if t.n == 20 {
-                t.cash = t.cash.max(0);
-            }
-        }
+        let transport = self.state.life.settlement(t);
+        let posted = t.book_transport(transport);
+        self.stats.market.transport_balance = if t.sandbox { 0. } else { transport };
+        self.state.council.set_riders(self.state.life.riders());
+        self.state.council.tick(t, &self.stats);
         if let Some(info) =
             self.state
                 .awards
@@ -832,7 +836,7 @@ impl Game {
             &self.state.town,
             &self.stats,
             self.state.life.riders(),
-            self.state.life.revenue(),
+            posted,
         );
         self.dirty = true;
     }
@@ -849,11 +853,18 @@ impl Game {
                 self.state.elapsed_day -= 0.9;
                 self.day();
             }
+            // The paused dispatcher may reserve a vehicle. Its position
+            // changes only when the daily clock advances.
+            self.state
+                .town
+                .rescue_until(self.state.elapsed_day, &self.stats);
             if self.seconds - self.last_save >= 25. {
                 self.auto();
             }
         }
-        self.state.life.advance(dt, self.state.hour);
+        self.state
+            .life
+            .advance_with(dt, self.state.hour, &self.state.town, &self.stats);
     }
 
     pub fn apply(&mut self, a: Action) {

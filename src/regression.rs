@@ -16,6 +16,7 @@ use crate::{
     world::{Scene, View},
 };
 use std::path::Path;
+mod district;
 
 const N: usize = 72;
 

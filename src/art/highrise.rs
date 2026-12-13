@@ -44,7 +44,7 @@ pub fn tower(
         s.awning(r - 3, r - 3);
     }
     if n == 3 && homes {
-        let mut wings = [(-20, -20, 255), (-20, 20, 193), (20, -20, 132)];
+        let mut wings = [(-20, -20, 252), (-20, 20, 189), (20, -20, 132)];
         wings.sort_by_key(|&(u, v, _)| s.point(u, v, 0).1);
         // Each bridge starts at a wall and ends at the adjacent wall.
         // Its near end gets clipped by the next shaft, even after a turn.
@@ -62,7 +62,8 @@ pub fn tower(
                     s.p.rect(x, y - 3, 1, 7, 0x794c3f);
                     s.p.rect(x, y - 2, 1, 5, IVORY);
                     if k % 5 != 0 {
-                        s.p.rect(x, y - 1, 1, 3, if night { LIGHT } else { 0x587986 });
+                        let glass = if night && k % 10 < 5 { LIGHT } else { 0x587986 };
+                        s.p.rect(x, y - 1, 1, 3, glass);
                     }
                 }
             }
@@ -143,7 +144,9 @@ impl Plot<'_> {
             _ => (0x9db8bc, 0x506f7b, 0x486a73),
         };
         let homes = homes || r <= 5;
-        let floors = (h / if homes && r > 6 { 11 } else { 7 }).max(1);
+        // A mechanical storey behind the parapet sets the top windows back.
+        let room_height = if homes && r > 6 && h > 48 { h - 4 } else { h };
+        let floors = (room_height / if homes && r > 6 { 11 } else { 7 }).max(1);
         let bays = (2 * r / if homes && r > 6 { 7 } else { 6 }).max(1);
         let p = &mut self.p;
         for (sign, c) in [(-1, facade.0), (1, facade.1)] {
@@ -152,8 +155,8 @@ impl Plot<'_> {
             p.line(end, y, end, roof, INK);
             p.line(x, front, end, y, INK);
             for f in 0..floors {
-                let z = h * f / floors;
-                let fh = h * (f + 1) / floors - z;
+                let z = room_height * f / floors;
+                let fh = room_height * (f + 1) / floors - z;
                 if !homes {
                     p.line(x, front - z, end, y - z, 0x31465f);
                     p.line(
@@ -174,26 +177,34 @@ impl Plot<'_> {
                         .wrapping_mul(0x85ebca6b);
                     // Light individual rooms, including a narrow frame and
                     // the glow of the reveals on the walls of broad towers.
-                    let lit = self.night && (hash ^ (hash >> 11)) % 10 < if homes { 5 } else { 4 };
+                    let chance = if r <= 5 {
+                        58
+                    } else if homes {
+                        49
+                    } else {
+                        33
+                    };
+                    let lit = self.night && (hash ^ (hash >> 11)) % 100 < chance;
                     if homes {
                         let top = b - fh + 4;
-                        let height = if r > 6 { 5 } else { (fh - 3).clamp(4, 5) };
-                        let glass = if lit {
-                            LIGHT
-                        } else if sign < 0 {
-                            0x273952
+                        let height = if r > 6 { 5 } else { (fh - 2).clamp(4, 5) };
+                        let glass = if sign < 0 { 0x273952 } else { 0x313448 };
+                        if lit {
+                            // Warm reveals and a partly drawn blind. Use the
+                            // graded room light even on the brightest pane.
+                            let span = if r > 6 { 5 } else { 4 };
+                            let reveal = mix(c, 0xd4995e, 156);
+                            p.rect(a - 2, top - 1, span, height + 2, reveal);
+                            p.rect(a - 1, top, 3, height, LIGHT);
+                            if hash & 4 == 0 {
+                                p.rect(a - 1, top, 3, 1, mix(reveal, IVORY, 92));
+                            }
+                            if hash & 8 != 0 {
+                                p.pixel(a, top + height / 2, 0xe7b780);
+                            }
                         } else {
-                            0x313448
-                        };
-                        if lit && r > 6 {
-                            p.rect(a - 2, top - 1, 5, height + 2, mix(c, 0xf4ba80, 91));
-                        }
-                        p.rect(a - 1, top, 3, height, if lit { 0xdeab6b } else { 0x202b44 });
-                        p.rect(a - 1, top + 1, if r > 6 { 3 } else { 2 }, height - 2, glass);
-                        if lit && r > 6 {
-                            p.rect(a, top + 1, 1, height - 2, 0xe1af73);
-                            p.rect(a - 1, top + 2, 3, 1, 0xf4c993);
-                        } else if !lit {
+                            p.rect(a - 1, top, 3, height, 0x202b44);
+                            p.rect(a - 1, top + 1, if r > 6 { 3 } else { 2 }, height - 2, glass);
                             p.pixel(a - 1, top + 1, 0x607082);
                         }
                         p.rect(a - 1, top + height, 3, 1, mix(c, INK, 43));

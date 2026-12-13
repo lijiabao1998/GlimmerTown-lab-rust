@@ -375,6 +375,24 @@ struct Generator {
 }
 // T471 L90364. Inputs are thousandths, dispatch is a two-decimal
 // reading, and the delivered district lighting is a three-decimal reading.
+fn published_dispatch(units: f64) -> i64 {
+    let scaled = units * 100.;
+    let cents = if scaled.fract() == 0.5 && units.mul_add(100., -scaled) < 0. {
+        scaled.floor()
+    } else {
+        scaled.round()
+    };
+    cents as i64 * 10
+}
+
+#[test]
+fn t471_dispatch_keeps_the_side_of_a_binary_half_cent() {
+    // 87263 D3. Pump, industry, shop, industry, then public lighting.
+    let peak = 1.6 + 1.648 + 1.071 + 1.648 + 0.218;
+    assert_eq!(published_dispatch(peak), 6180);
+    assert_eq!(published_dispatch(peak.next_up()), 6190);
+}
+
 fn night_service(service: i64, demand: i64, available: i64) -> i64 {
     let demand_hundredths = (demand + 5) / 10;
     if demand_hundredths == 0 {
@@ -754,6 +772,10 @@ impl Town {
             reserve: bool,
         }
         let mut demand = vec![0i64; electric.available.len()];
+        // L90393 and L90364 add individually rounded loads in root order
+        // before publishing two decimals. A half-cent can fall on either
+        // side of the threshold. Keep the binary sum for those ties.
+        let mut peak = vec![0f64; electric.available.len()];
         let mut physical = vec![false; electric.available.len()];
         let mut loads: [Vec<Load>; 4] = Default::default();
         let mut offpeak = vec![[0i64; 2]; electric.available.len()];
@@ -871,6 +893,7 @@ impl Town {
                             p = (p * 97 + 50) / 100;
                         }
                         demand[g] += i64::from(p);
+                        peak[g] += f64::from(p) / 1000.;
                         for (slot, period) in [0, 2].into_iter().enumerate() {
                             let mut q = self
                                 .policy_demand(
@@ -929,6 +952,7 @@ impl Town {
                     served_lights += night_service(service, offpeak[g][1], available);
                     lighting[g] = amount;
                     demand[g] += amount;
+                    peak[g] += amount as f64 / 1000.;
                     used_power += amount;
                 }
                 // T471 L90364, L90399, L90403–04. Legacy pools distribute
@@ -941,7 +965,12 @@ impl Town {
                 *cap = if physical[g] {
                     dispatched
                 } else {
-                    (dispatched + 5) / 10 * 10
+                    let measured = if dispatched == demand[g] {
+                        peak[g]
+                    } else {
+                        dispatched as f64 / 1000.
+                    };
+                    published_dispatch(measured)
                 };
             }
         }

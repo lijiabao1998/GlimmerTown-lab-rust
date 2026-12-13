@@ -4,6 +4,18 @@ use crate::catalog::{self, Class, Entry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+// Match toFixed for the non-negative magnitudes in ledgers and reviews. Multiplication alone
+// can turn a value just below the half-cent into an apparent tie (2.675).
+pub(crate) fn fixed(value: f64, scale: f64) -> f64 {
+    let scaled = value * scale;
+    let below_tie = scaled.fract() == 0.5 && value.mul_add(scale, -scaled) < 0.;
+    if below_tie {
+        scaled.floor() / scale
+    } else {
+        scaled.round() / scale
+    }
+}
+
 mod daily;
 mod disasters;
 mod grid;
@@ -199,9 +211,9 @@ pub struct Town {
     pub(crate) sequence: sequence::Sequence,
     pub(crate) ailments: BTreeSet<usize>,
     #[serde(default)]
-    sick_days: BTreeMap<usize, u8>,
+    pub(crate) sick_days: BTreeMap<usize, u8>,
     #[serde(default)]
-    deaths: BTreeMap<usize, u8>,
+    pub(crate) deaths: BTreeMap<usize, u8>,
     pub(crate) access_jobs: BTreeMap<usize, f64>,
     pub(crate) mobility_grace: u8,
     pub(crate) commute: BTreeMap<usize, f64>,
@@ -338,6 +350,9 @@ fn around(i: usize, n: usize, size: usize, r: usize) -> impl Iterator<Item = usi
 }
 
 impl Town {
+    pub(crate) fn junction_load(&self, i: usize) -> f64 {
+        f64::from(self.road_load.get(&i).copied().unwrap_or(0.))
+    }
     pub fn generate(n: usize, seed: u32, difficulty: u8) -> Self {
         let n = n.clamp(N, 1000);
         let difficulty = difficulty.min(3);

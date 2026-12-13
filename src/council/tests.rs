@@ -562,3 +562,109 @@ fn t793_daily_fee_rounds_once_per_group_and_ignores_pending_city_toggles() {
     c.sync(&mut t);
     assert_eq!(t.policy.daily_cost, 7);
 }
+
+#[test]
+fn policy_probe_t793_eleven_junctions_cancel_overlap_and_review() {
+    // qa/policy-probe.mjs, standard difficulty, 777. Only the Council
+    // clock advances so no population, services or traffic confound the probe.
+    let mut t = Town::generate(72, 777, 1);
+    let mut c = Council::default();
+    let mut s = t.stats();
+    c.commission_plan(29, 0, &mut t, &s);
+    assert!(c.plans.is_empty());
+    for x in 24..48 {
+        t.place(72 * 37 + x, Kind::Road).unwrap();
+        if x % 2 == 1 && x < 47 {
+            t.place(72 * 38 + x, Kind::Road).unwrap();
+        }
+    }
+    s = t.stats();
+    s.market.public_staff_fill = None;
+    s.income = 0;
+    let initial = t.cash;
+    for key in [31, 32, 34] {
+        c.commission_plan(key, 0, &mut t, &s);
+    }
+    assert!(c.plans.is_empty());
+    assert_eq!(initial, t.cash);
+    for key in [29, 30] {
+        c.commission_plan(key, 0, &mut t, &s);
+    }
+    assert_eq!(t.cash, initial - 1150);
+    c.sync(&mut t);
+    assert_eq!(t.policy.daily_cost, 5);
+    for (day, count, charge) in [(4, 0, 6), (8, 2, 8), (12, 3, 9), (16, 4, 10), (18, 5, 11)] {
+        let n = (day - t.day) as usize;
+        close_days(&mut c, &mut t, &s, n);
+        c.tick(&mut t, &s);
+        assert_eq!(t.policy.daily_cost, charge);
+        assert_eq!(c.junctions.len(), count);
+    }
+    assert_eq!(
+        c.junctions.keys().copied().collect::<Vec<_>>(),
+        [2689, 2691, 2693, 2695, 2697]
+    );
+    assert_eq!(c.plans[&29].deployment().unwrap(), "路口 5/10　對照 1");
+    assert_eq!(c.plans[&30].deployment().unwrap(), "路口 5/8　對照 3");
+    let factor = t.policy.junction_factor(&t, &s, 2689, 1);
+    assert!((factor - 1. / (1. + 2.79 / 14.)).abs() < 1e-10);
+    assert_eq!(t.policy.junction_factor(&t, &s, 2690, 0), 1.);
+    c = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    assert!(c.valid());
+    c.decide(30, 2, t.day);
+    c.decide(30, 2, t.day);
+    assert!(c.junctions.is_empty());
+    c.sync(&mut t);
+    assert_eq!(t.policy.daily_cost, 5);
+    close_days(&mut c, &mut t, &s, 30);
+    let p = &c.plans[&29];
+    assert_eq!((p.live, p.reviews, p.verdict), (34, 1, 1));
+    assert_eq!((p.score, p.confidence), (118, 79));
+    assert_eq!(p.review_milli, Some([1183, 793]));
+    let mut saved = serde_json::to_value(&c).unwrap();
+    let mut restored: Council = serde_json::from_value(saved.clone()).unwrap();
+    assert!(restored.valid());
+    assert_eq!(restored.plans[&29].review_milli, Some([1183, 793]));
+    restored.plans.get_mut(&29).unwrap().review_milli = Some([1183, 1001]);
+    assert!(!restored.valid());
+    saved["plans"]["29"]
+        .as_object_mut()
+        .unwrap()
+        .remove("review_milli");
+    let old: Council = serde_json::from_value(saved).unwrap();
+    assert!(old.valid());
+    assert_eq!(old.plans[&29].review_milli, None);
+    assert_eq!((old.plans[&29].score, old.plans[&29].confidence), (118, 79));
+    c = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    assert_eq!(c.junctions.len(), 5);
+    close_days(&mut c, &mut t, &s, 12);
+    c.decide(29, 0, t.day);
+    assert_eq!(c.plans[&29].next, 0);
+    c.decide(29, 1, t.day);
+    assert_eq!(c.plans[&29].next, 90);
+    c.decide(29, 2, t.day);
+    c.sync(&mut t);
+    assert_eq!(t.policy.daily_cost, 0);
+    assert!(c.junctions.is_empty());
+}
+
+#[test]
+fn street_budget_is_charged_only_for_eligible_affordable_targets() {
+    let mut t = Town::generate(72, 777, 1);
+    let mut c = Council::default();
+    for i in [2688, 2689, 2690, 2761] {
+        t.place(i, Kind::Road).unwrap();
+    }
+    let s = t.stats();
+    t.cash = 649;
+    c.commission_plan(29, 0, &mut t, &s);
+    assert_eq!(t.cash, 649);
+    assert!(c.plans.is_empty());
+    t.cash = 650;
+    c.commission_plan(29, 0, &mut t, &s);
+    assert_eq!(t.cash, 0);
+    assert_eq!(c.plans[&29].deployment().unwrap(), "路口 0/1　對照 0");
+    c.decide(29, 2, t.day);
+    assert_eq!(t.cash, 0);
+    assert!(c.plans.is_empty());
+}

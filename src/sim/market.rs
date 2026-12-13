@@ -5,9 +5,14 @@ use super::*;
 mod banks;
 #[path = "firm.rs"]
 mod firm;
+#[path = "growth.rs"]
+mod growth;
 #[path = "households.rs"]
 mod households;
 
+// Morning observations are consumed after the district capability survey.
+pub(super) type PayRow = (usize, i32, f64, f64);
+pub(super) type Payroll = Vec<PayRow>;
 const FOOD: usize = 0;
 const GOODS: usize = 1;
 const FUEL: usize = 2;
@@ -23,21 +28,13 @@ fn fix(x: f64, scale: f64) -> f64 {
 // L76480. Number.toFixed rounds the binary input, not the already
 // rounded product with 100. At a halfway product retain its residual.
 fn payroll(x: f64) -> f64 {
-    let scaled = x * 100.;
-    if scaled.fract() == 0.5 && x.mul_add(100., -scaled) < 0. {
-        scaled.floor() / 100.
-    } else {
-        scaled.round() / 100.
-    }
+    banks::fixed(x, 100.)
 }
 fn labor_rate(headcount: f64, workers: i32) -> f64 {
-    let rate = headcount / f64::from(workers.max(1));
-    let scaled = rate * 1e4;
-    if scaled.fract() == 0.5 && rate.mul_add(1e4, -scaled) < 0. {
-        scaled.floor() / 1e4
-    } else {
-        scaled.round() / 1e4
-    }
+    banks::fixed(headcount / f64::from(workers.max(1)), 1e4)
+}
+pub(super) fn resident_pay(purchase: f64, band: usize) -> f64 {
+    banks::fixed(purchase * [1.18, 1., 0.88][band], 1000.)
 }
 fn sample(x: f64) -> f64 {
     fix(x, 1000.)
@@ -88,15 +85,24 @@ fn prices(day: u32, s: usize) -> [f64; 6] {
 struct Partners {
     #[serde(default)]
     hidden: f64,
+    #[serde(default)]
+    knowledge: f64,
+    #[serde(default = "normal_delivery")]
+    delivery: f64,
     price: [f64; 6],
     available: [f64; 6],
     demand: [f64; 6],
     delay: f64,
 }
+fn normal_delivery() -> f64 {
+    1.
+}
 impl Default for Partners {
     fn default() -> Self {
         Self {
             hidden: 0.,
+            delivery: 1.,
+            knowledge: 0.,
             price: [1.; 6],
             available: [1.; 6],
             demand: [1.; 6],
@@ -107,6 +113,8 @@ impl Default for Partners {
 impl Partners {
     fn valid(&self) -> bool {
         (0.0..=1.).contains(&self.hidden)
+            && (0.0..=1.).contains(&self.knowledge)
+            && (0.0..=1.).contains(&self.delivery)
             && self.price.iter().all(|p| (0.68..=1.55).contains(p))
             && self.available.iter().all(|p| (0.0..=1.08).contains(p))
             && self.demand.iter().all(|p| (0.0..=1.12).contains(p))
@@ -175,6 +183,7 @@ impl Partners {
         } else {
             0.
         };
+        let mut skills = [0.98, 0.60, 0.28, 0.30, 0.48, 0.74];
         let mut delay = [0.14, 0.14, 0.18, 0.13, 0.04, 0.10];
         let mut prices = [1.18, 0.80, 0.91, 0.87, 1.03, 1.10];
         let mut availability = [0.84, 0.77, 0.70, 0.73, 0.86, 0.81];
@@ -182,6 +191,7 @@ impl Partners {
         for (j, phase) in [7., 31., 61., 97., 127., 163.].into_iter().enumerate() {
             let wave = 0.5 + 0.5 * ((f64::from(day) + phase) * 0.043).sin();
             let d = (delay[j] + (load - 0.72).max(0.) * 0.45 + (1. - port) * 0.18).clamp(0., 0.95);
+            skills[j] = banks::fixed(skills[j] * demand[j] * (1. - 0.08 * d), 1e4);
             delay[j] = fix(d, 1e4);
             prices[j] = fix(prices[j] * (1. + 0.20 * d), 1e4);
             availability[j] = fix(
@@ -239,13 +249,22 @@ impl Partners {
                         .zip(upstream)
                         .map(|(n, x)| f64::from(n) * x)
                         .sum::<f64>();
-                    result.hidden +=
+                    // L107650–64. Each commodity reports a rounded upstream
+                    // concentration before the volume-weighted portfolio pass.
+                    let hidden =
                         f64::from(dominant) * 0.30 + tier * 0.38 + f64::from(busiest) * 0.32;
+                    result.hidden +=
+                        banks::fixed(hidden / f64::from(volume), 1e4) * f64::from(volume);
                     result.price[k] = average(prices);
                     result.available[k] = average(availability);
                 } else {
                     result.demand[k] = average(demand);
                 }
+                result.knowledge += shares
+                    .iter()
+                    .zip(skills)
+                    .map(|(&n, k)| f64::from(n) * k)
+                    .sum::<f64>();
                 wait += shares
                     .iter()
                     .zip(delay)
@@ -254,10 +273,27 @@ impl Partners {
                 shipped += f64::from(volume);
             }
         }
-        result.hidden = fix(
+        result.hidden = banks::fixed(
             result.hidden / f64::from(r.imports.iter().sum::<i32>().max(1)),
             1e4,
         );
+        // L107664. The knowledge index includes both flows. Delivery
+        // covers imports alone but uses the unrounded delay of all routes.
+        if shipped > 0. {
+            result.knowledge = banks::fixed(result.knowledge / shipped, 1e4);
+            let imports = r.imports.iter().sum::<i32>();
+            if imports > 0 {
+                let availability = r
+                    .imports
+                    .iter()
+                    .zip(result.available)
+                    .map(|(&n, a)| f64::from(n) * a)
+                    .sum::<f64>()
+                    / f64::from(imports);
+                result.delivery =
+                    banks::fixed(sat(availability * (1. - 0.38 * wait / shipped)), 1e4);
+            }
+        }
         result.delay = if shipped > 0. {
             fix(wait / shipped, 1e4)
         } else {
@@ -269,11 +305,18 @@ impl Partners {
 
 #[derive(Clone, Debug, Default)]
 pub struct MarketReport {
+    // Transient survey input. Morning land values survive same-day crime,
+    // fire and demolition. Accessibility comes from the day's T491 pass.
+    pub(super) land_snapshot: BTreeMap<usize, f64>,
+    pub(crate) night_safety: Option<f64>,
+    pub(super) access_snapshot: BTreeMap<usize, [u8; 5]>,
+    pub(super) parking_snapshot: BTreeMap<usize, u8>,
     pub public_staff_fill: Option<f64>,
     pub indicators: Option<[f64; 4]>,
     pub active_positions: BTreeMap<usize, f64>,
     pub residents: BTreeMap<usize, i32>,
     pub rating: Option<u8>,
+    pub transport_balance: f64,
     pub taxes: [f64; 3],
     pub workers: i32,
     pub employed: f64,
@@ -320,7 +363,7 @@ pub struct MarketState {
     pub plots: BTreeMap<usize, (u8, u8)>,
     pub(super) housing_demands: [f64; 4],
     pub(super) affordability: [f64; 4],
-    pub(super) remainder: i32,
+    pub(super) remainder: f64,
     pub supplies: f64,
     pub trade_capacity: i32,
     pub remaining: i32,
@@ -370,7 +413,7 @@ impl Default for MarketState {
             plots: BTreeMap::new(),
             housing_demands: [0.; 4],
             affordability: [1.; 4],
-            remainder: 0,
+            remainder: 0.,
             supplies: 0.,
             trade_capacity: 0,
             remaining: 0,
@@ -413,16 +456,16 @@ impl Default for MarketState {
 impl MarketState {
     // L74702, L93729–34 and L93747–76. Population pays one step per
     // settlement. Stars pay the new rating, not the difference in ratings.
-    pub(super) fn balance(
-        &mut self,
-        t: &Town,
-        s: &Stats,
-        opened: &[usize],
-        accounts: (f64, f64, f64),
-    ) {
+    pub(super) fn balance(&mut self, t: &Town, s: &Stats, opened: &[usize], accounts: &[PayRow]) {
         let mut report = std::mem::take(&mut self.household);
         report.close(t, self, s, opened, accounts);
         self.household = report;
+    }
+    pub(super) fn growth_modifier(&self) -> f64 {
+        growth::feedback(
+            self.household.mobility_growth(),
+            self.household.finance_growth(),
+        )
     }
     pub(super) fn housing_adjustment(&self) -> f64 {
         self.household.rent()
@@ -465,7 +508,7 @@ impl MarketState {
             && self.partners.valid()
             && self.milestones <= 8
             && self.best_stars <= 5
-            && (-50..50).contains(&self.remainder)
+            && (-50.0..50.0).contains(&self.remainder)
             && self.plots.iter().all(|(&i, &(density, wealth))| {
                 i < 1_000_000 && (1..=5).contains(&density) && wealth < 3
             })
@@ -835,6 +878,7 @@ struct Housing {
     wealth: f64,
     social: i32,
     adjustment: f64,
+    levy: f64,
     values: Vec<(usize, i32, f64)>,
     residents: BTreeMap<usize, i32>,
 }
@@ -1037,7 +1081,16 @@ impl Census {
                 _ => {}
             }
         }
-        sites.land_taxes(t, &s.coverage, &s.fumes);
+        for &(i, residents, wealth) in &sites.housing.values {
+            let land = s
+                .market
+                .land_snapshot
+                .get(&i)
+                .copied()
+                .unwrap_or_else(|| land_at(t, i, &s.coverage, &s.fumes));
+            sites.housing.adjustment +=
+                residents as f64 * (wealth * (1. + 0.15 * (land - 128.) / 128.) - 1.);
+        }
         capacity[0] += sites.housing.adjustment;
         std::array::from_fn(|i| capacity[i] * rates[i])
     }
@@ -1181,7 +1234,14 @@ impl Census {
         for &(i, residents, tax) in &self.housing.values {
             let land = land_at(t, i, coverage, fumes);
             let base = residents as f64 * tax * (1. + 0.15 * (land - 128.) / 128.);
-            self.housing.adjustment += base - residents as f64;
+            // L93607 taxes individual homes in tile order. Multiplying
+            // after the sum changes six-decimal half-cent boundaries.
+            self.housing.adjustment -= residents as f64;
+            self.housing.levy += residents as f64
+                * 0.12
+                * f64::from(t.policy.tax_r)
+                * tax
+                * (1. + (land - 128.) / 128. * 0.15);
             self.residential_base.push((i, 0, base));
         }
     }
@@ -1397,7 +1457,7 @@ impl Census {
         let closing_day = t.day.saturating_add(1);
         let ext = partners.quote(closing_day, t.season());
         let hold = t.policy.stockpile;
-        let solvent = t.cash > 0 || (t.cash == 0 && prev.remainder >= 0);
+        let solvent = t.cash > 0 || (t.cash == 0 && prev.remainder >= 0.);
         let subsidy = if hold { 0.75 } else { 0. };
         let seasonal = [1., 1.15, 1.4, 0.4][t.season()];
         let harvest = if prev.fertilizer && fert > 0. {
@@ -1550,6 +1610,15 @@ impl Census {
             .clamp(0.82, 1.32);
         let living = price_food * 0.55 + price_goods * 0.45;
         let purchasing = purchase(living);
+        #[cfg(test)]
+        if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
+            println!(
+                "SPENDING,{},{},{purchasing},{pressure},{happy},{living},{}",
+                t.seed,
+                t.day + 1,
+                prev.household.spending()
+            );
+        }
         let commerce =
             ((0.72 + 0.28 * purchasing) * (0.94 + pressure.min(1.25) * 0.08)).clamp(0.64, 1.18);
         let multiplier =
@@ -1646,8 +1715,10 @@ impl Census {
         next.supplies = fix(next.supplies, 1e6).clamp(0., 1e9);
         // L93599–93610, L93640–71. RCI taxes are collected on staffed firms;
         // logistics and processing sites receive separate operating revenues.
-        let income_r = ((pop - self.housing.social) as f64 + self.housing.adjustment) * 0.12
-            + self.housing.social as f64 * 0.048;
+        let income_r = (((pop - self.housing.social) as f64 + self.housing.adjustment) * 0.12
+            + self.housing.social as f64 * 0.048)
+            * f64::from(t.policy.tax_r)
+            + self.housing.levy;
         let tourist =
             1. + (visitors as f64 / 500.).min(0.20) * if t.policy.tour_promo { 1.1 } else { 1. };
         let income_c = (tax_c * 0.18 * tourist + large * (1. + (visitors as f64 / 400.).min(0.25)))
@@ -1660,23 +1731,22 @@ impl Census {
         };
         let income_i = 0.15 * tax_i * input_bonus * multiplier * steel_tax * fuel_tax;
         r.taxes = [
-            income_r * f64::from(t.policy.tax_r),
+            income_r,
             income_c * f64::from(t.policy.tax_c),
             income_i * f64::from(t.policy.tax_i),
         ]
         .map(|x| x * t.tax as f64 / 100.);
         let taxes = r.taxes.iter().sum::<f64>();
-        let cash = (taxes * 100.).round() as i64
-            + ((visitors as f64).min(
-                count("guesthouse") * 8.
-                    + count("hotel") * 40.
-                    + count("resort") * 110.
-                    + count("hostel") * 14.
-                    + count("stationHotel009") * 40.,
-            ) * 0.35
-                * (1. + ([1., 1.30, 1.20, 0.85][t.season()] - 1.) * 0.5))
-                .round() as i64
-                * 100
+        let cash = ((visitors as f64).min(
+            count("guesthouse") * 8.
+                + count("hotel") * 40.
+                + count("resort") * 110.
+                + count("hostel") * 14.
+                + count("stationHotel009") * 40.,
+        ) * 0.35
+            * (1. + ([1., 1.30, 1.20, 0.85][t.season()] - 1.) * 0.5))
+            .round() as i64
+            * 100
             + (r.export_gold - r.import_cost) as i64 * 100;
         let earnings = [
             (count("farm") * 3. + count("bigFarm") * 12.) * harvest * price_food,
@@ -1692,7 +1762,8 @@ impl Census {
             ports * ship_steel * 5. * f64::from(t.policy.shipyard),
             next.ships as f64 * 6.,
         ];
-        let revenue = cash + earnings.iter().map(|q| q.round() as i64).sum::<i64>() * 100;
+        let revenue = (cash + earnings.iter().map(|q| q.round() as i64).sum::<i64>() * 100) as f64
+            + taxes * 100.;
         // L107889. Disconnected firms continue to service their debt.
         for i in t.occupied() {
             let c = t.cells[i];
@@ -1709,9 +1780,9 @@ impl Census {
             accounts.push((i, n, 0., 0.));
         }
         accounts.sort_unstable_by_key(|a| a.0);
-        let credit = next.firms.close(t, &accounts, prev.household.risk());
         Close {
-            credit,
+            food_served_ratio: fed,
+            accounts,
             tax_lots,
             opening_rates: [
                 0.12 * f64::from(t.policy.tax_r),
@@ -1743,11 +1814,13 @@ impl Census {
     }
 }
 pub(super) struct Close {
-    pub credit: (f64, f64, f64),
+    // T481 reports three decimals but applies the unrounded ratio to household mood.
+    pub food_served_ratio: f64,
+    pub accounts: Payroll,
     pub tax_lots: Vec<(usize, usize, f64)>,
     pub opening_rates: [f64; 3],
     pub jobs: i32,
-    pub revenue: i64,
+    pub revenue: f64,
     pub report: MarketReport,
     pub state: MarketState,
     pub goods: i32,

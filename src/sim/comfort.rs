@@ -263,6 +263,7 @@ pub(super) struct Group {
     pub(super) costs: f64,
     pub(super) buying: f64,
     pub(super) access: f64,
+    pub(super) opportunity: Option<f64>,
     institutions: f64,
     count: usize,
 }
@@ -277,10 +278,11 @@ impl Group {
         let bond = previous.map_or(new, |p| p.bond * 0.94 + new * 0.06);
         let cost = self.costs / self.people;
         let access = self.access / self.people;
-        // Composite district access is a proxy where age- and income-specific
-        // opportunities, school quality and anti-displacement grants are absent.
+        // L107252. Use the income-weighted opportunity score independently
+        // of the accessibility term. They represent different quantities.
+        let avg = self.opportunity.unwrap_or(access);
         let pressure =
-            ((access - 0.62) * 0.9 + (cost - 1.).max(0.) * 0.45 + access * 0.12).clamp(0., 1.);
+            ((avg - 0.62) * 0.9 + (cost - 1.).max(0.) * 0.45 + access * 0.12).clamp(0., 1.);
         let low = (self.buying / self.people * 0.78).clamp(0., 1.);
         let risk = (pressure * shares[0] * (1. - low) + (cost - 1.15).max(0.) * 0.12).clamp(0., 1.);
         Neighbourhood {
@@ -544,7 +546,7 @@ impl<'a> Moods<'a> {
             - relief)
             .clamp(0.34, 2.25)
             * t.market.housing_adjustment();
-        let pay = (t.market.purchase * [1.18, 1., 0.88][k] * 1000.).round() / 1000.;
+        let pay = market::resident_pay(t.market.purchase, k);
         h += t.market.night_mood;
         let base = ((0.92 - pay / cost) * 0.065).clamp(0., 0.065);
         let extra = t
@@ -552,6 +554,14 @@ impl<'a> Moods<'a> {
             .neighbours
             .get(&block(i, t.n))
             .map_or(0., Neighbourhood::adjustment);
+        #[cfg(test)]
+        if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
+            println!(
+                "RENT,{},{},{i},{cost},{pay},{base},{extra}",
+                t.seed,
+                t.day + 1
+            );
+        }
         h -= (base + extra).clamp(0., 0.09);
         self.homes.push(HomeMood {
             i,

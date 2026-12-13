@@ -31,6 +31,16 @@ fn center(i: usize, n: usize) -> usize {
 }
 
 impl Life {
+    // L103311, T502: T505 reads the byte field after the final car split.
+    pub(crate) fn district_parking(&self) -> BTreeMap<usize, u8> {
+        self.network.parking_costs[1]
+            .iter()
+            .map(|(&center, &cost)| (center, ((cost / 13.).clamp(0., 1.) * 255.).round() as u8))
+            .collect()
+    }
+    pub(crate) fn take_district_scores(&mut self) -> BTreeMap<usize, [u8; 5]> {
+        std::mem::take(&mut self.network.district_scores)
+    }
     /// T491 composite opportunity score at each residential anchor.
     pub(crate) fn opportunity_scores(&self, t: &Town) -> BTreeMap<usize, u8> {
         let scores = &self.network.combined;
@@ -61,7 +71,11 @@ impl Life {
             })
             .map(|i| {
                 let score = f64::from(access.get(&center(i, t.n)).copied().unwrap_or_default());
-                (i, ((1. - score / 100.) * 0.19).clamp(0., 0.19))
+                // L103349 writes to a Float32Array before T488 calculates rent.
+                (
+                    i,
+                    f64::from(((1. - score / 100.) * 0.19).clamp(0., 0.19) as f32),
+                )
             })
             .collect()
     }
@@ -69,12 +83,16 @@ impl Life {
         // L92909 dispatch uses the previous economy; L93676 closes today's
         // purchasing power only after transport has been assigned.
         self.network.buying_power = [self.network.buying_power[1], s.market.purchasing];
+        self.network.parking_costs.swap(0, 1);
+        self.network.parking_costs[1].clear();
+        self.network.fare_trips = 0.;
         let jobs = &s.market.active_positions;
         let previous = std::mem::take(&mut self.network.opportunities);
         self.network.combined.clear();
+        self.network.district_scores.clear();
         let raw = std::mem::take(&mut self.network.raw_access);
         // No dense network allocation for vacant cities, even on 1000².
-        if s.pop <= 0 {
+        if s.pop <= 0 && !jobs.values().any(|&v| v > 0.) {
             self.network.referrals.clear();
             self.network.connected.clear();
             return jobs
@@ -89,6 +107,20 @@ impl Life {
         let n = t.n;
         let block = |i| center(i, n);
         let report = super::Report::with_grid(self, t, s, &g, &b);
+        // T502 closes the ledger with car trips only; the same-day job
+        // dispatch below still reads all-mode parking from L103311.
+        self.network.fare_trips = report.fare_trips;
+        self.network.parking_costs[1] = b
+            .iter()
+            .zip(&report.closing_parking_cost)
+            .filter_map(|(block, &cost)| (cost > 0.).then_some((block.center, cost)))
+            .collect();
+        #[cfg(test)]
+        if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
+            for (p, from, to, v) in &report.pairs {
+                println!("TRIPS,{},{},{p},{from},{to},{:.3}", t.seed, t.day, v[0]);
+            }
+        }
         let indices: BTreeMap<_, _> = b.iter().enumerate().map(|(i, q)| (q.center, i)).collect();
         let mut capacity = vec![0.; b.len()];
         for (&root, &qty) in jobs {
@@ -120,6 +152,7 @@ impl Life {
         let mut reachable = vec![false; b.len()];
         let mut cache = HashMap::new();
         let mut combined = BTreeMap::new();
+        let mut detail = BTreeMap::new();
         // L103327–29: normalize against all capacity, then bound the set
         // screened for distance. Keep purpose and final rounding separate.
         let mut scales = [0f64; 5];
@@ -233,6 +266,14 @@ impl Life {
                 }
                 scores[p] = ((1. - (-value / scales[p]).exp()) * 100.).round() as u8;
             }
+            #[cfg(test)]
+            if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
+                println!(
+                    "OPTIONS,{},{},{},{},{},{}",
+                    t.seed, t.day, o.center, scores[0], scores[1], report.parking_cost[oi]
+                );
+            }
+            detail.insert(o.center, scores);
             next.insert(o.center, scores[0]);
             let weighted = scores
                 .into_iter()
@@ -274,6 +315,7 @@ impl Life {
         }
         self.network.opportunities = next;
         self.network.combined = combined;
+        self.network.district_scores = detail;
         // L103315 uses the previous settlement's opportunity percentage.
         // Do not use it to bridge a severed transport network.
         let weights: Vec<_> = left
@@ -299,9 +341,13 @@ impl Life {
             }
             used += give(&mut left[i], total - used);
         }
-        // Capability and referral snapshots are taken every five days for
-        // workplaces co-located with households (107271, 107409).
-        if t.day.is_multiple_of(5) {
+        // T505 and T506 also run during T507–509 surveys. A shop just
+        // opened in a mixed-use block joins that survey before it first
+        // offers jobs. Its first payroll sees the same local constraints.
+        if t.day.is_multiple_of(5)
+            || t.day.is_multiple_of(7)
+            || t.day.saturating_sub(2).is_multiple_of(7)
+        {
             self.network.referrals.clear();
             let mut incomes = BTreeMap::<usize, [f64; 3]>::new();
             for (&root, &pop) in &s.market.residents {
@@ -320,10 +366,18 @@ impl Life {
                 }
             }
             let old = std::mem::take(&mut self.network.connected);
-            for (&root, &qty) in jobs {
-                if qty <= 0. {
-                    continue;
-                }
+            let new_firms = t.occupied().filter(|&i| {
+                t.born_today(i)
+                    && matches!(
+                        t.cells[i].kind,
+                        super::Kind::Shop | super::Kind::Factory | super::Kind::Office
+                    )
+            });
+            for root in jobs
+                .iter()
+                .filter_map(|(&i, &qty)| (qty > 0.).then_some(i))
+                .chain(new_firms)
+            {
                 let center = block(root);
                 let Some(&i) = indices.get(&center) else {
                     continue;
@@ -363,7 +417,8 @@ impl Life {
                 self.network.referrals.insert(root, referral);
             }
         }
-        jobs.iter()
+        let mut access: BTreeMap<_, _> = jobs
+            .iter()
             .filter_map(|(&root, &qty)| {
                 if qty <= 0. {
                     return None;
@@ -380,7 +435,16 @@ impl Life {
                 }
                 Some((root, value))
             })
-            .collect()
+            .collect();
+        for (&root, &referral) in &self.network.referrals {
+            if t.born_today(root) {
+                self.network.raw_access.insert(root, 1.);
+                access
+                    .entry(root)
+                    .or_insert_with(|| unserved_workplace(1., referral));
+            }
+        }
+        access
     }
 }
 
@@ -436,6 +500,66 @@ fn unserved_workplace(value: f64, referral: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::sim::{Cell, Kind};
+
+    #[test]
+    fn district_87263_closes_parking_on_cars_before_next_day_dispatch() {
+        // qa/district-probe.mjs: isolate the D19–20 census from city growth.
+        // The D18 ledger uses T502 car flows, not the preliminary T491 totals.
+        let mut t = Town::generate(72, 87263, 3);
+        t.cells.fill(Cell {
+            kind: Kind::Grass,
+            level: 0,
+        });
+        t.day = 19;
+        t.mobility_grace = 0;
+        t.weather = 0;
+        for y in 33..=52 {
+            t.place(y * 72 + 47, Kind::Road).unwrap();
+        }
+        let shops = [
+            2925, 2926, 2928, 2929, 2997, 3000, 3001, 3070, 3072, 3073, 3141, 3142, 3145,
+        ];
+        for i in shops {
+            t.place(i, Kind::Shop).unwrap();
+            t.cells[i].level = 1;
+            t.restore_zone_age(i, 1);
+        }
+        let mut s = t.stats();
+        s.pop = 42;
+        s.jobs = 132;
+        s.market.residents = [3213, 3217, 3286, 3357, 3360, 3430, 3504]
+            .into_iter()
+            .map(|i| (i, 6))
+            .collect();
+        s.market.active_positions = shops.into_iter().map(|i| (i, 4.)).collect();
+        for root in [
+            2493, 2494, 2496, 2569, 2641, 2710, 2713, 2781, 2784, 2785, 2853, 2854, 2857, 3645,
+            3646, 3648,
+        ] {
+            s.market.active_positions.insert(root, 5.);
+        }
+        let mut l = Life::default();
+        l.network.parking_costs[1] = BTreeMap::from([
+            (3212, 0.4186),
+            (3220, 0.7462),
+            (2636, 0.3276),
+            (2644, 0.6006),
+            (3788, 0.1638),
+            (3796, 0.2184),
+        ]);
+        l.network.buying_power[1] = 0.687;
+        s.market.purchasing = 0.689;
+        t.access_jobs.insert(2569, 0.2005);
+        t.access_jobs = l.labor_access(&t, &s);
+        assert_eq!(t.access_jobs[&2569], 0.1663);
+        let closing = &l.network.parking_costs[1];
+        assert!((closing[&3212] - 0.364).abs() < 1e-5);
+        assert!((closing[&3220] - 0.8008).abs() < 1e-5);
+        t.day = 20;
+        s.market.purchasing = 0.679;
+        t.access_jobs = l.labor_access(&t, &s);
+        assert_eq!(t.access_jobs[&2569], 0.1451);
+    }
 
     #[test]
     fn social_referrals_carry_block_history_through_crowding() {

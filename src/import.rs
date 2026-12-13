@@ -4,9 +4,11 @@
 //!
 //! Rebuild the native city, service network and active scenario. Unsupported
 //! data includes personal histories, non-zone upgrades, one-way direction,
-//! economic ledgers, custom paths, camera, achievements and policy records.
+//! custom paths, camera, non-native policy indicators and archival bookmarks.
 //! Weather expires at load (106096). No browser storage is read.
+mod civic;
 mod extras;
+mod records;
 mod transit;
 use crate::{
     archive::State,
@@ -82,6 +84,29 @@ struct Lab {
     rk: Option<u8>,
     ln: Option<[i32; 2]>,
     gds: Option<f64>,
+    sup: Option<f64>,
+    #[serde(rename = "shipCount")]
+    ship_count: Option<i32>,
+    #[serde(rename = "shipProgress")]
+    ship_progress: Option<f64>,
+    h488: Option<[f64; 4]>,
+    c490: Option<records::Cycle>,
+    rdep: Option<Limited<[usize; 2], 1_000_000>>,
+    ach: Option<Limited<String, 128>>,
+    hi: Option<records::History>,
+    tech343: Option<civic::Tech>,
+    cms385: Option<civic::Jobs>,
+    spec386: Option<String>,
+    pol: Option<transit::Table<civic::Setting, 128>>,
+    p504: Option<civic::Policies>,
+    rn: Option<String>,
+    ctr: Option<String>,
+    fl: Option<String>,
+    cm: Option<String>,
+    sk: Option<String>,
+    skd: Option<String>,
+    dt: Option<String>,
+    dtd: Option<String>,
     ter: String,
     tre: String,
     rd: String,
@@ -502,12 +527,14 @@ impl Lab {
                 .push("歷史樹木欄位錯位且無法安全修復，已清除樹木。".into());
         }
         town.events
-            .push("居民及服務重算，天氣重置。政策帳冊、成就與履歷未匯入。".into());
+            .push("居民與服務重算，天氣重置。市政基準、施工及人物履歷未完整移轉。".into());
         if !town.validate() {
             return Err("匯入後的城市未通過驗證".into());
         }
         let mut state = State::new(town);
         extras::restore(self, &mut state)?;
+        records::restore(self, &mut state)?;
+        civic::restore(self, &mut state)?;
         transit::restore(self, &mut state)?;
         if !state.valid() {
             return Err("Lab 城市重建後驗證未通過".into());
@@ -842,6 +869,240 @@ mod tests {
         assert!(town.validate());
     }
 
+    #[test]
+    fn web_programs_keep_pending_work_and_research_without_new_spending() {
+        let mut v = city();
+        v["spec386"] = json!("green");
+        v["pol"] = json!({"insurance":true,"taxR":1.1});
+        v["p504"] = json!({"v":1,"programs":[
+            {"id":"P7","kind":"policy","key":"taxR","old":1.1,"target":1.4,"work":1.625,
+             "created":85,"activated":0,"status":"implementing"},
+            {"id":"P8","kind":"policy","key":"insurance","old":false,"target":true,
+             "created":40,"activated":50,"status":"active","nextReview":110,"reviewIndex":1}
+        ],"ledger":[{"d":85,"text":"核准調整"}]});
+        v["tech343"] = json!({"done":["A1"],"prog":{"A2":21},"act":"A2"});
+        v["cms385"] = json!({"done":["techC6"],"act":"transit400","st":83,"hold":4,"n":2});
+        let mut s = parse(&v.to_string()).unwrap();
+        assert_eq!(s.town.cash, 3210);
+        assert!(s.town.policy.insurance);
+        assert!((s.town.policy.tax_r - 1.1).abs() < 0.0001);
+        let c = serde_json::to_value(&s.council).unwrap();
+        assert_eq!(c["plans"]["0"]["work"], 1625);
+        assert_eq!(c["plans"]["0"]["live"], 0);
+        assert_eq!(c["progress"][0][1], 21);
+        assert_eq!(c["active"], 1);
+        assert_eq!(c["specialty"], 1);
+        assert_eq!(c["commission"]["index"], 5);
+        assert_eq!(c["commission"]["progress"], 4);
+        assert_eq!(c["completed"], 256);
+        let data = serde_json::to_string(&s).unwrap();
+        s = serde_json::from_str(&data).unwrap();
+        s.council.sync(&mut s.town);
+        assert!(s.valid() && s.town.policy.insurance);
+        assert_eq!(s.town.cash, 3210);
+    }
+
+    #[test]
+    fn web_accounts_keep_history_separate_from_income_and_awards() {
+        let mut v = city();
+        v["ach"] = json!(["bridge", "fake", "bridge"]);
+        v["hi"] = json!({"d0":86,"m":[3060,3210],"n":[4.5,-17.8],"p":[11,14],"h":[0.51,0.63]});
+        v["sup"] = json!(4.5);
+        v["shipCount"] = json!(7);
+        v["shipProgress"] = json!(3.25);
+        v["rdep"] = json!([[57, 300]]);
+        v["h488"] = json!([0.65, 0.85, 1., 0.5]);
+        v["c490"] = json!({"s":4,"c":5,"cd":3,"g":0,"h":[[87,4,200,500,600,700,300,200,100,0]]});
+        let s = parse(&v.to_string()).unwrap();
+        let o = serde_json::to_value(&s.observatory).unwrap();
+        assert_eq!(
+            o["daily"][1]["data"][0],
+            json!([3210, 150, -18, i64::MIN, i64::MIN, i64::MIN])
+        );
+        assert_eq!(o["daily"][1]["data"][1][4], 63);
+        assert_eq!(o["fiscal"]["posted"], json!([86, 87]));
+        let m = serde_json::to_value(&s.town.market).unwrap();
+        assert_eq!(m["supplies"], 4.5);
+        assert_eq!(m["extracted"]["57"], 240);
+        assert_eq!(m["ships"], 7);
+        assert_eq!(m["progress"], 3.25);
+        assert_eq!(m["history"], json!([0.6]));
+        assert_eq!(m["cycle"], 4);
+        assert_eq!(m["occ"], v["h488"]);
+        assert_eq!(s.awards.entries().iter().filter(|(_, got)| *got).count(), 1);
+        assert!(s.town.market.plots.contains_key(&3));
+        v["hi"]["p"] = json!([1]);
+        assert!(parse(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn web_disasters_and_household_clocks_round_trip_separately() {
+        let mut v = city();
+        v["bl"][2] = json!([3, 1, 2, 1, 30, 2, 2, 1]);
+        v["bl"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([15, 1, 1, 1, 5]));
+        v["cm"] = json!("0001*5180,0");
+        v["sk"] = json!("0001*5180,0");
+        v["skd"] = json!("0007*5180,0");
+        v["dt"] = json!("*15,01*5168,0");
+        v["dtd"] = json!("*15,04*5168,0");
+        v["rn"] = json!("*12,01*5171,0");
+        v["plague"] = json!({"cells":[3,4],"days":7});
+        v["riot"] = json!({"cells":[15],"days":5});
+        let s = parse(&v.to_string()).unwrap();
+        let q: State = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(q.valid());
+        let t = &q.town;
+        assert_eq!(t.sick_days[&3], 7);
+        assert_eq!(t.deaths[&15], 4);
+        assert!(t.recovery.crime.contains(&3));
+        assert_eq!(t.recovery.fires[&3], 2);
+        assert!(t.recovery.sick.contains(&3) && !t.recovery.sick.contains(&4));
+        assert!(t.recovery.riots.contains(&15));
+        assert!(t.recovery.ruins.contains(&12));
+    }
+
+    #[test]
+    fn bus_eight_preserves_partial_timetable_and_unbuilt_routes() {
+        let mut v = city();
+        v["bus_rt"] = json!([[], [], [], [], [], [], [], [21]]);
+        v["bop468"] = json!([null,null,null,null,null,null,null,{"f":5,"s":"dense"}]);
+        v["ops501"] = json!({"v":1,"l":{"bus:8":{"s":"night"},"bus:5":{"s":"commuter"}}});
+        let s = parse(&v.to_string()).unwrap();
+        let data = serde_json::to_value(&s.life).unwrap();
+        let rows = data["network"]["lines"].as_array().unwrap();
+        let bus = rows.iter().find(|r| r["slot"] == 8).unwrap();
+        assert_eq!(bus["schedule"], 3);
+        assert_eq!(bus["fleet"], 5);
+        assert_eq!(bus["policy"], 2);
+        assert!(rows.iter().any(|r| r["slot"] == 5 && r["schedule"] == 1));
+    }
+
+    // The ignored fixture is exactly GV.save()'s slot text from a new QA
+    // profile. Keep the web controls in lockstep with qa/save-probe.mjs.
+    #[test]
+    #[ignore = "Run node qa/save-probe.mjs against T793 first"]
+    fn lab_t793_raw_d7_to_d8() {
+        use crate::{
+            game::{Action, Game, Page},
+            goals::Mode,
+        };
+
+        let mut g = Game::default();
+        assert!(!g.allow_disk);
+        g.apply(Action::Open(Page::New));
+        g.apply(Action::Size(0));
+        g.apply(Action::Difficulty(1));
+        g.seed = 777;
+        g.apply(Action::Start(Mode::Free));
+        assert_eq!(g.page, Page::City);
+        assert_eq!(g.speed, 1);
+        g.state = read(Path::new("target/reference/lab-t793-seed777-day7.json"))
+            .expect("Generate the isolated D7 fixture with node qa/save-probe.mjs");
+        g.refresh();
+        assert_eq!(g.state.town.n, 72);
+        assert_eq!(g.state.town.seed, 777);
+        let policy = crate::council::policy_index("insurance")
+            .unwrap()
+            .to_string();
+
+        for (day, cash, work) in [(7_u32, 2598, 1618_i64), (8, 2597, 2427)] {
+            if day == 8 {
+                g.tick(0.9);
+            }
+            let t = &g.state.town;
+            let state = serde_json::to_value(&g.state).unwrap();
+            let line = state["life"]["network"]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["mode"] == "Bus" && r["slot"] == 2)
+                .expect("Bus 2");
+            let plan = &state["council"]["plans"][&policy];
+            let actual_work = plan["work"].as_i64().expect("pending insurance");
+            let ledger = state["council"]["history"].as_array().unwrap();
+            let daily = state["observatory"]["daily"].as_array().unwrap();
+            let last = daily.last().expect("daily closes");
+            println!(
+                "Rust D{} cash={} bus2={} insurance_work={:.3} live={} ledger={} history={} D{}..D{} close={} | Lab D{day} cash={cash} bus2=[2689,2699] insurance_work={:.3} live=false ledger=1 history={} D2..D{day} close={cash}",
+                t.day,
+                t.cash,
+                line["stops"],
+                actual_work as f64 / 1000.,
+                t.policy.insurance,
+                ledger.len(),
+                daily.len(),
+                daily[0]["day"],
+                last["day"],
+                last["data"][0][0],
+                work as f64 / 1000.,
+                day - 1
+            );
+            assert!(!g.allow_disk && g.state.valid());
+            assert_eq!(t.day, day);
+            assert_eq!(line["stops"], json!([2689, 2699]));
+            assert_eq!(plan["started"], 5);
+            assert_eq!(plan["live"], 0);
+            assert!(!t.policy.insurance);
+            assert_eq!(ledger.len(), 1);
+            assert_eq!(daily.len(), day as usize - 1);
+            for (i, record) in daily.iter().enumerate() {
+                assert_eq!(record["day"], i + 2);
+            }
+            for (record, expected) in daily.iter().zip([2629, 2619, 2610, 2604, 2599, 2598]) {
+                assert_eq!(record["data"][0][0], expected);
+            }
+            assert_eq!(last["data"][0][0], t.cash);
+            assert_eq!((t.cash, actual_work), (cash, work), "T793 day {day}");
+        }
+    }
+
+    // Reproduce the observables measured by qa/save-probe.mjs without a
+    // web save. Empty terrain, historical balances and labels are synthetic.
+    #[test]
+    fn t793_day_seven_probe_preserves_bus_policy_and_statement() {
+        let v = json!({
+            "v":1,"z":1,"n":72,"seed":777,"df":1,"day":7,"money":2598,
+            "ter":"*5184,2","tre":"*5184,0","zn":"*5184,0","bl":[],
+            "rd":"*2688,0*13,1*2483,0","bs":"*2689,01*9,01*2484,0",
+            "bus_rt":[[],[2689,2699],[],[],[],[],[],[]],
+            "h488":[1,1,1,1],
+            "hi":{"d0":2,"m":vec![2598;6],"p":vec![0;6],"n":vec![-1.4;6],"h":vec![0.6;6]},
+            "pol":{"insurance":false},
+            "p504":{"v":1,"programs":[{"id":"P1","kind":"policy","key":"insurance",
+                "status":"implementing","target":true,"old":false,"created":5,"work":1.618}],
+                "ledger":[{"d":5,"text":"保險申請"}]}
+        });
+        let mut s = parse(&v.to_string()).unwrap();
+        let policy = crate::council::policy_index("insurance")
+            .unwrap()
+            .to_string();
+        let restored = serde_json::to_value(&s).unwrap();
+        let lines = restored["life"]["network"]["lines"].as_array().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|r| r["mode"] == "Bus" && r["slot"] == 2 && r["stops"] == json!([2689, 2699]))
+        );
+        assert_eq!(restored["council"]["plans"][&policy]["work"], 1618);
+        assert_eq!(restored["council"]["history"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            restored["observatory"]["daily"].as_array().unwrap().len(),
+            6
+        );
+        assert_eq!(restored["observatory"]["daily"][5]["data"][0][0], 2598);
+        assert!(!s.town.policy.insurance);
+        let stats = s.town.stats();
+        s.council.tick(&mut s.town, &stats);
+        assert_eq!(s.town.cash, 2598);
+        s.town.day += 1;
+        s.council.tick(&mut s.town, &stats);
+        let advanced = serde_json::to_value(&s.council).unwrap();
+        assert!(advanced["plans"][&policy]["work"].as_u64().unwrap() > 1618);
+        assert!(!s.town.policy.insurance);
+    }
     #[test]
     fn mapped_project_ids_are_unique_and_available() {
         let mut seen = std::collections::BTreeSet::new();

@@ -11,7 +11,7 @@ struct Inputs {
     nodes: f64,
 }
 impl Inputs {
-    fn delta(&self, r: &daily::MarketReport, lighting: f64, tourists: i32, police: f64) -> f64 {
+    fn delta(&self, r: &mut daily::MarketReport, lighting: f64, tourists: i32, police: f64) -> f64 {
         // L74129–41. Reproduce the original zero-value fallbacks. Transit
         // demand uses stop capacity; actual passenger totals live in Life.
         let pp = if r.purchasing > 0. {
@@ -40,6 +40,9 @@ impl Inputs {
         let safety = (0.18 + lighting * 0.37 + police * 0.31 + service * 0.10
             - unemployment * 0.06)
             .clamp(0., 1.);
+        // L74141 publishes the rounded score; the night itself still
+        // computes commerce and happiness from full precision.
+        r.night_safety = Some((safety * 1e3).round() / 1e3);
         let activity = ((0.20
             + lighting * 0.31
             + service * 0.20
@@ -55,7 +58,7 @@ impl Inputs {
 }
 pub(super) fn feedback(
     t: &Town,
-    report: &daily::MarketReport,
+    report: &mut daily::MarketReport,
     lighting: f64,
     tourists: i32,
 ) -> f64 {
@@ -196,7 +199,7 @@ mod tests {
             report.purchasing = pp;
             report.employment = emp;
             report.supply = [1.; 6];
-            assert_eq!(input.delta(&report, served / 393., 0, 0.), expected);
+            assert_eq!(input.delta(&mut report, served / 393., 0, 0.), expected);
         }
     }
     #[test]
@@ -204,10 +207,12 @@ mod tests {
         let mut t = Town::blank();
         let mut report = daily::MarketReport::default();
         report.purchasing = 0.484;
-        let empty = feedback(&t, &report, 1., 0);
+        let empty = feedback(&t, &mut report, 1., 0);
         t.cells[10] = Cell::flat(Power);
         t.cells[11] = Cell::flat(Home);
-        assert_eq!(feedback(&t, &report, 1., 0), -0.0016);
-        assert!(empty > feedback(&t, &report, 0., 0));
+        assert_eq!(feedback(&t, &mut report, 1., 0), -0.0016);
+        assert_eq!(report.night_safety, Some(0.49));
+        assert!(empty > feedback(&t, &mut report, 0., 0));
+        assert_eq!(report.night_safety, Some(0.12));
     }
 }

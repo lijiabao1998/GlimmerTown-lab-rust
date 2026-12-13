@@ -12,6 +12,8 @@ pub(super) struct Firms {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Account {
     kind: Kind,
+    #[serde(default)]
+    potential: f64,
     cash: f64,
     debt: f64,
     history: f64,
@@ -28,7 +30,7 @@ struct Account {
 
 // L107872: the web implementation uses Number for the initial sum and
 // signed 32-bit seed, then Math.imul for the avalanche step.
-fn financial_hash(root: usize, k: u32, salt: u32, seed: u32) -> f64 {
+pub(super) fn financial_hash(root: usize, k: u32, salt: u32, seed: u32) -> f64 {
     let n = root as f64 * 374761393.
         + f64::from(k) * 668265263.
         + f64::from(salt) * 2246822519.
@@ -54,7 +56,7 @@ fn lerp_value(x: f64, target: f64, fraction: f64) -> f64 {
     x + (target - x) * fraction
 }
 fn four(x: f64) -> f64 {
-    fix(x, 1e4)
+    banks::fixed(x, 1e4)
 }
 
 impl Account {
@@ -65,6 +67,7 @@ impl Account {
         let b = hash(51012);
         Self {
             kind,
+            potential: jobs,
             cash: jobs * (10. + 18. * a),
             debt: jobs * (24. + 42. * b),
             history: 0.34 + 0.42 * a,
@@ -81,6 +84,7 @@ impl Account {
     }
     fn valid(&self) -> bool {
         matches!(self.kind, Factory | Shop | Office)
+            && (0.0..=1e9).contains(&self.potential)
             && [self.cash, self.debt, self.arrears]
                 .into_iter()
                 .all(|v| (0.0..=1e14).contains(&v))
@@ -166,9 +170,43 @@ impl Account {
     }
 }
 
-// T507 L107520–31. Use the explicit missing-district fallback from
-// L107536 until T505/506 district stocks are available. No research,
-// AI, policy programs, or external shocks are assumed.
+// T507 L107518–19. Use the T506 district survey from this settlement
+// and the morning payroll for job density.
+// No research, AI, special policies or external shocks are assumed.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Region {
+    pub(super) residents: f64,
+    pub(super) capability: f64,
+    pub(super) skills: f64,
+    pub(super) time: f64,
+    pub(super) trust: f64,
+    pub(super) connected: f64,
+    pub(super) talent: f64,
+    cluster: f64,
+}
+impl Region {
+    pub(super) fn workplace() -> Self {
+        Self {
+            residents: 0.,
+            capability: four((0.58 + 0.45 + 0.55) / 3.),
+            skills: 0.,
+            time: 0.65,
+            trust: 0.35,
+            connected: 0.28,
+            talent: 0.18,
+            cluster: 0.,
+        }
+    }
+    fn with_jobs(mut self, firms: f64, positions: f64) -> Self {
+        let density = sat(firms / 8.);
+        let activity = sat(positions / (self.residents * 0.75).max(8.));
+        self.cluster = four(sat(density * 0.22
+            + activity * 0.12
+            + self.connected * 0.15
+            + self.capability * 0.10));
+        self
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Innovation {
     management: f64,
@@ -186,7 +224,7 @@ struct Innovation {
     last: u32,
 }
 impl Innovation {
-    fn new(i: usize, n: usize, k: u32, day: u32) -> Self {
+    fn new(i: usize, n: usize, k: u32, day: u32, context: Region) -> Self {
         let hash = |s: u32| local_hash(i, n, s + k * 997);
         let management = 0.42 + hash(50701) * 0.24 + if k == 2 { 0.05 } else { 0. };
         let digital = 0.32 + hash(50702) * 0.25;
@@ -197,7 +235,7 @@ impl Innovation {
             finance,
             report_finance: four(finance),
             absorptive: 0.30 + hash(50703) * 0.23,
-            trust: 0.34 + 0.35 * 0.36 + hash(50705) * 0.18,
+            trust: 0.34 + context.trust * 0.36 + hash(50705) * 0.18,
             idea: 0.08,
             translated: 0.04,
             adoption: 0.12 + digital * 0.18,
@@ -231,7 +269,15 @@ impl Innovation {
             + (self.fit - 0.40) * 0.02)
             .clamp(0.94, 1.10)
     }
-    fn review(&mut self, day: u32, util: f64, industrial: bool, market: f64, logistics: f64) {
+    fn review(
+        &mut self,
+        day: u32,
+        util: f64,
+        industrial: bool,
+        market: f64,
+        logistics: f64,
+        q: Region,
+    ) {
         let days = f64::from(day.saturating_sub(self.last).max(1));
         self.last = day;
         let (idea, translate, diffuse, process) = if industrial {
@@ -246,25 +292,34 @@ impl Innovation {
             (0.62, 1.06, 1.22, 0.)
         };
         let m = self.management;
-        self.management = lerp_value(m, 0.35 + 0.55 * 0.18 + 0.35 * 0.12 + util * 0.10, 0.10);
+        self.management = lerp_value(
+            m,
+            0.35 + q.capability * 0.18 + q.trust * 0.12 + util * 0.10,
+            0.10,
+        );
         self.digital = lerp_value(
             self.digital,
-            0.30 + 0.25 * 0.16 + if industrial { 0.03 } else { 0.08 },
+            0.30 + q.skills * 0.16 + if industrial { 0.03 } else { 0.08 },
             0.11,
         );
         self.absorptive = lerp_value(
             self.absorptive,
-            0.27 + 0.25 * 0.18 + 0.25 * 0.08 + m * 0.10,
+            0.27 + q.skills * 0.18 + q.connected * 0.08 + m * 0.10,
             0.10,
         );
-        self.trust = lerp_value(self.trust, 0.30 + 0.35 * 0.34 + m * 0.16, 0.08);
+        self.trust = lerp_value(self.trust, 0.30 + q.trust * 0.34 + m * 0.16, 0.08);
         self.finance = lerp_value(self.finance, 0.30 + market * 0.14 + logistics * 0.10, 0.09);
         self.report_finance = four(self.finance);
-        let talent = 0.25 * 0.36 + 0.55 * 0.25 + 0.6 * 0.14 + 0.18 * 0.25;
+        let talent = q.skills * 0.36 + q.capability * 0.25 + q.time * 0.14 + q.talent * 0.25;
+        let spill = q.cluster * 0.62;
         let frontier = 0.20 / 12.;
         let research = if industrial { 0.22 } else { 0.16 };
         let effort = research * 0.36 + talent * 0.18 + frontier * 0.10;
-        let novelty = self.trust * 0.25 + self.management * 0.18 + talent * 0.19 + frontier * 0.20;
+        let novelty = self.trust * 0.25
+            + self.management * 0.18
+            + q.cluster * 0.18
+            + talent * 0.19
+            + frontier * 0.20;
         let flow = (effort * novelty * idea * (0.55 + 0.45 * (1. - self.idea))).min(0.18);
         self.idea = sat(self.idea * (1. - 0.008 * days / 7.) + flow);
         let complement = self
@@ -274,14 +329,15 @@ impl Innovation {
             .min(self.finance)
             * 0.52
             + (self.management + self.digital + self.absorptive + self.finance) * 0.07
-            + 0.55 * 0.10
+            + q.capability * 0.10
             + logistics * 0.05
             + market * 0.05;
         let ability = self.management * 0.2
             + self.finance * 0.18
             + self.absorptive * 0.18
             + complement * 0.18
-            + market * 0.10;
+            + market * 0.10
+            + q.cluster * 0.08;
         self.translated = lerp_value(
             self.translated,
             (self.idea * ability * translate).min(self.idea),
@@ -291,6 +347,7 @@ impl Innovation {
         let spread = self.absorptive * 0.22
             + self.digital * 0.18
             + self.management * 0.16
+            + spill * 0.16
             + logistics * 0.08
             + market * 0.08;
         self.adoption = lerp_value(
@@ -304,12 +361,13 @@ impl Innovation {
             self.management * 0.32 + self.adoption * 0.25 + util * 0.12 + process,
             0.10,
         );
-        self.fit = sat(complement * 0.58 + 0.25 * 0.12);
+        self.fit = sat(complement * 0.58 + spill * 0.16 + q.skills * 0.12);
         let target = 0.89
             + self.adoption * 0.15
             + self.process * 0.07
             + self.management * 0.06
-            + self.fit * 0.05;
+            + self.fit * 0.05
+            + spill * 0.04;
         self.productivity = lerp_value(self.productivity, target.clamp(0.86, 1.18), 0.12);
     }
 }
@@ -332,9 +390,9 @@ fn review_trade(a: &mut Account, t: &Town, i: usize, day: u32) {
     let supplier = *a.supplier.get_or_insert_with(|| {
         a.relationship = 0.28 + hash(4) * 0.42;
         let affinity = if k == 3 {
-            [23., 39., 11., 2., 6., 19.]
+            [0.23, 0.39, 0.11, 0.02, 0.06, 0.19]
         } else {
-            [12., 42., 4., 3., 18., 21.]
+            [0.12, 0.42, 0.04, 0.03, 0.18, 0.21]
         };
         let mut weights = [0.; 6];
         for j in 0..6 {
@@ -342,7 +400,8 @@ fn review_trade(a: &mut Account, t: &Town, i: usize, day: u32) {
             let wave = 0.5 + 0.5 * ((f64::from(day) + phase) * 0.043).sin();
             let available = four(reliability[j] * (0.94 + wave * 0.08) * (1. - delays[j] * 0.28));
             let price = four([1.18, 0.80, 0.91, 0.87, 1.03, 1.10][j] * (1. + delays[j] * 0.20));
-            weights[j] = affinity[j] * available / price;
+            // L107649. Preserve the multiplication order at the CDF boundary.
+            weights[j] = (affinity[j] * available * (1. / price)).max(0.0001);
         }
         let mut threshold = hash(1) * weights.iter().sum::<f64>();
         weights
@@ -351,7 +410,7 @@ fn review_trade(a: &mut Account, t: &Town, i: usize, day: u32) {
                 threshold -= w;
                 threshold <= 0.
             })
-            .unwrap_or(4)
+            .unwrap_or(5)
     });
     let productivity = [
         0.98 * 0.96,
@@ -390,31 +449,82 @@ impl Firms {
         let adjusted = four(sat(raw * (innovation * a.trade_factor).clamp(0.88, 1.15)));
         four(sat(adjusted * a.financial_multiplier()))
     }
+    // T507 L107532–40: the spatial survey reads the published,
+    // potential-job-weighted innovation accounts. A firm opened after
+    // the last innovation review has no entry until the next survey.
+    pub(super) fn indicators(&self) -> impl Iterator<Item = (usize, [f64; 6])> + '_ {
+        self.rows.iter().filter_map(|(&i, q)| {
+            let inn = q.innovation.as_ref()?;
+            Some((
+                i,
+                [
+                    q.potential.max(1.),
+                    four(inn.productivity),
+                    four(inn.management),
+                    four(inn.absorptive),
+                    four(inn.digital),
+                    inn.report_finance,
+                ],
+            ))
+        })
+    }
     fn totals(&self) -> (f64, f64, f64) {
         let mut debt = 0.;
         let mut cash = 0.;
         let mut losses = 0.;
         for a in self.rows.values() {
-            let owed = fix(a.debt, 100.);
+            let owed = banks::fixed(a.debt, 100.);
             debt += owed;
             losses += owed * a.risk;
-            cash += fix(a.cash, 100.);
+            cash += banks::fixed(a.cash, 100.);
         }
         (debt, if debt > 0. { losses / debt } else { 0. }, cash)
     }
-    pub(super) fn close(
+    #[cfg(test)]
+    fn close(
         &mut self,
         t: &Town,
         accounts: &[(usize, i32, f64, f64)],
         systemic_risk: f64,
     ) -> (f64, f64, f64) {
-        let day = t.day.saturating_add(1);
+        self.close_after_survey(
+            t,
+            accounts,
+            systemic_risk,
+            t.day.saturating_add(1),
+            &t.market.household,
+        )
+    }
+    pub(super) fn close_after_survey(
+        &mut self,
+        t: &Town,
+        accounts: &[(usize, i32, f64, f64)],
+        systemic_risk: f64,
+        day: u32,
+        survey: &households::Households,
+    ) -> (f64, f64, f64) {
         if day <= self.last_day {
             return self.totals();
         }
         let benchmark = 0.035 + [0., 0.006, 0.019, -0.002, -0.011, 0.002][t.market.cycle as usize];
         let trade = self.trade_day == 0 || day.saturating_sub(self.trade_day) >= 7;
         let review = trade || day.is_multiple_of(7);
+        let w = Town::mobility_width(t.n);
+        let key = |i: usize| ((i / t.n / w) * 10000 + i % t.n / w) as u32;
+        let mut work_blocks = BTreeMap::<u32, (f64, f64)>::new();
+        if review {
+            for &(i, n, employed, _) in accounts {
+                if i < t.cells.len() && n > 0 && employed > 0. {
+                    let district = work_blocks.entry(key(i)).or_default();
+                    district.0 += 1.;
+                    district.1 += t
+                        .market
+                        .hiring
+                        .get(&i)
+                        .map_or(f64::from(n), |q| f64::from(q.1));
+                }
+            }
+        }
         let mut next = BTreeMap::new();
         for &(i, n, employed, util) in accounts {
             let Some(cell) = t.cells.get(i) else {
@@ -439,6 +549,7 @@ impl Firms {
             };
             let mut a = old.unwrap_or_else(|| Account::new(t, i, jobs));
             if review {
+                a.potential = jobs;
                 let m = &t.market;
                 let industrial = k == Factory;
                 let (logistics, market) = if industrial {
@@ -456,10 +567,20 @@ impl Firms {
                     )
                 };
                 let market = sample(sat(sample(market) * a.financial_multiplier()));
+                let block = key(i);
+                let (count, positions) = work_blocks.get(&block).copied().unwrap_or_default();
+                let region = survey.work_region(block).with_jobs(count, positions);
                 let inn = a
                     .innovation
-                    .get_or_insert_with(|| Innovation::new(i, t.n, sector(k), day));
-                inn.review(day, sat(util), industrial, market, sample(sat(logistics)));
+                    .get_or_insert_with(|| Innovation::new(i, t.n, sector(k), day, region));
+                inn.review(
+                    day,
+                    sat(util),
+                    industrial,
+                    market,
+                    sample(sat(logistics)),
+                    region,
+                );
             }
             if trade {
                 review_trade(&mut a, t, i, day);
@@ -472,6 +593,22 @@ impl Firms {
                 sat(systemic_risk),
                 days,
             );
+            #[cfg(test)]
+            if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
+                let (management, innovation, productivity) =
+                    a.innovation.as_ref().map_or((0.45, 0.4, 1.), |v| {
+                        (four(v.management), v.report_finance, four(v.productivity))
+                    });
+                println!(
+                    "BUSINESS,{},{day},{i},{jobs},{employed},{util},{},{},{},{},{},{management},{innovation},{productivity}",
+                    t.seed,
+                    banks::fixed(a.debt, 100.),
+                    banks::fixed(a.cash, 100.),
+                    a.credit,
+                    a.risk,
+                    a.gap
+                );
+            }
             next.insert(i, a);
         }
         self.rows = next;
@@ -486,6 +623,72 @@ impl Firms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn t507_real_job_blocks_use_district_capability_in_firm_credit() {
+        let work = Region::workplace().with_jobs(1., 7.);
+        assert_eq!((work.capability, work.cluster), (0.5267, 0.2272));
+        // L107519/L107523. A district with one commercial account:
+        // management can be checked directly against the T507 mean.
+        let local = Region {
+            residents: 44.,
+            capability: 0.4308,
+            skills: 0.2841,
+            time: 0.9503,
+            trust: 0.347,
+            connected: 0.1554,
+            ..work
+        }
+        .with_jobs(1., 4.);
+        let mut a = Innovation::new(2983, 72, 2, 7, local);
+        let mut b = Innovation::new(2983, 72, 2, 7, work);
+        a.review(7, 0.72, false, 0.8, 0.85, local);
+        b.review(7, 0.72, false, 0.8, 0.85, work);
+        assert_eq!(four(a.management), 0.6534);
+        assert!(a.management < b.management);
+    }
+
+    #[test]
+    fn t508_port_delay_and_supplier_knowledge_are_distinct() {
+        let mut t = Town::blank();
+        t.cells[12] = Cell {
+            kind: Factory,
+            level: 1,
+        };
+        let mut a = Account::new(&t, 12, 7.);
+        let mut b = a.clone();
+        t.market.partners.delay = 0.;
+        review_trade(&mut a, &t, 12, 7);
+        t.market.partners.delay = 0.2;
+        review_trade(&mut b, &t, 12, 7);
+        assert_eq!(a.supplier, b.supplier);
+        assert_eq!(a.relationship, b.relationship);
+        assert!(a.trade_factor > 1.);
+        assert!((a.trade_factor - b.trade_factor - 0.007).abs() < 1e-12);
+    }
+
+    #[test]
+    fn t510_firm_debt_report_rounds_each_balance_before_exposure_weighting() {
+        let mut t = Town::blank();
+        t.cells[0] = Cell {
+            kind: Factory,
+            level: 1,
+        };
+        let mut row = Account::new(&t, 0, 7.);
+        row.debt = 2.675;
+        row.cash = 0.125;
+        row.risk = 0.25;
+        let mut b = row.clone();
+        b.debt = 0.125;
+        b.risk = 0.75;
+        let mut f = Firms::default();
+        f.rows.insert(0, row);
+        f.rows.insert(1, b);
+        let (debt, risk, cash) = f.totals();
+        assert!((debt - 2.8).abs() < 1e-12);
+        assert_eq!(cash, 0.26);
+        assert!((risk - (2.67 * 0.25 + 0.13 * 0.75) / 2.8).abs() < 1e-12);
+    }
+
     #[test]
     fn t510_credit_is_assessed_before_the_first_missed_interest_payment() {
         let mut t = Town::blank();

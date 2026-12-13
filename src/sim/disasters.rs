@@ -1,5 +1,5 @@
 //! D11. The incident register and work orders survive saving. Emergency
-//! vehicles use shortest open-road paths, advanced at the daily simulation step.
+//! vehicles use shortest open-road paths, advanced on the simulation clock.
 use super::*;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -20,6 +20,60 @@ pub struct Recovery {
     pub claims: u32,
     pub repairs: BTreeMap<usize, Work>,
     last_repair: Option<u32>,
+    #[serde(skip)]
+    cars: Vec<Response>,
+    #[serde(skip)]
+    rescue_clock: f32,
+}
+
+// Only current emergencies are saved. The road field and active vehicles
+// are transient, as in T455 (L95193–95200).
+#[derive(Clone)]
+struct Response {
+    service: usize,
+    station: usize,
+    case: usize,
+    special: bool,
+    route: Vec<usize>,
+    step: usize,
+    fraction: f64,
+}
+
+const FIRE: usize = 0;
+const POLICE_CAR: usize = 1;
+const AMBULANCE: usize = 2;
+const SERVICE_SPEED: [f64; 3] = [2.6, 2.4, 2.2];
+const FLEET: [usize; 3] = [3, 2, 2];
+const SERVICE_DAY: f32 = 0.9;
+
+// Service, nominal public positions, requires an operating complex.
+// L73136, L73493, L95211–14, L103231–37.
+fn depot(k: Kind) -> Option<(usize, f64, bool)> {
+    Some(match k.id() {
+        "fire" => (FIRE, 8., false),
+        "fireStation2" => (FIRE, 12., false),
+        "fireHQ" => (FIRE, 20., false),
+        "edwardianFireStation" => (FIRE, 14., true),
+        "fireApplianceGarage014" => (FIRE, 8., true),
+        "centralBrigadeHQ014" => (FIRE, 28., true),
+        "police" => (POLICE_CAR, 10., false),
+        "policeBox" => (POLICE_CAR, 4., false),
+        "boroughPolice" => (POLICE_CAR, 12., true),
+        "ambulance" => (AMBULANCE, 6., false),
+        _ => return None,
+    })
+}
+
+struct RoadStep {
+    station: usize,
+    previous: Option<usize>,
+    distance: u32,
+}
+
+enum Journey {
+    Driving,
+    Arrived,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -490,27 +544,6 @@ impl Town {
             .flat_map(|a| adjacent(a, self.n))
             .filter(|&j| self.cells[j].kind.is_road() && !self.incident_closed(j))
     }
-    fn travel(&self, bases: Vec<usize>) -> HashMap<usize, u32> {
-        let mut distances = HashMap::new();
-        let mut queue = VecDeque::from(bases);
-        for &i in &queue {
-            distances.insert(i, 0);
-        }
-        while let Some(a) = queue.pop_front() {
-            let next = distances[&a] + 1;
-            for j in adjacent(a, self.n) {
-                if self.cells[j].kind.is_road()
-                    && !self.incident_closed(j)
-                    && let std::collections::hash_map::Entry::Vacant(entry) = distances.entry(j)
-                {
-                    entry.insert(next);
-                    queue.push_back(j);
-                }
-            }
-        }
-        distances
-    }
-
     fn crew_roads(&self, bases: &[usize]) -> CrewRoads {
         let mut component = HashMap::new();
         let mut sources: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -679,76 +712,295 @@ impl Town {
         }
     }
 
-    // One dispatch per reachable station per day, subject to the starting
-    // fleet limits. Recompute paths after any closure or demolition.
-    pub(super) fn dispatch(&mut self) {
-        for unit in 0..3 {
-            let r = &self.recovery;
-            let cases: Vec<_> = match unit {
-                0 => r.fires.keys().copied().collect(),
-                1 => r.crime.iter().copied().collect(),
-                _ => self.ailments.iter().copied().collect(),
-            };
-            if cases.is_empty() {
-                continue;
+    // Multi-source breadth-first search, L95229–51. Queue order is station
+    // index, then frontage index, then N/E/S/W for equal-length alternatives.
+    fn emergency_roads(&self, sources: &[(usize, usize)]) -> HashMap<usize, RoadStep> {
+        let mut field = HashMap::new();
+        let mut queue = VecDeque::new();
+        for &(station, i) in sources {
+            if let std::collections::hash_map::Entry::Vacant(entry) = field.entry(i) {
+                entry.insert(RoadStep {
+                    station,
+                    previous: None,
+                    distance: 0,
+                });
+                queue.push_back(i);
             }
-            let mut bases = Vec::new();
-            let mut stations = 0;
-            for i in self.occupied() {
-                let ty = match self.cells[i].kind.id() {
-                    "fire"
-                    | "fireHQ"
-                    | "fireStation2"
-                    | "edwardianFireStation"
-                    | "fireApplianceGarage014"
-                    | "centralBrigadeHQ014" => 0,
-                    "police" | "policeBox" | "boroughPolice" => 1,
-                    "ambulance" => 2,
-                    _ => continue,
-                };
-                if ty == unit && self.availability(i) > 0.15 {
-                    let old = bases.len();
-                    bases.extend(self.frontage(i));
-                    if bases.len() > old {
-                        stations += 1;
-                    }
-                }
-            }
-            if bases.is_empty() {
-                continue;
-            }
-            let paths = self.travel(bases);
-            let mut reachable: Vec<_> = cases
-                .into_iter()
-                .filter_map(|i| {
-                    self.frontage(i)
-                        .filter_map(|j| paths.get(&j))
-                        .min()
-                        .map(|&d| (d, i))
-                })
-                .collect();
-            reachable.sort_unstable();
-            for (_, i) in reachable.into_iter().take(stations.min([3, 2, 2][unit])) {
-                match unit {
-                    0 => {
-                        self.recovery.fires.remove(&i);
-                        self.note("消防隊沿道路到場滅火");
-                    }
-                    1 => {
-                        self.recovery.crime.remove(&i);
-                        self.note("警方沿道路到場處理案件");
-                    }
-                    _ => {
-                        // T455 L95359-60: treat T38 illness, not T137 plague.
-                        self.clear_illness(i);
-                        self.note("救護車沿道路到場救治");
-                    }
-                }
-                if unit != 2 {
-                    self.sync_incident(i);
+        }
+        while let Some(i) = queue.pop_front() {
+            let station = field[&i].station;
+            let distance = field[&i].distance + 1;
+            let x = i % self.n;
+            for j in [
+                i.checked_sub(self.n),
+                (x + 1 < self.n).then_some(i + 1),
+                (i + self.n < self.cells.len()).then_some(i + self.n),
+                (x > 0).then(|| i - 1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if self.open_street(j)
+                    && let std::collections::hash_map::Entry::Vacant(e) = field.entry(j)
+                {
+                    e.insert(RoadStep {
+                        station,
+                        previous: Some(i),
+                        distance,
+                    });
+                    queue.push_back(j);
                 }
             }
         }
+        field
+    }
+
+    fn open_street(&self, i: usize) -> bool {
+        self.cells.get(i).is_some_and(|c| c.kind.is_road()) && !self.incident_closed(i)
+    }
+
+    fn arrival_road(&self, case: usize, field: &HashMap<usize, RoadStep>) -> Option<(u32, usize)> {
+        self.frontage(case)
+            .filter_map(|i| field.get(&i).map(|e| (e.distance, i)))
+            .min()
+    }
+
+    fn response_path(field: &HashMap<usize, RoadStep>, end: usize) -> Vec<usize> {
+        let mut path: Vec<_> = std::iter::successors(Some(end), |i| field[i].previous).collect();
+        path.reverse();
+        path
+    }
+
+    // L103387, L103408–15. T495 uses individual staffing. The Rust market
+    // exposes a city-wide public fill rate, applied here to eligible positions.
+    fn service_staff(&self, i: usize, s: Option<&Stats>) -> Option<(usize, f64, bool)> {
+        let (service, positions, special) = depot(self.cells.get(i)?.kind)?;
+        let avail = f64::from(self.availability(i));
+        if avail <= 0.15 {
+            return None;
+        }
+        let powered = s.is_none_or(|s| s.powered.contains(&i));
+        let served = s.is_none_or(|s| s.served.get(i) == Some(&true));
+        if special && (!powered || !served || self.tax_suspended(i)) {
+            return None;
+        }
+        let fill = s
+            .and_then(|s| s.market.public_staff_fill)
+            .unwrap_or(1.)
+            .clamp(0., 1.);
+        let power = if powered { 1. } else { 0.30 };
+        let water = if service == AMBULANCE && !served {
+            0.55
+        } else {
+            1.
+        };
+        let workers = positions * avail * power * water * fill;
+        let crew = if service == FIRE { 4. } else { 3. };
+        if special && workers < crew {
+            return None;
+        }
+        Some((service, workers / crew, special))
+    }
+
+    fn eligible_case(&self, service: usize, i: usize) -> bool {
+        if i >= self.cells.len() || self.towers.contains_key(&i) || self.anchor(i) != i {
+            return false;
+        }
+        let k = self.cells[i].kind;
+        match service {
+            FIRE => matches!(k, Home | Shop | Factory) && self.recovery.fires.contains_key(&i),
+            POLICE_CAR => matches!(k, Home | Shop | Factory) && self.recovery.crime.contains(&i),
+            _ => k == Home && self.ailments.contains(&i),
+        }
+    }
+
+    fn launch_responses(&self, service: usize, s: Option<&Stats>, active: &mut Vec<Response>) {
+        let busy = active.iter().filter(|q| q.service == service).count();
+        let count = match service {
+            FIRE => self.recovery.fires.len(),
+            POLICE_CAR => self.recovery.crime.len(),
+            _ => self.ailments.len(),
+        };
+        if busy >= count.min(FLEET[service]) {
+            return;
+        }
+        let mut sources = Vec::new();
+        let (mut online, mut crews) = (0usize, 0.);
+        let mut legacy_gap = 0.;
+        for i in self.occupied() {
+            // L92875 and L103231–33: ordinary fire and police stations
+            // count towards nominal payroll, but add no legacy positions.
+            // Ambulance and upgraded fire stations add only 5/6 and 8/12.
+            legacy_gap += match self.cells[i].kind.id() {
+                "fire" => 8.,
+                "police" => 10.,
+                "policeBox" | "fireStation2" => 4.,
+                "ambulance" => 1.,
+                _ => 0.,
+            };
+            if let Some((ty, staff, _)) = self.service_staff(i, s)
+                && ty == service
+            {
+                let mut front: Vec<_> = self.frontage(i).collect();
+                if !front.is_empty() {
+                    front.sort_unstable();
+                    online += 1;
+                    crews += staff;
+                    sources.extend(front.into_iter().map(|j| (i, j)));
+                }
+            }
+        }
+        let mut cap = online.min(FLEET[service]);
+        if let Some(stats) = s.filter(|q| q.market.public_staff_fill.is_some()) {
+            // L103393. Estimate mapped public employment from the closing
+            // job totals. The classic 20x20 rules have no public job census.
+            if self.n != N && legacy_gap > 0. {
+                let private = stats.market.active_positions.values().sum::<f64>();
+                let public = (f64::from(stats.jobs) - private).max(0.);
+                crews *= public / (public + legacy_gap);
+            }
+            cap = cap.min(((crews * 100.).round() / 100.) as usize);
+        }
+        if busy >= cap {
+            return;
+        }
+        let cases: Vec<usize> = match service {
+            FIRE => self.recovery.fires.keys().copied().collect(),
+            POLICE_CAR => self.recovery.crime.iter().copied().collect(),
+            _ => self.ailments.iter().copied().collect(),
+        };
+        let field = self.emergency_roads(&sources);
+        let mut nearest: Vec<_> = cases
+            .into_iter()
+            .filter(|&i| {
+                self.eligible_case(service, i)
+                    && !active.iter().any(|q| q.service == service && q.case == i)
+            })
+            .filter_map(|i| self.arrival_road(i, &field).map(|(d, j)| (d, i, j)))
+            .collect();
+        nearest.sort_unstable();
+        for (_, case, end) in nearest.into_iter().take(cap - busy) {
+            let station = field[&end].station;
+            active.push(Response {
+                service,
+                station,
+                case,
+                special: depot(self.cells[station].kind).is_some_and(|(_, _, special)| special),
+                route: Self::response_path(&field, end),
+                step: 0,
+                fraction: 0.,
+            });
+        }
+    }
+
+    fn travel_response(&self, q: &mut Response, mut seconds: f64, s: Option<&Stats>) -> Journey {
+        // A closure ahead triggers replanning from the car, never a jump
+        // back to the station. Time spent on a closed segment is discarded.
+        while q.step + 1 < q.route.len() {
+            let here = q.route[q.step];
+            if !self.open_street(here) {
+                return Journey::Cancelled;
+            }
+            if !self.open_street(q.route[q.step + 1]) {
+                let field = self.emergency_roads(&[(q.station, here)]);
+                let Some((_, end)) = self.arrival_road(q.case, &field) else {
+                    return Journey::Cancelled;
+                };
+                q.route = Self::response_path(&field, end);
+                q.step = 0;
+                q.fraction = 0.;
+                continue;
+            }
+            let load = self.road_load.get(&here).copied().unwrap_or(0.);
+            let factor = (2. - self.road_pressure(here, load)).clamp(0.3, 1.);
+            let junction = s.map_or(1., |stats| {
+                self.policy.junction_factor(self, stats, here, 2)
+            });
+            let speed = SERVICE_SPEED[q.service] * factor * junction;
+            let duration = (1. - q.fraction) / speed;
+            if seconds < duration {
+                q.fraction += seconds * speed;
+                return Journey::Driving;
+            }
+            seconds -= duration;
+            q.step += 1;
+            q.fraction = 0.;
+        }
+        Journey::Arrived
+    }
+
+    fn close_case(&mut self, service: usize, i: usize) {
+        match service {
+            FIRE => {
+                self.recovery.fires.remove(&i);
+                self.note("消防隊沿道路到場滅火");
+            }
+            POLICE_CAR => {
+                self.recovery.crime.remove(&i);
+                self.note("警方沿道路到場處理案件");
+            }
+            _ => {
+                self.clear_illness(i);
+                self.note("救護車沿道路到場救治");
+                return;
+            }
+        }
+        self.sync_incident(i);
+    }
+
+    fn advance_responses(&mut self, seconds: f64, s: Option<&Stats>) {
+        // L95273–83: the dispatcher still assigns vehicles while stopped.
+        // A route with positive length cannot advance until time passes.
+        let mut cars = std::mem::take(&mut self.recovery.cars);
+        cars.retain(|q| {
+            self.eligible_case(q.service, q.case)
+                && (!q.special
+                    || self
+                        .service_staff(q.station, s)
+                        .is_some_and(|(ty, _, special)| ty == q.service && special))
+        });
+        for service in [AMBULANCE, FIRE, POLICE_CAR] {
+            self.launch_responses(service, s, &mut cars);
+        }
+        cars.retain_mut(|q| match self.travel_response(q, seconds, s) {
+            Journey::Driving => true,
+            Journey::Cancelled => false,
+            Journey::Arrived => {
+                self.close_case(q.service, q.case);
+                false
+            }
+        });
+        self.recovery.cars = cars;
+    }
+
+    // L106223–29. The game passes a speed-adjusted position in the day.
+    // Closing a day consumes only its remainder, including in headless runs.
+    pub(crate) fn rescue_until(&mut self, elapsed: f32, s: &Stats) {
+        let end = elapsed.clamp(0., SERVICE_DAY);
+        if end >= self.recovery.rescue_clock {
+            self.advance_responses(f64::from(end - self.recovery.rescue_clock), Some(s));
+            self.recovery.rescue_clock = end;
+        }
+    }
+    pub(super) fn dispatch_with(&mut self, s: &Stats) {
+        self.rescue_until(SERVICE_DAY, s);
+        self.recovery.rescue_clock = 0.;
+    }
+    #[cfg(test)]
+    pub(super) fn dispatch(&mut self) {
+        self.advance_responses(f64::from(SERVICE_DAY - self.recovery.rescue_clock), None);
+        self.recovery.rescue_clock = 0.;
+    }
+
+    pub(crate) fn rescue_vehicles(&self) -> impl Iterator<Item = (usize, usize, usize, f32)> + '_ {
+        self.recovery.cars.iter().filter_map(|q| {
+            let from = q.route[q.step];
+            let to = *q.route.get(q.step + 1)?;
+            (self.open_street(from)
+                && self.open_street(to)
+                && self.eligible_case(q.service, q.case))
+            .then_some((q.service, from, to, q.fraction as f32))
+        })
     }
     pub(super) fn sync_incident(&mut self, i: usize) {
         let r = &self.recovery;
@@ -827,6 +1079,8 @@ mod response_tests {
         t.recovery.sick.insert(near);
         t.sync_incident(near);
         t.dispatch();
+        assert!(t.ailments.contains(&near));
+        t.dispatch();
         assert!(!t.ailments.contains(&near));
         assert!(t.recovery.sick.contains(&near) && t.incidents.contains_key(&near));
         assert!(t.ailments.contains(&far));
@@ -835,7 +1089,9 @@ mod response_tests {
         assert!(t.ailments.contains(&far));
         assert!(t.temporary(front + 3));
         assert_eq!(t.availability(front + 3), 0.5);
-        t.dispatch();
+        for _ in 0..4 {
+            t.dispatch();
+        }
         assert!(t.ailments.is_empty());
     }
 
@@ -862,7 +1118,7 @@ mod response_tests {
         t.cells[1 + N] = Cell::flat(Tower);
         let roads = t.crew_roads(&[]);
         assert_eq!(roads.access(&t, 1 + N), None);
-        assert_eq!(t.travel(vec![a])[&b], 8);
+        assert_eq!(t.emergency_roads(&[(a, a)])[&b].distance, 8);
         let access = roads.access(&t, b - N).unwrap();
         assert!((access - (1.05 - 4. / (N as f64 * 1.6))).abs() < 1e-8);
         let from_island = t.crew_roads(&[1]);
@@ -937,5 +1193,249 @@ mod response_tests {
         }
         assert_eq!(t.recovery.repairs[&(portal + 11)].waiting, 2);
         assert!((t.recovery.repairs[&(portal + 10)].progress - 0.34 * 1.05 / 10.).abs() < 1e-5);
+    }
+
+    fn row_response(id: &str) -> (Town, usize, usize, usize) {
+        let mut t = town();
+        let station = 5 * N + 5;
+        place(&mut t, station, id);
+        let from = station + N;
+        t.cells[from..=from + 7].fill(Cell::flat(Road));
+        let case = station + 7;
+        t.cells[case] = Cell {
+            kind: Home,
+            level: 1,
+        };
+        (t, station, from, case)
+    }
+
+    #[test]
+    fn t455_response_moves_with_game_time_only_and_closes_on_arrival() {
+        let (mut t, station, from, case) = row_response("fire");
+        let mut s = t.stats();
+        s.market.public_staff_fill = Some(1.);
+        s.powered.insert(station);
+        t.recovery.fires.insert(case, 1);
+        t.sync_incident(case);
+        t.rescue_until(0., &s);
+        assert_eq!(t.rescue_vehicles().next(), Some((FIRE, from, from + 1, 0.)));
+        t.rescue_until(0.25, &s);
+        let car = t.rescue_vehicles().next().unwrap();
+        assert_eq!((car.0, car.1, car.2), (FIRE, from, from + 1));
+        assert!((car.3 - 0.65).abs() < 1e-5);
+        t.rescue_until(0.25, &s);
+        assert_eq!(t.rescue_vehicles().next(), Some(car));
+        t.dispatch_with(&s);
+        assert_eq!(t.rescue_vehicles().next().unwrap().1, from + 2);
+        t.dispatch_with(&s);
+        t.rescue_until(0.89, &s);
+        assert!(t.recovery.fires.contains_key(&case));
+        t.dispatch_with(&s);
+        assert!(t.rescue_vehicles().next().is_none());
+        assert!(!t.recovery.fires.contains_key(&case));
+        assert!(!t.incidents.contains_key(&case));
+    }
+
+    #[test]
+    fn t455_blocked_segment_replans_from_current_road_or_withdraws() {
+        let (mut t, _, from, case) = row_response("police");
+        t.recovery.crime.insert(case);
+        t.advance_responses(0.5, None);
+        let here = from + 1;
+        assert_eq!(t.rescue_vehicles().next().unwrap().1, here);
+        t.cells[here + 1] = Cell::flat(Grass);
+        t.cells[here + N..=here + N + 2].fill(Cell::flat(Road));
+        t.advance_responses(0.1, None);
+        let q = t.rescue_vehicles().next().unwrap();
+        assert_eq!((q.1, q.2), (here, here + N));
+        assert!((q.3 - 0.24).abs() < 1e-5);
+        t.cells[here + N] = Cell::flat(Grass);
+        t.dispatch();
+        assert_eq!(t.rescue_vehicles().count(), 0);
+        assert!(t.recovery.crime.contains(&case));
+    }
+
+    #[test]
+    fn t495_crew_threshold_jam_floor_and_cleared_cases() {
+        let (mut t, station, from, case) = row_response("ambulance");
+        t.ailments.insert(case);
+        let mut s = t.stats();
+        s.powered.insert(station);
+        s.served[station] = true;
+        s.market.public_staff_fill = Some(0.49);
+        t.rescue_until(0.1, &s);
+        assert_eq!(t.rescue_vehicles().count(), 0);
+        s.market.public_staff_fill = Some(0.5);
+        t.road_load.insert(from, 1_000.);
+        t.rescue_until(0.6, &s);
+        let q = t.rescue_vehicles().next().unwrap();
+        assert_eq!((q.0, q.1, q.2), (AMBULANCE, from, from + 1));
+        assert!((q.3 - 0.33).abs() < 1e-5);
+        t.clear_illness(case);
+        t.dispatch_with(&s);
+        assert!(t.recovery.cars.is_empty());
+    }
+
+    #[test]
+    fn t455_ties_prefer_lower_case_then_lower_frontage_and_skip_non_rcis() {
+        let (mut t, station, from, case) = row_response("police");
+        let lower = station + 3;
+        let upper = from + N + 3;
+        for i in [upper, lower] {
+            t.cells[i] = Cell {
+                kind: Shop,
+                level: 2,
+            };
+        }
+        t.recovery.crime.extend([station, upper, lower, case]);
+        t.advance_responses(0.1, None);
+        assert_eq!(t.recovery.cars.len(), 1);
+        assert_eq!(t.recovery.cars[0].case, lower);
+        assert_eq!(
+            t.recovery.cars[0].route,
+            vec![from, from + 1, from + 2, from + 3]
+        );
+        t.cells[lower - 1] = Cell::flat(Road);
+        let field = t.emergency_roads(&[(station, lower - 1), (station, from + 3)]);
+        assert_eq!(t.arrival_road(lower, &field), Some((0, lower - 1)));
+    }
+
+    #[test]
+    fn t455_shared_frontage_arrives_without_teleporting_across_an_island() {
+        let (mut t, _, from, case) = row_response("fire");
+        let neighbor = from + N;
+        t.cells[neighbor] = Cell {
+            kind: Factory,
+            level: 1,
+        };
+        t.cells[from + 3] = Cell::flat(Grass);
+        t.recovery.fires.extend([(neighbor, 1), (case, 1)]);
+        t.advance_responses(0.01, None);
+        assert!(!t.recovery.fires.contains_key(&neighbor));
+        assert!(t.recovery.cars.is_empty());
+        t.dispatch();
+        assert!(t.recovery.fires.contains_key(&case));
+        assert!(t.recovery.cars.is_empty());
+        t.cells[from + 3] = Cell::flat(Road);
+        t.dispatch();
+        assert_eq!(t.recovery.cars.len(), 1);
+        // The case is durable. Runtime paths are regenerated on demand.
+        let saved = serde_json::to_string(&t.recovery).unwrap();
+        let restored: Recovery = serde_json::from_str(&saved).unwrap();
+        assert!(restored.fires.contains_key(&case));
+        assert!(restored.cars.is_empty());
+    }
+
+    #[test]
+    fn t014_complex_dispatch_needs_power_water_and_a_full_crew() {
+        let mut t = town();
+        let station = 5 * N + 5;
+        place(&mut t, station, "fireApplianceGarage014");
+        let start = station + N * 2;
+        for x in 0..=6 {
+            t.cells[start + x] = Cell::flat(Road);
+        }
+        let target = start + 6 - N;
+        t.cells[target] = Cell {
+            kind: Home,
+            level: 1,
+        };
+        t.recovery.fires.insert(target, 1);
+        let mut s = t.stats();
+        s.market.public_staff_fill = Some(1.);
+        s.powered.insert(station);
+        s.served[station] = false;
+        t.rescue_until(0.1, &s);
+        assert!(t.recovery.cars.is_empty());
+        s.served[station] = true;
+        s.market.public_staff_fill = Some(0.49);
+        t.rescue_until(0.2, &s);
+        assert!(t.recovery.cars.is_empty());
+        s.market.public_staff_fill = Some(0.5);
+        t.rescue_until(0.3, &s);
+        assert_eq!(t.recovery.cars.len(), 1);
+        assert_eq!(t.recovery.cars[0].route[0], start + 1);
+        s.powered.remove(&station);
+        t.rescue_until(0.4, &s);
+        assert!(t.recovery.cars.is_empty());
+        assert!(t.recovery.fires.contains_key(&target));
+    }
+
+    // Measured by qa/rescue-probe.mjs on T793 using the native GV.advanceN
+    // and GV.svcTrucks hooks. Positions are in hundredths of a road tile.
+    #[test]
+    fn t455_reference_fleet_pause_speed_change_and_arrivals() {
+        for (service, id, case, quarter, half, day, arrival) in [
+            (FIRE, "fire", 2765, 65, 130, 234, 31),
+            (POLICE_CAR, "police", 2765, 60, 120, 216, 34),
+            (AMBULANCE, "ambulance", 2624, 55, 0, 0, 10),
+        ] {
+            let mut t = Town::generate(72, 777, 3);
+            t.cells.fill(Cell::flat(Grass));
+            let from = 37 * 72 + 33;
+            let station = from - 72;
+            t.cells[from - 9..=from + 14].fill(Cell::flat(Road));
+            place(&mut t, station, id);
+            t.cells[case] = Cell {
+                kind: Home,
+                level: 1,
+            };
+            t.rebuild_sites();
+            let mut s = t.stats();
+            s.market.public_staff_fill = Some(1.);
+            s.powered.insert(station);
+            s.served[station] = true;
+            match service {
+                FIRE => {
+                    t.recovery.fires.insert(case, 1);
+                }
+                POLICE_CAR => {
+                    t.recovery.crime.insert(case);
+                }
+                _ => {
+                    t.ailments.insert(case);
+                }
+            }
+            if service != AMBULANCE {
+                s.jobs = 0;
+                t.rescue_until(0., &s);
+                assert!(t.recovery.cars.is_empty());
+            }
+            // The three schools contribute 24 eligible posts.
+            s.jobs = if service == AMBULANCE { 29 } else { 24 };
+            let position = |t: &Town| {
+                t.rescue_vehicles().next().map(|(ty, a, b, f)| {
+                    assert_eq!(ty, service);
+                    assert_eq!(b + 1, a);
+                    (from - a) * 100 + (f * 100.).round() as usize
+                })
+            };
+            t.rescue_until(0., &s);
+            assert_eq!(position(&t), Some(0));
+            for frame in 1..=5 {
+                t.rescue_until(frame as f32 * 0.05, &s);
+            }
+            assert_eq!(position(&t), Some(quarter));
+            for _ in 0..9 {
+                t.rescue_until(0.25, &s);
+                assert_eq!(position(&t), Some(quarter));
+            }
+            // One 50 ms frame at 5x advances by a quarter of a game second.
+            t.rescue_until(0.50, &s);
+            if arrival > 10 {
+                assert_eq!(position(&t), Some(half));
+                for frame in 11..=arrival {
+                    assert!(t.eligible_case(service, case));
+                    if frame == 18 {
+                        t.dispatch_with(&s);
+                        assert_eq!(position(&t), Some(day));
+                    } else {
+                        t.rescue_until((frame % 18) as f32 * 0.05, &s);
+                    }
+                }
+            }
+            assert!(position(&t).is_none());
+            assert!(!t.eligible_case(service, case));
+        }
     }
 }

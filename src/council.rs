@@ -11,6 +11,23 @@ mod contracts;
 mod panel;
 mod policy;
 mod programs;
+
+pub(crate) fn policy_index(name: &str) -> Option<u8> {
+    programs::PROGRAMS
+        .iter()
+        .position(|p| p.id == name)
+        .map(|i| i as u8)
+}
+pub(crate) fn policy_days(key: u8) -> u32 {
+    programs::PROGRAMS
+        .get(usize::from(key))
+        .map_or(0, |p| p.days)
+}
+pub(crate) fn tech_slot(id: &str) -> Option<(usize, u16)> {
+    TECH.iter()
+        .position(|t| t.0 == id)
+        .map(|i| (i, POINTS[i % 9]))
+}
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +63,7 @@ pub struct Effects {
     pub water_conserve: bool,
     pub eco_reg: bool,
     pub critical_reserve: bool,
+    pub(crate) street_settings: [Option<(usize, policy::streets::Settings)>; 52],
 }
 
 impl Default for Effects {
@@ -81,6 +99,7 @@ impl Default for Effects {
             water_conserve: false,
             eco_reg: false,
             critical_reserve: false,
+            street_settings: [None; 52],
         }
     }
 }
@@ -107,6 +126,7 @@ pub struct Council {
     completed: u16,
     round: u32,
     plans: BTreeMap<u8, policy::Plan>,
+    junctions: BTreeMap<usize, policy::streets::Settings>,
     // Keep the change date even after the player withdraws a live policy.
     last_changes: BTreeMap<u8, u32>,
     history: Vec<String>,
@@ -402,6 +422,9 @@ impl Council {
             _ => {}
         }
         self.apply_plans(&mut e);
+        for (slot, (&i, &settings)) in e.street_settings.iter_mut().zip(&self.junctions) {
+            *slot = Some((i, settings));
+        }
         if self.setting(12) != 0 {
             e.happy += i32::from(self.park_bonus);
         }

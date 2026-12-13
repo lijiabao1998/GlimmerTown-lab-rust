@@ -427,6 +427,9 @@ impl Life {
         let mode = Mode::parse(id).ok_or("請選擇交通路線")?;
         self.network.add_stop(mode, i, town)
     }
+    pub fn settlement(&self, t: &Town) -> f64 {
+        self.network.settlement(t)
+    }
     pub fn revenue(&self) -> i32 {
         self.network.net()
     }

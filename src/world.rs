@@ -13,6 +13,7 @@ use crate::{
 pub(crate) mod blocks;
 mod landscape;
 mod light;
+mod rescue;
 mod street;
 
 const STOPS: [f32; 11] = [0.25, 0.35, 0.5, 0.7, 1., 1.4, 2., 2.8, 4., 5.6, 8.];
@@ -406,6 +407,23 @@ impl Scene<'_> {
         let mut lots = Stamp::new(1, 164);
         let mut objects = Vec::new();
         let mut moving = street::moving(self, p);
+        let mut responders = rescue::moving(self, p);
+        // Interleave both fleets with lots in the same rotated depth order.
+        let mut traffic_until = |depth: i32, p: &mut Canvas, sky: &mut light::Sky| {
+            loop {
+                let next = moving.last().map(|m| m.depth);
+                if responders
+                    .last()
+                    .is_some_and(|q| q.depth <= depth && next.is_none_or(|d| q.depth < d))
+                {
+                    responders.pop().unwrap().paint(p, sky, z);
+                } else if next.is_some_and(|d| d <= depth) {
+                    moving.pop().unwrap().paint(p, sky, z);
+                } else {
+                    break;
+                }
+            }
+        };
         for &t in &tiles {
             if t.x >= -scaled(42, z)
                 && t.x <= p.w + scaled(42, z)
@@ -527,9 +545,7 @@ impl Scene<'_> {
         objects.sort_by_key(|&(d, x, ..)| (d, -x));
         let mut big = std::collections::BTreeMap::new();
         for (d, x, y, i, s, block) in objects {
-            while moving.last().is_some_and(|m| m.depth <= d) {
-                moving.pop().unwrap().paint(p, &mut sky, z);
-            }
+            traffic_until(d, p, &mut sky);
             let Cell { kind, level } = self.town.cells[i];
             let dim = block.map_or(s, |b| (b.w + b.h).div_ceil(2));
             let height = if block.is_some() {
@@ -683,9 +699,7 @@ impl Scene<'_> {
                 sky.smoke(self, p, x, y);
             }
         }
-        for m in moving.into_iter().rev() {
-            m.paint(p, &mut sky, z);
-        }
+        traffic_until(i32::MAX, p, &mut sky);
         sky.finish(self, p);
         if self.layer != 0
             || self

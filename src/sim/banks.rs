@@ -62,17 +62,7 @@ struct Balance {
     run: f64,
 }
 
-// Match toFixed for non-negative ledger values. Multiplication alone
-// can turn a value just below the half-cent into an apparent tie (2.675).
-fn fixed(value: f64, scale: f64) -> f64 {
-    let scaled = value * scale;
-    let below_tie = scaled.fract() == 0.5 && value.mul_add(scale, -scaled) < 0.;
-    if below_tie {
-        scaled.floor() / scale
-    } else {
-        scaled.round() / scale
-    }
-}
+pub(super) use crate::sim::fixed;
 
 fn unit(value: f64) -> f64 {
     value.clamp(0., 1.)
@@ -113,10 +103,8 @@ fn balances(x: &Exposure) -> [Balance; 5] {
     })
 }
 
-pub(super) fn systemic_risk(inputs: Exposure) -> f64 {
-    let rows = balances(&inputs);
+pub(super) fn nonperforming(inputs: Exposure) -> f64 {
     let housing = inputs.mortgage + inputs.consumer;
-    let debt = housing + inputs.firm + inputs.municipal;
     // L107901 applies one borrower mix to all five books, even when their
     // individual portfolios differ. A missing debt class has zero defaults.
     let households = if housing > 0. {
@@ -129,7 +117,14 @@ pub(super) fn systemic_risk(inputs: Exposure) -> f64 {
     } else {
         0.
     };
-    let bad_loans = fixed(unit(0.52 * companies + 0.34 * households), 10_000.);
+    fixed(unit(0.52 * companies + 0.34 * households), 10_000.)
+}
+
+pub(super) fn systemic_risk(inputs: Exposure) -> f64 {
+    let rows = balances(&inputs);
+    let housing = inputs.mortgage + inputs.consumer;
+    let debt = housing + inputs.firm + inputs.municipal;
+    let bad_loans = nonperforming(inputs);
 
     // L107927 weights reported metrics by assets. Only the capital ratio
     // and household share use their actual positive denominator below $1.
@@ -239,6 +234,30 @@ mod tests {
             ..Exposure::default()
         };
         assert_eq!(systemic_risk(x), 0.2076);
+    }
+
+    #[test]
+    fn t510_new_district_deposits_affect_run_risk_without_changing_bad_debt() {
+        // T793 closing statements for the first day after a second
+        // residential district entered the credit survey.
+        let mut x = Exposure {
+            mortgage: 9125.86,
+            consumer: 336.16,
+            firm: 1505.49,
+            deposits: 9647.762,
+            firm_default: 0.0817015383695674,
+            previous_risk: 0.2231,
+            hidden_exposure: 0.5086,
+            ..Exposure::default()
+        };
+        let books = balances(&x);
+        assert_eq!(
+            books.each_ref().map(|r| r.assets),
+            [6282.86, 2018.60, 2378.82, 1239.85, 393.18]
+        );
+        assert_eq!(systemic_risk(x), 0.2226);
+        x.deposits -= 4.29;
+        assert_eq!(systemic_risk(x), 0.2227);
     }
 
     #[test]

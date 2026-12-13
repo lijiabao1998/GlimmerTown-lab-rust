@@ -570,7 +570,7 @@ impl Town {
         }
         self.forecast();
         self.advance_storm();
-        self.dispatch();
+        self.dispatch_with(s);
         // Impact craters are independent of the daily fire draws.
         for i in self.recovery.craters.iter().copied().collect::<Vec<_>>() {
             if roll(self.seed ^ 117, self.day, i) % 100 < 12

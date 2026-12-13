@@ -362,7 +362,8 @@ impl Council {
                     plan.map_or(current, |p| p.target)
                 )
             } else {
-                spec.benefit.to_owned()
+                plan.and_then(|p| p.deployment())
+                    .unwrap_or_else(|| spec.benefit.to_owned())
             };
             u.text(292, y + 8, 15, MUTED, benefit);
             u.text(580, y + 8, 15, TEXT, format!("$ {}", spec.fee));
@@ -476,7 +477,9 @@ impl Council {
             if p.live == 0 {
                 u.bar(480, y + 19, 306, p.percent(spec), 100);
             } else {
-                let delta = if p.reviews > 0 {
+                let delta = if let Some(summary) = p.deployment() {
+                    format!("{summary}  {}%", p.confidence)
+                } else if p.reviews > 0 {
                     format!("{:+}", p.delta)
                 } else {
                     "待覆核".into()
@@ -486,10 +489,14 @@ impl Council {
                     y + 9,
                     16,
                     MUTED,
-                    format!("{}　{delta}", spec.metric.label()),
+                    if (29..35).contains(&key) {
+                        delta
+                    } else {
+                        format!("{}　{delta}", spec.metric.label())
+                    },
                 );
                 if p.next > 0 {
-                    u.text(650, y + 9, 16, GOLD, format!("第 {} 天", p.next));
+                    u.text(695, y + 9, 16, GOLD, format!("第 {} 天", p.next));
                 }
                 u.button(870, y + 4, 108, "保留", false);
                 u.button(985, y + 4, 108, "延長", false);

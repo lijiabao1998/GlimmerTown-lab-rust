@@ -492,8 +492,9 @@ fn giant_blank_map_has_only_new_construction_in_its_index() {
 fn plots_merge_at_their_anchor_and_demolish_as_one() {
     for size in [2, 3] {
         let mut t = paved();
-        // Keep the merged tower powered after dispatch is rounded.
-        for x in 22..=23 {
+        // A 20-road feeder keeps the merged tower powered without a
+        // decimal tie in the published peak dispatch (see grid::T471).
+        for x in 22..=24 {
             t.place(site(x, 10), Road).unwrap();
         }
         let root = site(9, 8);
@@ -603,12 +604,25 @@ fn d11_fire_dispatch_uses_real_roads_and_insurance_only_pays_once() {
     city.place(site(11, 9), tool("fire")).unwrap();
     assert!(city.trigger(2));
     let mut isolated = save_recovery(&city);
-    city.tick();
+    // Keep staffing identical on both networks. A four-link trip requires
+    // 4 / 2.6 game seconds, more than the 0.9 seconds available on day one.
+    let mut staff = city.stats();
+    staff.jobs = 24; // T495 public payroll for the three-school road fixture.
+    staff.market.public_staff_fill = Some(1.);
+    staff.powered.insert(site(11, 9));
+    city.dispatch_with(&staff);
+    assert!(city.recovery.fires.contains_key(&home));
+    assert_eq!(city.rescue_vehicles().next().unwrap().1, site(13, 10));
+    city.dispatch_with(&staff);
     assert!(city.recovery.fires.is_empty());
     assert!(city.cells[home].level > 0);
     // The first demolition removes the pipe, the second severs the road.
     isolated.place(site(13, 10), Clear).unwrap();
     isolated.place(site(13, 10), Clear).unwrap();
+    isolated.dispatch_with(&staff);
+    isolated.dispatch_with(&staff);
+    assert!(isolated.recovery.fires.contains_key(&home));
+    assert_eq!(isolated.rescue_vehicles().count(), 0);
     let mut covered = isolated.clone();
     covered.policy.insurance = true;
     for _ in 0..6 {
@@ -842,11 +856,15 @@ fn d11_riot_and_plague_need_hotspots_and_responders_need_frontage() {
     let count = copy.recovery.sick.len();
     assert!(count > 0);
     copy.ailments.insert(site(12, 9));
-    copy.dispatch();
+    for _ in 0..4 {
+        copy.dispatch();
+    }
     assert!(copy.ailments.is_empty());
     assert_eq!(copy.recovery.sick.len(), count);
     assert_eq!(copy.recovery.crime.len(), 1);
-    copy.dispatch();
+    for _ in 0..4 {
+        copy.dispatch();
+    }
     assert!(copy.recovery.crime.is_empty());
 }
 
@@ -864,6 +882,14 @@ fn d11_leak_lasts_six_days_and_cannot_stack() {
     assert!(t.recovery.fires.contains_key(&i));
     let mut t = save_recovery(&t);
     t.disasters = false;
+    // Isolate the leak timer from T495. An empty town cannot staff the
+    // station on its own. Dispatch a funded crew to the adjacent factory.
+    let mut crew = t.stats();
+    crew.market.public_staff_fill = Some(1.);
+    crew.jobs += 24;
+    crew.powered.insert(site(11, 9));
+    t.dispatch_with(&crew);
+    assert!(!t.recovery.fires.contains_key(&i));
     for day in 1..=6 {
         t.tick();
         assert_eq!(t.recovery.leaks.get(&i).copied().unwrap_or(0), 6 - day);
