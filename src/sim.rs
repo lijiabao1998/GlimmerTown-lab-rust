@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 mod daily;
 mod disasters;
 mod grid;
+mod health;
+mod night;
 mod sequence;
+mod traffic;
 mod urban;
 pub const DISASTERS: &[&str] = &[
     "地震",
@@ -26,6 +29,16 @@ mod tests;
 
 pub const N: usize = 20;
 const AREA: usize = N * N;
+impl Town {
+    pub(crate) fn mobility_width(n: usize) -> usize {
+        match n {
+            0..=144 => 8,
+            145..=216 => 10,
+            217..=432 => 16,
+            _ => 24,
+        }
+    }
+}
 #[cfg(test)]
 const CENTER: usize = 10 * N + 10;
 const POWER: i32 = 24;
@@ -185,8 +198,22 @@ pub struct Town {
     pub styles: BTreeMap<usize, u8>,
     pub(crate) sequence: sequence::Sequence,
     pub(crate) ailments: BTreeSet<usize>,
+    #[serde(default)]
+    sick_days: BTreeMap<usize, u8>,
+    #[serde(default)]
+    deaths: BTreeMap<usize, u8>,
     pub(crate) access_jobs: BTreeMap<usize, f64>,
     pub(crate) mobility_grace: u8,
+    pub(crate) commute: BTreeMap<usize, f64>,
+    #[serde(default)]
+    pub(crate) opportunity_scores: BTreeMap<usize, u8>,
+    #[serde(default)]
+    commute_paths: BTreeMap<usize, u32>,
+    #[serde(default)]
+    road_load: BTreeMap<usize, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    mobility_load: BTreeMap<usize, f32>,
+    immigration: u8,
     pub market: daily::MarketState,
     close: Option<daily::CensusClose>,
     pub recovery: disasters::Recovery,
@@ -229,8 +256,16 @@ impl Default for Town {
             styles: BTreeMap::new(),
             sequence: Default::default(),
             ailments: Default::default(),
+            sick_days: Default::default(),
+            deaths: Default::default(),
             access_jobs: Default::default(),
             mobility_grace: 14,
+            commute: Default::default(),
+            opportunity_scores: Default::default(),
+            commute_paths: Default::default(),
+            road_load: Default::default(),
+            mobility_load: Default::default(),
+            immigration: 0,
             market: Default::default(),
             close: None,
             recovery: Default::default(),
@@ -468,7 +503,27 @@ impl Town {
                 .close
                 .as_ref()
                 .is_some_and(|q| !q.valid(self.day, self.cells.len()))
+            || self
+                .opportunity_scores
+                .iter()
+                .any(|(&i, &v)| i >= self.cells.len() || v > 100)
             || self.mobility_grace > 14
+            || self.immigration > 6
+            || self
+                .commute_paths
+                .iter()
+                .any(|(&i, &v)| i >= self.cells.len() || v > self.cells.len() as u32)
+            || self
+                .mobility_load
+                .iter()
+                .any(|(&i, &v)| i >= self.cells.len() || !(0.0..=2.).contains(&v))
+            || self.road_load.iter().any(|(&i, &v)| {
+                i >= self.cells.len() || !(0.0..=self.cells.len() as f32).contains(&v)
+            })
+            || self
+                .commute
+                .iter()
+                .any(|(&i, &v)| i >= self.cells.len() || !(0.0..=0.19).contains(&v))
             || self
                 .access_jobs
                 .iter()
@@ -479,6 +534,16 @@ impl Town {
                 .iter()
                 .chain(self.market.plots.keys())
                 .any(|&i| i >= self.cells.len())
+            || self
+                .sick_days
+                .iter()
+                .any(|(i, &v)| v == 0 || !self.ailments.contains(i))
+            || self.deaths.iter().any(|(&i, &v)| {
+                i >= self.cells.len()
+                    || v >= 10
+                    || self.ailments.contains(&i)
+                    || self.cells[i].kind != Home
+            })
             || !self.market.valid()
             || !self.valid_recovery()
             || [self.food, self.goods, self.waste, self.steel, self.fuel]
@@ -825,6 +890,9 @@ impl Town {
 
     pub fn place(&mut self, i: usize, k: Kind) -> Result<(), &'static str> {
         self.can_place(i, k)?;
+        if k.is_road() || self.cells[i].kind.is_road() {
+            self.mobility_load.clear();
+        }
         self.close = None;
         let c = self.cells[i];
         let cost = self.cost_at(i, k);
@@ -853,7 +921,8 @@ impl Town {
                     self.styles.remove(&root);
                     self.established.remove(&root);
                     self.market.plots.remove(&root);
-                    self.ailments.remove(&root);
+                    self.clear_illness(root);
+                    self.deaths.remove(&root);
                     self.access_jobs.remove(&root);
                     let size = self.towers.remove(&root).unwrap_or_else(|| c.kind.size());
                     for j in footprint(root, self.n, size) {

@@ -772,6 +772,11 @@ impl Game {
             .council
             .set_trade(self.stats.food_sales, self.stats.steel_used);
         let pop = self.stats.pop;
+        // T141, T491: commute is a four-day sample of the previous
+        // opportunity map. Today's hiring must not change it retroactively.
+        if self.state.town.n != 20 && self.state.town.day.saturating_add(1).is_multiple_of(4) {
+            self.state.town.commute = self.state.life.commute_penalties(&self.state.town);
+        }
         self.state.town.tick();
         if self.mayor && self.state.town.day.is_multiple_of(self.pace) {
             self.mayor_step();
@@ -786,7 +791,14 @@ impl Game {
         if self.state.town.n != 20 {
             let t = &mut self.state.town;
             t.access_jobs = self.state.life.labor_access(t, &self.stats);
-            t.mobility_grace = t.mobility_grace.saturating_sub(1);
+            t.opportunity_scores = self.state.life.opportunity_scores(t);
+            // Initial network build and first day each consume one grace step.
+            let steps = if t.day == 2 && t.mobility_grace == 14 {
+                2
+            } else {
+                1
+            };
+            t.mobility_grace = t.mobility_grace.saturating_sub(steps);
         }
         self.state.council.set_riders(self.state.life.riders());
         self.state.council.tick(&mut self.state.town, &self.stats);
@@ -1100,6 +1112,9 @@ impl Game {
                 self.refresh();
             }
             Ledger(tab) => {
+                if tab == 2 {
+                    self.state.town.survey_roads();
+                }
                 self.state.life.refresh(&self.state.town, &self.stats);
                 self.ledger.open(
                     tab,
@@ -1123,7 +1138,9 @@ impl Game {
                 let (ok, name) = match action {
                     0 => (self.state.town.repair(idx), "建物修復"),
                     1 => (self.state.town.import_parts(idx), "進口零件"),
-                    _ => (self.state.town.temporary(idx), "臨時搶修"),
+                    2 => (self.state.town.temporary(idx), "臨時搶修"),
+                    3 => (self.state.town.prioritize_repair(idx), "提至最高優先序"),
+                    _ => return,
                 };
                 if ok {
                     self.snapshot(before, format!("第 {} 天 · {name}", self.state.town.day));

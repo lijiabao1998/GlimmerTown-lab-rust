@@ -144,6 +144,12 @@ fn h02_d07_commercial_cold_start_30_days() {
         let mut first_retail = None;
         let trace = |g: &Game| {
             let m = &g.stats.market;
+            if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
+                g.state.life.trace_pairs(&g.state.town, &g.stats);
+                for (&i, &value) in &g.state.town.access_jobs {
+                    println!("ACCESS,{seed},{},{i},{value}", g.state.town.day);
+                }
+            }
             println!(
                 "TRACE,{seed},{},{},{},{},{},{:.2},{:.2},{:.4},{:.4},{:.2},{:.1}",
                 g.state.town.day,
@@ -227,6 +233,72 @@ fn h02_d07_commercial_cold_start_30_days() {
             } else {
                 (842988011, 136)
             };
+            // T793 H02 checkpoints from the independent Lab probe. Keep
+            // the ledger, the decisive site, and the draw count separate.
+            match (seed, city.day) {
+                (777, 3) => assert_eq!((city.cash, g.stats.pop, g.stats.jobs), (944, 8, 4)),
+                (22, 3) => {
+                    assert_eq!((city.cash, g.stats.pop, g.stats.jobs), (948, 16, 5));
+                    assert_eq!(g.state.life.od_count(city, &g.stats), 1.9);
+                }
+                (777, 6) => assert_eq!((city.cash, g.stats.pop, g.stats.jobs), (918, 22, 44)),
+                (22, 6) => {
+                    assert_eq!((city.cash, g.stats.pop, g.stats.jobs), (924, 37, 23));
+                    assert_eq!(city.cells[3137].level, 0);
+                }
+                (777, 7) => assert_eq!(city.cells[2781].level, 0),
+                (777, 14) => assert!(city.recovery.fires.contains_key(&2766)),
+                (22, 7) => assert!(city.recovery.fires.contains_key(&3192)),
+                (777, 10) => assert_eq!(g.stats.market.active_positions.get(&2854), Some(&4.)),
+                (22, 10) => assert_eq!(g.stats.market.active_positions.get(&3207), Some(&4.)),
+                (777, 20) => assert_eq!(
+                    (g.stats.market.employed, g.stats.market.employment),
+                    (36.67, 0.9168)
+                ),
+                (22, 21) => assert_eq!(g.stats.market.purchasing, 0.691),
+                (22, 22) => assert_eq!(
+                    format!("{:.1}", g.state.life.od_count(city, &g.stats)),
+                    "19.1"
+                ),
+                (22, 25) => assert_eq!(g.stats.market.purchasing, 0.690),
+                (22, 26) => assert_eq!(
+                    format!("{:.1}", g.state.life.od_count(city, &g.stats)),
+                    "20.2"
+                ),
+                (777, 26) => {
+                    assert_eq!(city.hazard_days[6], 15);
+                    assert_eq!(city.recovery.sick.len(), 10);
+                    assert!((g.stats.market.taxes[0] - 2.993625).abs() < 1e-7);
+                }
+                (22, 18) => assert_eq!(city.cells[2910].level, 0),
+                (22, 29) => assert!(city.ailments.contains(&3120)),
+                (22, 30) => assert!(!g.stats.market.residents.contains_key(&3120)),
+                (_, 31) => {
+                    let (cash, pop, jobs, trips, draws) = if seed == 777 {
+                        (1679, 113, 82, 27.0, 5283)
+                    } else {
+                        (1728, 91, 95, 20.7, 5346)
+                    };
+                    assert_eq!((city.cash, g.stats.pop, g.stats.jobs), (cash, pop, jobs));
+                    // The Lab summary records tenths. Keep unrounded demand in the game.
+                    assert_eq!(
+                        format!("{:.1}", g.state.life.od_count(city, &g.stats)),
+                        format!("{trips:.1}")
+                    );
+                    assert_eq!(
+                        city.sequence.state,
+                        start.wrapping_add(0x6d2b79f5u32.wrapping_mul(draws + 3))
+                    );
+                }
+                (777, 15) | (22, 8) => {
+                    let draws = if seed == 777 { 2240 } else { 1121 };
+                    assert_eq!(
+                        city.sequence.state,
+                        start.wrapping_add(0x6d2b79f5u32.wrapping_mul(draws + 3))
+                    );
+                }
+                _ => {}
+            }
             println!("RANDOM,{seed},{},{}", city.day, city.sequence.state);
             if elapsed == 0 {
                 assert_eq!(
@@ -304,9 +376,15 @@ fn same_simulation(a: &State, b: &State) {
         .collect();
     assert!(
         keys.is_empty() && lhs == rhs,
-        "daily state differed: seed={} day={} fields={keys:?}",
+        "daily state differed: seed={} day={} fields={keys:?} town={:?}",
         a.town.seed,
-        a.town.day
+        a.town.day,
+        lhs["town"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| lhs["town"][*key] != rhs["town"][*key])
+            .collect::<Vec<_>>()
     );
 }
 

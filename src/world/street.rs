@@ -59,28 +59,102 @@ fn rail(p: &mut Canvas, x: i32, y: i32, edges: [bool; 4], tram: bool) {
     }
 }
 fn signal(p: &mut Canvas, x: i32, y: i32, t: u32) {
-    p.rect(x, y - 15, 2, 15, 0x2b302f);
-    p.rect(x - 2, y - 16, 6, 10, 0x1b1f22);
-    p.rect(
-        x - 1,
-        y - 15,
-        4,
-        3,
-        if t < 22 { 0x763e32 } else { 0xe44230 },
+    // Dark visors leave the active lens readable in daylight.
+    p.rect(x - 2, y - 1, 5, 2, 0x373b3c);
+    p.rect(x - 1, y - 13, 2, 13, 0x282d2c);
+    p.rect(x - 1, y - 8, 1, 6, 0x657072);
+    p.rect(x - 3, y - 19, 7, 13, 0x141b1a);
+    p.rect(x - 2, y - 20, 5, 1, 0x374041);
+    p.rect(x + 3, y - 18, 1, 11, 0x2a3334);
+    let active = if t < 18 {
+        2
+    } else if t < 22 {
+        1
+    } else {
+        0
+    };
+    for (row, (bright, dim)) in [
+        (0xe83f31, 0x502824),
+        (0xf3c631, 0x433722),
+        (0x50d977, 0x1b432f),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let v = y - 18 + row as i32 * 4;
+        p.rect(x - 2, v - 1, 5, 1, 0x0e1515);
+        p.rect(x - 2, v, 5, 3, if row == active { bright } else { dim });
+        if row == active {
+            p.rect(x - 1, v, 2, 1, 0xf1eabd);
+        }
+    }
+}
+
+fn lantern(p: &mut Canvas, x: i32, y: i32, night: bool) {
+    p.rect(x - 1, y - 1, 5, 2, 0x545b5e);
+    p.rect(x, y - 20, 2, 20, 0x333b41);
+    p.rect(x, y - 17, 1, 14, 0x828889);
+    p.rect(x - 1, y - 4, 3, 4, 0x43484b);
+    p.line(x + 1, y - 15, x + 5, y - 19, 0x444c50);
+    p.rect(x, y - 20, 9, 2, 0x42494a);
+    p.rect(x + 3, y - 19, 6, 4, 0x374041);
+    p.rect(x + 4, y - 18, 4, 2, if night { 0xffdc83 } else { 0xe4dbad });
+    p.pixel(x + 4, y - 18, 0xfff4da);
+}
+
+fn cabinet(p: &mut Canvas, x: i32, y: i32, seed: u32) {
+    let face = if seed & 1 == 0 { 0x7c898c } else { 0x68877d };
+    p.rect(x - 3, y - 1, 9, 2, 0x464e50);
+    p.rect(x - 3, y - 8, 7, 8, 0x4b5759);
+    p.rect(x - 3, y - 7, 5, 7, face);
+    p.rect(x - 3, y - 8, 6, 1, 0xb4bdbc);
+    p.rect(x - 2, y - 6, 3, 1, 0x445960);
+    p.rect(x - 2, y - 4, 2, 1, 0xd3cea6);
+    p.pixel(x + 1, y - 2, 0x374746);
+}
+
+// The projected curb lies to either side of a half-tile road segment.
+// Draw joints only where the sidewalk does not cut across a turning lane.
+fn paving(p: &mut Canvas, pos: (i32, i32), d: (i32, i32), width: i32, junction: bool) {
+    let (x, y) = pos;
+    let (dx, dy) = d;
+    let dir = (dx * dy).signum();
+    let first = if junction { (width + 3) / 2 } else { 0 };
+    for side in [-1, 1] {
+        let edge = side * (width + 1);
+        let (a, b) = (x + edge, y - edge * dir / 2);
+        let shade = if side * dir > 0 { 0x777e7f } else { 0x8c908b };
+        p.line(
+            a + dx * first / 8,
+            b + dy * first / 8,
+            a + dx,
+            b + dy,
+            shade,
+        );
+        for j in (first..8).step_by(2) {
+            let (u, v) = (a + dx * j / 8, b + dy * j / 8);
+            p.line(u, v, u + 2 * side, v - side * dir, 0x6b7270);
+            p.rect(u + 2 * side, v - side * dir - 1, 2, 1, 0xbabbb3);
+        }
+    }
+}
+
+fn crossing(p: &mut Canvas, x: i32, y: i32, dx: i32, dy: i32, w: i32) {
+    let sign = (dx * dy).signum();
+    let half = (w - 1) / 2;
+    let (a, b) = (x + dx, y + dy);
+    // A fine stop line and short, broken white bars across each approach.
+    p.line(
+        a - half * 2,
+        b + half * sign,
+        a + half * 2,
+        b - half * sign,
+        0xbcc3c7,
     );
-    p.rect(
-        x - 1,
-        y - 11,
-        4,
-        3,
-        if t < 18 {
-            0x5adc6e
-        } else if t < 22 {
-            0xeec130
-        } else {
-            0x2e5730
-        },
-    );
+    for j in (-half..=half).step_by(2) {
+        let (u, v) = (a + j * 2, b - j * sign);
+        p.line(u - dx / 8, v - dy / 8, u - dx / 4, v - dy / 4, 0xe0e2dc);
+    }
 }
 fn path_tile(p: &mut Canvas, x: i32, y: i32, k: Kind, edges: [bool; 4]) {
     let code = id(k);
@@ -167,16 +241,18 @@ pub(super) fn surface(s: &Scene, t: Tile, stamp: &mut Stamp, sky: &mut Sky) {
             ribbon(p, x, y + 5, edges, width + 3, 0x464c53);
             ribbon(p, x, y + 3, edges, width + 3, 0x71787b);
         }
-        ribbon(p, x, y, edges, width + 3, 0x3f403b);
+        ribbon(p, x, y, edges, width + 4, 0x474e49);
         ribbon(
             p,
             x,
             y,
             edges,
-            width + 2,
-            if sky.snow { 0xdddddb } else { 0xaaa9a5 },
+            width + 3,
+            if sky.snow { 0xdddddb } else { 0x9fa298 },
         );
-        ribbon(p, x, y, edges, width, if wet { 0x353d44 } else { 0x505154 });
+        ribbon(p, x, y, edges, width, if wet { 0x353d44 } else { 0x4c5055 });
+        let junction = n >= 3;
+        let straight = n == 2 && ((edges[0] && edges[2]) || (edges[1] && edges[3]));
         if z >= 0.65 {
             for j in 0..19 {
                 let noise = hash(seed ^ j);
@@ -201,29 +277,18 @@ pub(super) fn surface(s: &Scene, t: Tile, stamp: &mut Stamp, sky: &mut Sky) {
                 continue;
             }
             let dir = (dx * dy).signum();
-            let a = if n >= 3 {
-                3
-            } else if width > 8 {
-                0
-            } else {
-                1
-            };
+            let a = if width > 8 { 0 } else { 1 };
             let (sx, sy) = (x + dx * a / 4, y + dy * a / 4);
-            if width > 8 {
-                p.line(sx, sy + 1, x + dx, y + dy + 1, 0xf9edbc);
+            if width > 8 && !junction {
+                p.line(sx, sy + 1, x + dx, y + dy + 1, 0xf7f0d8);
                 p.line(sx, sy, x + dx, y + dy, 0xe8c957);
-            } else {
-                p.line(sx, sy, x + dx, y + dy, 0xe4e0c7);
+            } else if !junction {
+                p.line(sx, sy, x + dx, y + dy, 0xd1d5d1);
             }
-            if z >= 0.65 {
-                for side in [-1, 1] {
-                    let (a, b) = (x + side * (width + 1), y - side * (width + 1) * dir / 2);
-                    for j in (1..=7).step_by(2) {
-                        p.rect(a + dx * j / 8, b + dy * j / 8, 2, 1, 0x767978);
-                    }
-                }
+            if z >= 0.65 && !bridge {
+                paving(p, (x, y), (dx, dy), width, n >= 2 && !straight);
             }
-            if width > 8 {
+            if width > 8 && !junction {
                 for lane in [-5, 5] {
                     let (u, v) = (x + lane, y - lane * dir / 2);
                     p.line(
@@ -231,15 +296,12 @@ pub(super) fn surface(s: &Scene, t: Tile, stamp: &mut Stamp, sky: &mut Sky) {
                         v + dy / 2,
                         u + dx * 3 / 4,
                         v + dy * 3 / 4,
-                        0xc2c7c6,
+                        0x91979b,
                     );
                 }
             }
-            if n >= 3 {
-                for j in -2..=2 {
-                    let (u, v) = (x + dx + 2 * j, y + dy - j * dir);
-                    p.line(u, v, u - dx / 5, v - dy / 5, 0xc7c9cf);
-                }
+            if junction && id(c) != "hwy" {
+                crossing(p, x, y, dx, dy, width);
             }
             if bridge {
                 let lane = (width + 2) * dir;
@@ -289,26 +351,57 @@ pub(super) fn surface(s: &Scene, t: Tile, stamp: &mut Stamp, sky: &mut Sky) {
             p.rect(x + 11, y - 16, 6, 3, 0xf9fcf8);
             p.rect(x + 8, y - 2, 13, 3, 0x5e4136);
         }
-        if has("light") || n >= 3 {
-            signal(p, x + 6, y + 3, (s.time % 44 + seed % 44) % 44);
+        let bus = has("bus");
+        let planted = has("rdec");
+        let controlled = has("light") || (junction && id(c) != "hwy");
+        let elevated = has("flyover") || has("interchange");
+        if controlled {
+            let phase = (s.time % 44 + seed % 44) % 44;
+            signal(p, x + 6, y + 1, phase);
         }
-        if n < 3 && seed % 11 == 4 {
-            p.rect(x - 9, y - 11, 2, 11, 0x4f5150);
-            p.rect(x - 11, y - 13, 10, 5, 0x37403f);
-            p.rect(x - 10, y - 12, 8, 3, 0x447454);
-            p.rect(x - 9, y - 11, 4, 1, 0xb3b495);
-        }
-        if n >= 3 || seed % 4 == 1 || has("rdec") {
-            p.rect(x - 14, y - 15, 2, 16, 0x444b50);
-            p.rect(x - 14, y - 15, 7, 2, 0x535a5b);
-            p.rect(
-                x - 11,
-                y - 14,
-                4,
-                2,
-                if sky.night { 0xffdc83 } else { 0xe1dcb8 },
+
+        // Keep the lamp, sign and signal in distinct curb slots. Match
+        // the halo to the centre of the lantern, even after rotation.
+        let dir = if edges[0] && edges[2] { 1 } else { -1 };
+        let pole = junction || seed % 4 == 1 || planted;
+        let offset = if junction { 14 } else { width + 2 };
+        let base = if junction { 3 } else { offset * dir / 2 };
+        if pole {
+            lantern(p, x - offset, y + base, sky.night);
+            sky.lamp(
+                t.x + scaled(6 - offset, z),
+                t.y + scaled(base - 17, z),
+                scaled(19, z),
             );
-            sky.lamp(t.x - scaled(9, z), t.y - scaled(13, z), scaled(19, z));
+        }
+        if z >= 0.65 && !bridge && !elevated {
+            if junction && !planted {
+                cabinet(p, x - 21, y + 1, seed);
+            } else if straight && !planted {
+                // Allocate at most one piece of furniture per side.
+                if !pole && seed % 11 == 4 {
+                    let (u, v) = (x - offset, y + base);
+                    p.rect(u, v - 13, 2, 13, 0x494f50);
+                    p.rect(u - 4, v - 15, 10, 5, 0x37403f);
+                    p.rect(u - 3, v - 14, 8, 3, 0x447454);
+                    p.rect(u - 2, v - 13, 4, 1, 0xc8ceb8);
+                } else if !pole && seed % 7 == 2 {
+                    cabinet(p, x - offset, y + base, seed);
+                }
+                if !bus && !controlled && width < 13 {
+                    let (u, v) = (x + offset, y - base);
+                    match (seed >> 8) % 9 {
+                        0 => cabinet(p, u, v, seed),
+                        1 | 2 => {
+                            p.rect(u - 1, v - 1, 4, 2, 0x545651);
+                            p.rect(u, v - 6, 2, 6, 0xbf5543);
+                            p.rect(u, v - 5, 2, 2, 0xf0e0bb);
+                            p.rect(u, v - 6, 2, 1, 0xdd7656);
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         // Ambient traffic traverses a straight segment in either direction.
         if s.stats.pop > 0 && seed % 5 < 2 {

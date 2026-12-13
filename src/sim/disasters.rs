@@ -19,6 +19,7 @@ pub struct Recovery {
     pub rain: u8,
     pub claims: u32,
     pub repairs: BTreeMap<usize, Work>,
+    last_repair: Option<u32>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,6 +42,14 @@ pub struct Work {
     progress: f32,
     spent: i32,
     waiting: u8,
+    #[serde(default)]
+    priority: Option<u8>,
+    #[serde(default)]
+    sequence: u32,
+    #[serde(default)]
+    temporary_supply: Option<f32>,
+    #[serde(default)]
+    work_done: Option<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,11 +70,15 @@ fn sector(k: Kind) -> Sector {
         "sewage" | "advancedSewage" | "sewerLift" => S::Sewer,
         "pumpStation" | "detentionBasin" | "constructedWetland" => S::Drain,
         "substation" | "distSubstation" | "switchingStation" | "hvSubstation" | "gridControl"
-        | "bess" | "pumpedStorage" => S::Power,
+        | "bess" | "pumpedStorage" | "wasteIncinerator" => S::Power,
         "utilityPortal" | "valveStation" | "boosterStation" | "serviceReservoir"
         | "reclaimedWater" => S::Water,
         "tradepost" | "warehouse" | "fuelDepot" | "port" | "containerPort" | "bulkTerminal"
-        | "intermodalHub" | "containerLogistics" | "distributionCenter" => S::Logistics,
+        | "intermodalHub" | "containerLogistics" | "distributionCenter" | "coldStorage"
+        | "grainSilo" | "steelYard" | "gasDepot" | "marina" | "freight" => S::Logistics,
+        "station" | "grandStation" | "airport" | "megaport" | "tramStation" | "hsrStation" => {
+            S::Mobility
+        }
         _ if k.is_road() => S::Mobility,
         _ if k == Power => S::Power,
         _ if k == Tower => S::Water,
@@ -73,7 +86,6 @@ fn sector(k: Kind) -> Sector {
             Some(Class::Power) => S::Power,
             Some(Class::Water) => S::Water,
             Some(Class::Waste) => S::Sanitation,
-            Some(Class::Transit) => S::Mobility,
             _ => S::Services,
         },
     }
@@ -104,17 +116,23 @@ impl Sector {
     }
 }
 impl Work {
-    fn requirements(self, k: Kind) -> [i32; 4] {
-        let factor =
-            [0, 65, 100, 165, 260][self.severity as usize] * (100 + 12 * (k.size() as i32 - 1));
-        sector(k).spec().0.map(|v| (v * factor + 9999) / 10000)
+    fn order_priority(self, k: Kind) -> u8 {
+        self.priority
+            .unwrap_or_else(|| sector(k).priority(self.severity))
     }
-    fn work(self, k: Kind) -> f32 {
-        let units = sector(k).spec().1
-            * 55
-            * (1 + i32::from(self.severity))
-            * (100 + 18 * (k.size() as i32 - 1));
-        ((units + 9999) / 10000) as f32
+    // T493 L103620, L103634. Round each item after applying both factors.
+    fn requirements(self, k: Kind) -> [i32; 4] {
+        let scale = [0., 0.65, 1., 1.65, 2.6][self.severity as usize];
+        let size = 1. + 0.12 * (k.size() - 1) as f64;
+        sector(k)
+            .spec()
+            .0
+            .map(|v| (f64::from(v) * scale * size).ceil() as i32)
+    }
+    fn work(self, k: Kind) -> f64 {
+        let severity = 0.55 + f64::from(self.severity) * 0.55;
+        let size = 1. + 0.18 * (k.size() - 1) as f64;
+        (f64::from(sector(k).spec().1) * severity * size).ceil()
     }
     fn availability(self, k: Kind) -> f32 {
         let base = [1.0f32, 0.82, 0.52, 0.12, 0.0][self.severity as usize];
@@ -125,10 +143,32 @@ impl Work {
             _ => base,
         };
         if self.temporary {
-            physical.max(sector(k).spec().2)
+            physical.max(self.temporary_supply.unwrap_or_else(|| sector(k).spec().2))
         } else {
             physical
         }
+    }
+}
+
+// L103641-43: a connected road network gates access; the work penalty
+// depends on endpoint separation, unlike emergency vehicles' route lengths.
+struct CrewRoads {
+    component: HashMap<usize, usize>,
+    sources: HashMap<usize, Vec<usize>>,
+}
+impl CrewRoads {
+    fn access(&self, town: &Town, i: usize) -> Option<f64> {
+        let n = town.n;
+        town.frontage(i)
+            .filter_map(|road| {
+                let bases = self.sources.get(self.component.get(&road)?)?;
+                bases
+                    .iter()
+                    .map(|&base| (base % n).abs_diff(road % n) + (base / n).abs_diff(road / n))
+                    .min()
+            })
+            .min()
+            .map(|d| (1.05 - d as f64 / (n as f64 * 1.6).max(24.)).clamp(0.42, 1.))
     }
 }
 
@@ -137,7 +177,8 @@ impl Town {
         let r = &self.recovery;
         let valid = |&i: &usize| i < self.cells.len();
         let zone = |&i: &usize| valid(&i) && matches!(self.cells[i].kind, Home | Shop | Factory);
-        r.repairs.len() <= 12
+        r.last_repair.is_none_or(|day| day <= self.day)
+            && r.repairs.len() <= 12
             && r.repairs.iter().all(|(&i, q)| {
                 valid(&i)
                     && !self.cells[i].kind.terrain()
@@ -148,7 +189,12 @@ impl Town {
                     && (0.0..=1.0).contains(&q.progress)
                     && q.spent >= 0
                     && q.waiting <= 4
-                    && (q.paid == matches!(q.stage, Stage::Repairing | Stage::Testing))
+                    && q.priority.is_none_or(|p| p <= 3)
+                    && q.temporary_supply
+                        .is_none_or(|v| q.temporary && (0.0..=0.72).contains(&v))
+                    && q.work_done
+                        .is_none_or(|v| (0.0..=q.work(self.cells[i].kind)).contains(&v))
+                    && (q.paid || !matches!(q.stage, Stage::Repairing | Stage::Testing))
             })
             && r.tornado.is_none_or(|(i, dx, dy)| {
                 valid(&i) && (-1..=1).contains(&dx) && (-1..=1).contains(&dy) && (dx, dy) != (0, 0)
@@ -178,6 +224,7 @@ impl Town {
             || self.recovery.riots.contains(&i)
             || self.recovery.sick.contains(&i)
             || self.ailments.contains(&i)
+            || self.deaths.contains_key(&i)
     }
     pub fn availability(&self, i: usize) -> f32 {
         let root = self.anchor(i);
@@ -278,7 +325,11 @@ impl Town {
         } else if r.flood.contains(&i) {
             Some("河岸淹水".into())
         } else if r.sick.contains(&i) {
-            Some("疫情，等待救護車".into())
+            Some("疫情，持續醫療照護".into())
+        } else if let Some(days) = self.deaths.get(&i) {
+            Some(format!("住宅喪事，剩餘 {} 天", 10 - days))
+        } else if self.ailments.contains(&i) {
+            Some("居民患病，等待救護車".into())
         } else if r.riots.contains(&i) {
             Some("暴亂，封鎖鄰近道路".into())
         } else if r.crime.contains(&i) {
@@ -295,11 +346,47 @@ impl Town {
             return false;
         };
         q.authorized = true;
+        q.waiting = 0;
         true
+    }
+    pub fn repair_priority(&self, i: usize) -> Option<u8> {
+        let root = self.anchor(i);
+        self.recovery
+            .repairs
+            .get(&root)
+            .map(|q| q.order_priority(self.cells[root].kind))
+    }
+    // T493 L103648-49: expediting a work order does not approve spending.
+    pub fn prioritize_repair(&mut self, i: usize) -> bool {
+        let root = self.anchor(i);
+        let Some(q) = self.recovery.repairs.get_mut(&root) else {
+            return false;
+        };
+        q.priority = Some(0);
+        true
+    }
+    // Snapshot available backup units at activation, not on every grid read.
+    fn backup_supply(&self, sector: Sector) -> f32 {
+        let mut value = sector.spec().2;
+        if sector == Sector::Power {
+            let units = self
+                .occupied()
+                .filter(|&i| {
+                    matches!(self.cells[i].kind.id(), "bess" | "microgrid")
+                        && self.availability(i) > 0.2
+                })
+                .take(4)
+                .count();
+            value += (units as f32 * 0.08).min(0.28);
+        } else if sector == Sector::Mobility {
+            // L76574–77, L103216: all eight route slots are counted, even drafts.
+            value += 8.0 * 0.025;
+        }
+        value
     }
     pub fn temporary(&mut self, i: usize) -> bool {
         let root = self.anchor(i);
-        let Some(q) = self.recovery.repairs.get_mut(&root) else {
+        let Some(q) = self.recovery.repairs.get(&root) else {
             return false;
         };
         if q.temporary {
@@ -310,10 +397,14 @@ impl Town {
         if self.fuel < fuel || self.cash < cost {
             return false;
         }
+        let supply = self.backup_supply(sector(self.cells[root].kind));
+        let q = self.recovery.repairs.get_mut(&root).unwrap();
         self.fuel -= fuel;
         self.cash -= cost;
         q.spent = q.spent.saturating_add(cost);
         q.temporary = true;
+        q.stage = Stage::Stable;
+        q.temporary_supply = Some(supply);
         true
     }
     pub fn import_parts(&mut self, i: usize) -> bool {
@@ -325,20 +416,18 @@ impl Town {
             return true;
         }
         let [a, b, c, _] = q.requirements(self.cells[root].kind);
-        let a = (f64::from(a) - self.market.supplies).max(0.).ceil() as i32;
+        let a = (f64::from(a) - self.market.supplies).max(0.);
         let b = (b - self.steel).max(0);
         let c = (c - self.fuel).max(0);
-        let units = a + b + c;
-        if units == 0 {
+        if a == 0. && b == 0 && c == 0 {
             return true;
         }
-        let cost = a * 7 + b * 11 + c * 9 + 80;
+        let cost = (a * 7. + f64::from(b * 11 + c * 9 + 80)).ceil() as i32;
         if self.market.trade_capacity <= 0 || self.cash < cost {
             return false;
         }
         self.cash -= cost;
-        self.market.reserved = self.market.reserved.saturating_add(units).min(100_000_000);
-        self.market.supplies += f64::from(a);
+        self.market.supplies += a;
         self.steel += b;
         self.fuel += c;
         q.spent = q.spent.saturating_add(cost);
@@ -354,7 +443,17 @@ impl Town {
         {
             return false;
         }
+        let severity = severity.clamp(1, 4);
         let old = self.recovery.repairs.get(&root);
+        let sequence = old.map(|q| q.sequence).unwrap_or_else(|| {
+            self.recovery
+                .repairs
+                .values()
+                .map(|q| q.sequence)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+        });
         if old.is_some_and(|q| q.severity >= severity) {
             return false;
         }
@@ -362,9 +461,20 @@ impl Town {
             stage: Stage::Detected,
             severity,
             authorized: old.is_some_and(|q| q.authorized),
-            temporary: false,
-            paid: false,
-            started: self.day,
+            // T493 L103633: a second hit restarts isolation, preserving the
+            // original authorisation, priority, work performed and parts bill.
+            priority: Some(
+                old.map_or_else(|| sector(k).priority(severity), |q| q.order_priority(k)),
+            ),
+            sequence,
+            temporary: old.is_some_and(|q| q.temporary),
+            temporary_supply: old.filter(|q| q.temporary).map(|_| 0.),
+            paid: old.is_some_and(|q| q.paid),
+            started: old.map_or(self.day, |q| q.started),
+            work_done: Some(old.map_or(0., |q| {
+                q.work_done
+                    .unwrap_or_else(|| f64::from(q.progress) * q.work(k))
+            })),
             progress: 0.,
             spent: old.map_or(0, |q| q.spent),
             waiting: 0,
@@ -401,10 +511,58 @@ impl Town {
         distances
     }
 
+    fn crew_roads(&self, bases: &[usize]) -> CrewRoads {
+        let mut component = HashMap::new();
+        let mut sources: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut largest = None;
+        let mut count = 0;
+        let mut queue = VecDeque::new();
+        for start in self
+            .occupied()
+            .filter(|&j| self.cells[j].kind.is_road() && !self.incident_closed(j))
+        {
+            if component.contains_key(&start) {
+                continue;
+            }
+            let before = component.len();
+            component.insert(start, start);
+            queue.push_back(start);
+            while let Some(cur) = queue.pop_front() {
+                for j in adjacent(cur, self.n) {
+                    if self.cells[j].kind.is_road()
+                        && !self.incident_closed(j)
+                        && let std::collections::hash_map::Entry::Vacant(entry) = component.entry(j)
+                    {
+                        entry.insert(start);
+                        queue.push_back(j);
+                    }
+                }
+            }
+            // L103100-101. Scanning in map order breaks component size ties.
+            let size = component.len() - before;
+            if size > count {
+                count = size;
+                largest = Some(start);
+            }
+        }
+        for &base in bases {
+            if let Some(&id) = component.get(&base) {
+                sources.entry(id).or_default().push(base);
+            }
+        }
+        if sources.is_empty()
+            && let Some(first) = largest
+        {
+            sources.insert(first, vec![first]);
+        }
+        CrewRoads { component, sources }
+    }
+
     pub(super) fn repair_step(&mut self) {
-        if self.recovery.repairs.is_empty() {
+        if self.recovery.repairs.is_empty() || self.recovery.last_repair == Some(self.day) {
             return;
         }
+        self.recovery.last_repair = Some(self.day);
         let mut half = 2usize;
         let mut portals = Vec::new();
         let mut bases = Vec::new();
@@ -423,15 +581,8 @@ impl Town {
                 bases.extend(self.frontage(i));
             }
         }
-        if bases.is_empty()
-            && let Some(i) = self
-                .occupied()
-                .find(|&i| self.cells[i].kind.is_road() && !self.incident_closed(i))
-        {
-            bases.push(i);
-        }
         let mut crews = (half / 2).min(8);
-        let modifier = (1.0 + 0.05 * (crews - 1) as f32)
+        let modifier = (1.0 + 0.05 * (crews - 1) as f64)
             * match self.weather {
                 2 => 0.72,
                 1 => 0.88,
@@ -442,9 +593,10 @@ impl Town {
         order.sort_by_key(|&i| {
             let q = self.recovery.repairs[&i];
             (
-                sector(self.cells[i].kind).priority(q.severity),
+                q.order_priority(self.cells[i].kind),
                 4 - q.severity,
                 q.started,
+                q.sequence,
             )
         });
         for i in order {
@@ -469,25 +621,18 @@ impl Town {
                 _ if !q.authorized => continue,
                 _ if crews == 0 => q.waiting = 1,
                 _ => {
-                    let paths = paths.get_or_insert_with(|| self.travel(bases.clone()));
-                    let access = self
-                        .frontage(i)
-                        .filter_map(|j| paths.get(&j))
-                        .min()
-                        .map(|&d| {
-                            (1.05 - d as f32 / (self.n as f32 * 1.6).max(24.)).clamp(0.42, 1.)
-                        })
-                        .or_else(|| {
-                            let utility =
-                                matches!(sector(k), Sector::Power | Sector::Water | Sector::Sewer);
-                            (utility
-                                && portals.iter().any(|&j| {
-                                    (i % self.n).abs_diff(j % self.n)
-                                        + (i / self.n).abs_diff(j / self.n)
-                                        <= 10
-                                }))
-                            .then_some(0.34)
-                        });
+                    let routes = paths.get_or_insert_with(|| self.crew_roads(&bases));
+                    let access = routes.access(self, i).or_else(|| {
+                        let utility =
+                            matches!(sector(k), Sector::Power | Sector::Water | Sector::Sewer);
+                        (utility
+                            && portals.iter().any(|&j| {
+                                (i % self.n).abs_diff(j % self.n)
+                                    + (i / self.n).abs_diff(j / self.n)
+                                    <= 10
+                            }))
+                        .then_some(0.34)
+                    });
                     let [a, b, c, cost] = q.requirements(k);
                     if let Some(access) = access {
                         if !q.paid
@@ -511,8 +656,13 @@ impl Town {
                             q.waiting = 0;
 
                             let step = access * modifier * if q.temporary { 0.90 } else { 1.0 };
-                            q.progress = (q.progress + step / q.work(k)).min(1.);
-                            q.stage = if q.progress >= 1. {
+                            let total = q.work(k);
+                            let previous =
+                                q.work_done.unwrap_or_else(|| f64::from(q.progress) * total);
+                            let done = (previous + step).min(total);
+                            q.work_done = Some(done);
+                            q.progress = (done / total) as f32;
+                            q.stage = if done >= total {
                                 Stage::Testing
                             } else {
                                 Stage::Repairing
@@ -523,7 +673,7 @@ impl Town {
                     }
                 }
             }
-            let eta = (((1. - q.progress) * q.work(k)).ceil() as u8 + 1).min(30);
+            let eta = (((1. - f64::from(q.progress)) * q.work(k)).ceil() as u8 + 1).min(30);
             self.incidents.insert(i, eta);
             self.recovery.repairs.insert(i, q);
         }
@@ -537,7 +687,7 @@ impl Town {
             let cases: Vec<_> = match unit {
                 0 => r.fires.keys().copied().collect(),
                 1 => r.crime.iter().copied().collect(),
-                _ => r.sick.iter().copied().collect(),
+                _ => self.ailments.iter().copied().collect(),
             };
             if cases.is_empty() {
                 continue;
@@ -589,11 +739,14 @@ impl Town {
                         self.note("警方沿道路到場處理案件");
                     }
                     _ => {
-                        self.recovery.sick.remove(&i);
+                        // T455 L95359-60: treat T38 illness, not T137 plague.
+                        self.clear_illness(i);
                         self.note("救護車沿道路到場救治");
                     }
                 }
-                self.sync_incident(i);
+                if unit != 2 {
+                    self.sync_incident(i);
+                }
             }
         }
     }
@@ -622,5 +775,167 @@ impl Town {
         } else {
             self.incidents.remove(&i);
         }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    fn town() -> Town {
+        let mut t = Town::blank();
+        t.cells.fill(Cell::flat(Grass));
+        t.cash = 10000;
+        t.fuel = 50;
+        t.steel = 50;
+        t.market.supplies = 50.;
+        t.weather = 0;
+        t
+    }
+    fn place(t: &mut Town, i: usize, id: &str) {
+        let k = Project(catalog::find(id).unwrap());
+        for (offset, j) in footprint(i, t.n, k.size()).enumerate() {
+            t.cells[j] = Cell {
+                kind: k,
+                level: offset as u8,
+            };
+        }
+    }
+    fn next(t: &mut Town) {
+        t.day += 1;
+        t.repair_step();
+    }
+
+    #[test]
+    fn ambulance_prioritizes_reachable_individual_illness_and_leaves_plague() {
+        let mut t = town();
+        let station = N * 5 + 5;
+        place(&mut t, station, "ambulance");
+        let front = station + N;
+        for x in 0..=6 {
+            t.cells[front + x] = Cell::flat(Road);
+        }
+        let near = station + 2;
+        let far = station + 6;
+        for i in [near, far] {
+            t.cells[i] = Cell {
+                kind: Home,
+                level: 1,
+            };
+            t.ailments.insert(i);
+        }
+        t.recovery.sick.insert(near);
+        t.sync_incident(near);
+        t.dispatch();
+        assert!(!t.ailments.contains(&near));
+        assert!(t.recovery.sick.contains(&near) && t.incidents.contains_key(&near));
+        assert!(t.ailments.contains(&far));
+        assert!(t.damage(front + 3, 4));
+        t.dispatch();
+        assert!(t.ailments.contains(&far));
+        assert!(t.temporary(front + 3));
+        assert_eq!(t.availability(front + 3), 0.5);
+        t.dispatch();
+        assert!(t.ailments.is_empty());
+    }
+
+    #[test]
+    fn crew_access_uses_largest_component_then_manhattan_distance() {
+        let mut t = town();
+        let a = 5 * N + 3;
+        let b = a + 4;
+        for j in [
+            1,
+            a,
+            a + N,
+            a + 2 * N,
+            a + 2 * N + 1,
+            a + 2 * N + 2,
+            a + 2 * N + 3,
+            a + 2 * N + 4,
+            b + N,
+            b,
+        ] {
+            t.cells[j] = Cell::flat(Road);
+        }
+        t.cells[b - N] = Cell::flat(Power);
+        t.cells[1 + N] = Cell::flat(Tower);
+        let roads = t.crew_roads(&[]);
+        assert_eq!(roads.access(&t, 1 + N), None);
+        assert_eq!(t.travel(vec![a])[&b], 8);
+        let access = roads.access(&t, b - N).unwrap();
+        assert!((access - (1.05 - 4. / (N as f64 * 1.6))).abs() < 1e-8);
+        let from_island = t.crew_roads(&[1]);
+        assert_eq!(from_island.access(&t, b - N), None);
+        assert_eq!(from_island.access(&t, 1 + N), Some(1.));
+    }
+
+    #[test]
+    fn manual_priority_persists_without_authorizing_or_charging_twice() {
+        let mut t = town();
+        let a = 5 * N + 3;
+        let b = a + 3;
+        t.cells[a + N..=b + N].fill(Cell::flat(Road));
+        for i in [a, b] {
+            t.cells[i] = Cell::flat(Power);
+        }
+        assert!(t.damage(a, 2) && t.damage(b, 1));
+        assert!(t.repair(a));
+        assert!(t.prioritize_repair(b));
+        assert_eq!(t.repair_priority(b), Some(0));
+        assert!(!t.recovery.repairs[&b].authorized);
+        assert!(t.repair(b));
+        next(&mut t);
+        next(&mut t);
+        t.recovery = serde_json::from_str(&serde_json::to_string(&t.recovery).unwrap()).unwrap();
+        next(&mut t);
+        assert_eq!(t.recovery.repairs[&a].waiting, 1);
+        assert_eq!(t.cash, 10000 - 137);
+        let before = t.recovery.repairs[&b].progress;
+        assert!(before > 0.);
+        t.repair_step();
+        assert_eq!(t.recovery.repairs[&b].progress, before);
+        assert!(t.damage(b, 4));
+        assert!(t.valid_recovery());
+        let spent = t.recovery.repairs[&b].spent;
+        for _ in 0..3 {
+            next(&mut t);
+        }
+        assert_eq!(t.recovery.repairs[&b].spent, spent);
+        assert!(t.recovery.repairs[&b].progress > 0.);
+    }
+
+    #[test]
+    fn emergency_import_bills_fractional_shortfalls_and_backup_is_a_snapshot() {
+        let mut t = town();
+        let a = 3 * N + 5;
+        t.cells[a] = Cell::flat(Power);
+        place(&mut t, 8 * N + 5, "bess");
+        t.market.trade_capacity = 1;
+        t.market.supplies = 7.75;
+        assert!(t.damage(a, 2));
+        assert!(t.import_parts(a));
+        assert_eq!((t.market.supplies, t.cash), (8., 9918));
+        assert!(t.damage(a, 4));
+        assert!(t.temporary(a));
+        assert!((t.availability(a) - 0.42).abs() < 1e-5);
+        assert!(t.damage(8 * N + 5, 4));
+        assert!((t.availability(a) - 0.42).abs() < 1e-5);
+    }
+
+    #[test]
+    fn utility_portal_allows_power_repairs_at_ten_tiles_only() {
+        let mut t = town();
+        let portal = 3 * N + 3;
+        place(&mut t, portal, "utilityPortal");
+        for i in [portal + 10, portal + 11] {
+            t.cells[i] = Cell::flat(Power);
+            assert!(t.damage(i, 2) && t.repair(i));
+        }
+        for _ in 0..3 {
+            next(&mut t);
+        }
+        assert_eq!(t.recovery.repairs[&(portal + 11)].waiting, 2);
+        assert!((t.recovery.repairs[&(portal + 10)].progress - 0.34 * 1.05 / 10.).abs() < 1e-5);
     }
 }

@@ -172,7 +172,9 @@ impl Plot<'_> {
                         .seed
                         .wrapping_add((f * 97 + k * 13 + sign * 3) as u32)
                         .wrapping_mul(0x85ebca6b);
-                    let lit = self.night && (hash ^ (hash >> 11)) % 10 < if homes { 6 } else { 4 };
+                    // Light individual rooms, including a narrow frame and
+                    // the glow of the reveals on the walls of broad towers.
+                    let lit = self.night && (hash ^ (hash >> 11)) % 10 < if homes { 5 } else { 4 };
                     if homes {
                         let top = b - fh + 4;
                         let height = if r > 6 { 5 } else { (fh - 3).clamp(4, 5) };
@@ -183,9 +185,15 @@ impl Plot<'_> {
                         } else {
                             0x313448
                         };
-                        p.rect(a - 1, top, 3, height, if lit { 0xb98756 } else { 0x202b44 });
+                        if lit && r > 6 {
+                            p.rect(a - 2, top - 1, 5, height + 2, mix(c, 0xf4ba80, 91));
+                        }
+                        p.rect(a - 1, top, 3, height, if lit { 0xdeab6b } else { 0x202b44 });
                         p.rect(a - 1, top + 1, if r > 6 { 3 } else { 2 }, height - 2, glass);
-                        if !lit {
+                        if lit && r > 6 {
+                            p.rect(a, top + 1, 1, height - 2, 0xe1af73);
+                            p.rect(a - 1, top + 2, 3, 1, 0xf4c993);
+                        } else if !lit {
                             p.pixel(a - 1, top + 1, 0x607082);
                         }
                         p.rect(a - 1, top + height, 3, 1, mix(c, INK, 43));

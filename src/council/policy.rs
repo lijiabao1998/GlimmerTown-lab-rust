@@ -193,17 +193,19 @@ impl Council {
     }
 
     pub(super) fn advance_plans(&mut self, t: &Town, s: &Stats, admin: u32) {
-        // Without an individual staffing model, use the reference 78% staffing
-        // assumption. Administrative buildings and deficits alter daily capacity.
-        let capacity = 668
-            + 45 * admin.min(4)
-            + if t.cash < 0 {
-                33
-            } else if s.income < 0 {
-                49
-            } else {
-                60
-            };
+        // T793 L103402–11, L106993. Only an unavailable public payroll
+        // uses 78%. A fully staffed city can work faster, even without a hall.
+        let staff = s.market.public_staff_fill.unwrap_or(0.78).clamp(0., 1.);
+        let fiscal = if t.cash < 0 {
+            0.55
+        } else if s.income < 0 {
+            0.82
+        } else {
+            1.
+        };
+        let capacity = ((0.34 + 0.42 * staff + f64::from(admin.min(4)) * 0.045 + fiscal * 0.06)
+            * 1000.)
+            .round() as u32;
         let mut messages = Vec::new();
         // Reuse the city snapshot if several programmes are reviewed together.
         let mut current = None;
@@ -213,10 +215,15 @@ impl Council {
         }
         for (&key, p) in &mut self.plans {
             let spec = &PROGRAMS[usize::from(key)];
-            if p.retained || t.day <= p.started {
+            if t.day <= p.started {
                 continue;
             }
-            p.shock |= shock_observed(spec.id, t);
+            p.shock |= shock_observed(spec.id, t, s);
+            // Retaining a policy stops automatic reviews but event
+            // observations are still available if the player extends it.
+            if p.retained {
+                continue;
+            }
             if p.live == 0 {
                 p.work += capacity;
                 // T793 accepts a programme when it reaches 99.9% progress.
@@ -330,10 +337,32 @@ impl Council {
                     fees[group] += f64::from(spec.daily) * (0.35 + 0.65 * progress);
                     if p.live > 0 {
                         (spec.apply)(e);
+                    } else if key >= 35 {
+                        // T505–509 scale linearly. T510/512/513/515 also
+                        // discount implementation by 0.55 + 0.45 × 0.72.
+                        let scale = if key < 80 { 1. } else { 0.874 };
+                        phase_in(e, spec, (progress * scale) as f32);
                     }
                 }
             }
         }
         e.daily_cost += fees.iter().map(|v| v.round() as i32).sum::<i32>();
     }
+}
+
+// Apply a fraction of the same effects shown in the catalogue. Traffic
+// packages target discrete junctions in T793 and are not linear programmes.
+fn phase_in(e: &mut Effects, spec: &Program, strength: f32) {
+    let mut full = *e;
+    (spec.apply)(&mut full);
+    macro_rules! interpolate {
+        ($($field:ident),+) => { $(
+            e.$field += (full.$field - e.$field) * strength;
+        )+ };
+    }
+    interpolate!(
+        tax_r, tax_c, tax_i, build, education, transit, growth, points, pollution, power, fire,
+        crime, shipyard
+    );
+    e.happy += ((full.happy - e.happy) as f32 * strength).round() as i32;
 }

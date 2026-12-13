@@ -2,8 +2,11 @@
 //! Employment is capped separately by the market on the next day.
 use super::{BTreeMap, Graph, HashMap, Life, Services, Stats, Town, dist, parcels, width};
 
-fn smooth(t: &Town, root: usize, target: f64) -> f64 {
-    let prev = t.access_jobs.get(&root).copied().unwrap_or(1.);
+fn smooth(t: &Town, previous: &BTreeMap<usize, f64>, root: usize, target: f64) -> f64 {
+    let prev = t
+        .access_jobs
+        .get(&root)
+        .map_or(1., |&v| previous.get(&root).copied().unwrap_or(v));
     let mix = (1. - f64::from(t.mobility_grace) / 14.).max(0.15);
     let soft = 1. + mix * (target.clamp(0., 1.) - 1.);
     ((prev + (soft - prev) * 0.38) * 10000.).round() / 10000.
@@ -22,37 +25,77 @@ fn top(v: &mut Vec<(usize, f64)>, n: usize) {
     v.truncate(n);
 }
 
+fn center(i: usize, n: usize) -> usize {
+    let w = width(n);
+    (i / n / w * w + w / 2).min(n - 1) * n + (i % n / w * w + w / 2).min(n - 1)
+}
+
 impl Life {
-    pub(crate) fn labor_access(&self, t: &Town, s: &Stats) -> BTreeMap<usize, f64> {
-        let jobs = &s.market.active_positions;
-        if jobs.is_empty() {
+    /// T491 composite opportunity score at each residential anchor.
+    pub(crate) fn opportunity_scores(&self, t: &Town) -> BTreeMap<usize, u8> {
+        let scores = &self.network.combined;
+        if scores.is_empty() {
             return BTreeMap::new();
         }
+        t.occupied()
+            .filter(|&i| {
+                let c = t.cells[i];
+                super::class(c.kind) == Some(super::Class::Housing)
+                    && (c.level > 0 || matches!(c.kind, super::Kind::Project(_)))
+            })
+            .map(|i| (i, scores.get(&center(i, t.n)).copied().unwrap_or_default()))
+            .collect()
+    }
+    // 103349 refreshes the penalty from the previous dispatch, not a
+    // geometrical radius. Zero accessibility is distinct from an empty cache.
+    pub(crate) fn commute_penalties(&self, t: &Town) -> BTreeMap<usize, f64> {
+        let access = &self.network.opportunities;
+        if access.is_empty() {
+            return BTreeMap::new();
+        }
+        t.occupied()
+            .filter(|&i| {
+                let c = t.cells[i];
+                super::class(c.kind) == Some(super::Class::Housing)
+                    && (c.level > 0 || matches!(c.kind, super::Kind::Project(_)))
+            })
+            .map(|i| {
+                let score = f64::from(access.get(&center(i, t.n)).copied().unwrap_or_default());
+                (i, ((1. - score / 100.) * 0.19).clamp(0., 0.19))
+            })
+            .collect()
+    }
+    pub(crate) fn labor_access(&mut self, t: &Town, s: &Stats) -> BTreeMap<usize, f64> {
+        // L92909 dispatch uses the previous economy; L93676 closes today's
+        // purchasing power only after transport has been assigned.
+        self.network.buying_power = [self.network.buying_power[1], s.market.purchasing];
+        let jobs = &s.market.active_positions;
+        let previous = std::mem::take(&mut self.network.opportunities);
+        self.network.combined.clear();
+        let raw = std::mem::take(&mut self.network.raw_access);
         // No dense network allocation for vacant cities, even on 1000².
-        if s.pop <= 0 || !jobs.values().any(|&v| v > 0.) {
+        if s.pop <= 0 {
+            self.network.referrals.clear();
+            self.network.connected.clear();
             return jobs
                 .iter()
                 .filter(|(_, v)| **v > 0.)
-                .map(|(&i, _)| (i, smooth(t, i, 0.)))
+                .map(|(&i, _)| (i, smooth(t, &raw, i, 0.)))
                 .collect();
         }
         let g = Graph::new(t, s);
         let services = Services::new(self, t, &g);
         let b = parcels(t, s, &g);
         let n = t.n;
-        let w = width(n);
-        let block = |i: usize| {
-            ((i / n / w * w + w / 2).min(n - 1)) * n + (i % n / w * w + w / 2).min(n - 1)
-        };
+        let block = |i| center(i, n);
+        let report = super::Report::with_grid(self, t, s, &g, &b);
         let indices: BTreeMap<_, _> = b.iter().enumerate().map(|(i, q)| (q.center, i)).collect();
         let mut capacity = vec![0.; b.len()];
-        let mut previous = vec![false; b.len()];
         for (&root, &qty) in jobs {
             if qty > 0.
                 && let Some(&i) = indices.get(&block(root))
             {
                 capacity[i] += qty;
-                previous[i] |= t.access_jobs.contains_key(&root);
             }
         }
         let mut left = capacity.clone();
@@ -74,24 +117,54 @@ impl Life {
         top(&mut dests, if large { 120 } else { 100 });
         let mut selected = 0.;
         let mut used = 0.;
-        let mut opportunity = vec![0f64; b.len()];
+        let mut reachable = vec![false; b.len()];
         let mut cache = HashMap::new();
-        for &(oi, budget) in &workers {
-            selected += budget;
-            let o = &b[oi];
-            let mut cheap: Vec<_> = dests
+        let mut combined = BTreeMap::new();
+        // L103327–29: normalize against all capacity, then bound the set
+        // screened for distance. Keep purpose and final rounding separate.
+        let mut scales = [0f64; 5];
+        let targets: [Vec<(usize, f64)>; 5] = std::array::from_fn(|p| {
+            let mut values: Vec<_> = b
                 .iter()
-                .filter(|&&(i, _)| left[i] > 0.02)
-                .map(|&(i, q)| (i, q / (5. + 0.5 * dist(o.center, b[i].center, n) as f64)))
+                .enumerate()
+                .map(|(i, d)| {
+                    (
+                        i,
+                        if p == 0 {
+                            capacity[i]
+                        } else {
+                            f64::from(d.supply[p])
+                        },
+                    )
+                })
+                .filter(|(_, v)| *v > 0.)
                 .collect();
-            if cheap.is_empty() {
-                break;
+            scales[p] = (values.iter().map(|q| q.1).sum::<f64>() * 0.18).max(if p == 0 {
+                18.
+            } else {
+                10.
+            });
+            top(&mut values, if large { 80 } else { 60 });
+            values
+        });
+        let mut next = BTreeMap::new();
+        // Share a route search between the assignment and the T491 job
+        // opportunity field, even when a workplace has no local housing.
+        let mut run = |oi: usize, assign: bool, left: &[f64]| {
+            let o = &b[oi];
+            let mut cheap = Vec::new();
+            if assign {
+                cheap.extend(
+                    dests
+                        .iter()
+                        .filter(|&&(i, _)| left[i] > 0.02)
+                        .map(|&(i, q)| (i, q / (5. + 0.5 * dist(o.center, b[i].center, n) as f64))),
+                );
+                top(&mut cheap, 14);
             }
-            top(&mut cheap, 14);
             let paths = g.block_paths(o.center, o.start);
             let from = services.access(&paths);
-            let mut options = Vec::with_capacity(14);
-            for (i, _) in cheap {
+            let mut pair_cost = |i: usize, p: usize| {
                 let d = &b[i];
                 let mut cost = if oi == i {
                     1.4
@@ -102,24 +175,76 @@ impl Life {
                     let bike = g.block_cost(&paths, d.center, 1);
                     cost = cost.min((bike * 0.55 + 2.5 + (8. - d.bike).max(0.) * 0.12).max(2.2));
                 }
-                if let Some(dest) = d.goals[0] {
-                    cost = cost.min(
-                        7. + paths.cost(dest, 2) * 0.98
-                            + (s.traffic as f32 / 100.).clamp(0., 2.) * 7.,
-                    );
-                }
+                let car = super::car_distance(&paths, o, d, 0, n);
+                cost =
+                    cost.min(7. + car * 0.98 + t.surveyed_delay(o.start) + report.parking_cost[i]);
                 if !services.empty() {
                     let to = cache
                         .entry(i)
                         .or_insert_with(|| services.access(&g.block_paths(d.center, None)));
-                    cost = cost.min(services.best(&from, to).cost * 0.93);
+                    cost =
+                        cost.min(services.best(&from, to).cost * [0.93, 1., 0.95, 0.96, 1.08][p]);
                 }
+                f64::from(cost)
+            };
+            let mut options = Vec::new();
+            let mut evaluated = Vec::new();
+            for (i, _) in cheap {
+                let cost = pair_cost(i, 0);
+                evaluated.push((i, cost));
                 if cost.is_finite() {
-                    let cost = f64::from(cost);
                     options.push((i, capacity[i] / (5. + cost).powf(1.18)));
-                    opportunity[i] += capacity[i] * (-cost / 28.).exp();
+                    reachable[i] = true;
                 }
             }
+            let mut scores = [0u8; 5];
+            for (p, destinations) in targets.iter().enumerate() {
+                if destinations.is_empty() {
+                    continue;
+                }
+                let mut nearby: Vec<_> = destinations
+                    .iter()
+                    .map(|&(i, q)| (i, q / (1. + 0.28 * dist(o.center, b[i].center, n) as f64)))
+                    .collect();
+                top(&mut nearby, 14);
+                let mut value = 0.;
+                for (i, _) in nearby {
+                    let cost = if i == oi {
+                        1.
+                    } else if (p == 0 || services.empty())
+                        && let Some((_, c)) = evaluated.iter().find(|q| q.0 == i)
+                    {
+                        *c
+                    } else {
+                        let c = pair_cost(i, p);
+                        if services.empty() {
+                            evaluated.push((i, c));
+                        }
+                        c
+                    };
+                    let supply = if p == 0 {
+                        capacity[i]
+                    } else {
+                        f64::from(b[i].supply[p])
+                    };
+                    if cost.is_finite() {
+                        value += supply * (-cost / 28.).exp();
+                    }
+                }
+                scores[p] = ((1. - (-value / scales[p]).exp()) * 100.).round() as u8;
+            }
+            next.insert(o.center, scores[0]);
+            let weighted = scores
+                .into_iter()
+                .zip([35u32, 20, 15, 15, 15])
+                .map(|(q, w)| u32::from(q) * w)
+                .sum::<u32>();
+            combined.insert(o.center, ((weighted + 50) / 100) as u8);
+            options
+        };
+        for &(oi, budget) in &workers {
+            selected += budget;
+            let mut options = run(oi, true, &left);
             top(&mut options, 9);
             let sum = options.iter().map(|q| q.1).sum::<f64>();
             let mut got = 0.;
@@ -137,18 +262,29 @@ impl Life {
             used += got;
         }
 
-        // L103315 distributes overflow by the previous opportunity field.
-        // Native saves retain last day's active roots but not the whole raster;
-        // estimate the field from verified, currently reachable pairs only.
-        let scale = (capacity.iter().sum::<f64>() * 0.18).max(18.);
+        // All small-city blocks and the highest demand large-city workplaces
+        // get opportunity scores. Avoid a Dijkstra pass per empty terrain tile.
+        for (i, o) in b.iter().enumerate() {
+            if workers.iter().any(|q| q.0 == i) {
+                continue;
+            }
+            if !large || dests.iter().any(|q| q.0 == i) || o.people > 0. && b.len() <= 300 {
+                run(i, false, &left);
+            }
+        }
+        self.network.opportunities = next;
+        self.network.combined = combined;
+        // L103315 uses the previous settlement's opportunity percentage.
+        // Do not use it to bridge a severed transport network.
         let weights: Vec<_> = left
             .iter()
             .enumerate()
             .filter_map(|(i, &rem)| {
-                if rem <= 0.02 || !previous[i] {
+                if rem <= 0.02 || !reachable[i] {
                     return None;
                 }
-                let score = ((1. - (-opportunity[i] / scale).exp()) * 100.).round() / 100.;
+                let score =
+                    f64::from(previous.get(&b[i].center).copied().unwrap_or_default()) / 100.;
                 (score > 0.).then_some((i, rem * (0.15 + 0.85 * score)))
             })
             .collect();
@@ -163,6 +299,70 @@ impl Life {
             }
             used += give(&mut left[i], total - used);
         }
+        // Capability and referral snapshots are taken every five days for
+        // workplaces co-located with households (107271, 107409).
+        if t.day.is_multiple_of(5) {
+            self.network.referrals.clear();
+            let mut incomes = BTreeMap::<usize, [f64; 3]>::new();
+            for (&root, &pop) in &s.market.residents {
+                if pop <= 0 {
+                    continue;
+                }
+                let band = t.market.plots.get(&root).map_or(1, |q| q.1);
+                let distribution = match band {
+                    0 => [0.72, 0.25, 0.03],
+                    2 => [0.05, 0.25, 0.70],
+                    _ => [0.28, 0.62, 0.10],
+                };
+                let a = incomes.entry(block(root)).or_default();
+                for (item, w) in a.iter_mut().zip(distribution) {
+                    *item += w * f64::from(pop);
+                }
+            }
+            let old = std::mem::take(&mut self.network.connected);
+            for (&root, &qty) in jobs {
+                if qty <= 0. {
+                    continue;
+                }
+                let center = block(root);
+                let Some(&i) = indices.get(&center) else {
+                    continue;
+                };
+                let Some(income) = incomes.get(&center) else {
+                    continue;
+                };
+                let district = &b[i];
+                if district.people <= 0.
+                    || district.supply[2..].iter().any(|&x| x > 0.)
+                    || s.coverage.get(&center).is_some_and(|&mask| mask != 0)
+                {
+                    continue;
+                }
+                // We can bound T506 without synthesizing capability records
+                // in districts with no services or parks. Served districts
+                // retain their existing access until those inputs are known.
+                if s.health > 0 || s.education > 0 {
+                    continue;
+                }
+                let all = self.network.combined.get(&center).copied().unwrap_or(0);
+                let local = self
+                    .network
+                    .opportunities
+                    .get(&center)
+                    .copied()
+                    .unwrap_or(0);
+                let (referral, stock) = ordinary_referral(
+                    district,
+                    *income,
+                    all,
+                    local,
+                    s.market.affordability,
+                    old.get(&center).copied(),
+                );
+                self.network.connected.insert(center, stock);
+                self.network.referrals.insert(root, referral);
+            }
+        }
         jobs.iter()
             .filter_map(|(&root, &qty)| {
                 if qty <= 0. {
@@ -171,16 +371,82 @@ impl Life {
                 let i = *indices.get(&block(root))?;
                 let slots = capacity[i];
                 let matched = (slots - left[i]) * slots / slots.max(1.);
-                Some((root, smooth(t, root, matched / slots.max(1.))))
+                let value = smooth(t, &raw, root, matched / slots.max(1.));
+                if let Some(&referral) = self.network.referrals.get(&root) {
+                    // Exposure applies to payroll only. The next day's T491
+                    // smoothing always starts from the unmodified access.
+                    self.network.raw_access.insert(root, value);
+                    return Some((root, unserved_workplace(value, referral)));
+                }
+                Some((root, value))
             })
             .collect()
     }
+}
+
+// 107247–52, 107273. Baseline mixed-use block without public institutions.
+// City affordability approximates local budgets. T509 migration is separate.
+fn ordinary_referral(
+    d: &super::Block,
+    income: [f64; 3],
+    all: u8,
+    access: u8,
+    affordability: f64,
+    previous: Option<f64>,
+) -> (f64, f64) {
+    let pop = f64::from(d.people).max(1.);
+    let hhi = income.into_iter().map(|q| (q / pop).powi(2)).sum::<f64>();
+    let diversity = ((1. - hhi) * 1.5).clamp(0., 1.);
+    let jobs = f64::from(d.supply[0]);
+    let mix = (jobs.min(pop * 0.8) + f64::from(d.supply[1]).min(pop * 0.6)) / (pop * 1.5);
+    let exposure = diversity * 0.48 + mix * 0.22 + f64::from(all) * 0.002 + 0.01;
+    let bias = 0.64 - 0.025 - diversity * 0.13 + if pop > 18. { 0.07 } else { 0. };
+    let connected = (exposure * (1. - bias) * 1000.).round() / 1000.;
+    let aff = affordability.clamp(0.3, 1.6);
+    let environment = 1. - 0.28 * jobs / (jobs + pop * 0.25).max(1.);
+    let gap = (0.03 * f64::from(access) / 100. - 0.01 * (0.42 + 0.7 * 0.16)
+        + 0.03 * environment
+        + 0.07 * ((aff * 0.92 + 0.08) / 1.1).min(1.)
+        - 0.10 * (aff * 0.78 / 1.1).min(1.))
+    .clamp(0., 1.);
+    let stock = social_stock(previous, connected);
+    let published = (stock * 1000.).round() / 1000.;
+    ((1. + published * 0.08 - 0.025 * gap).clamp(1., 1.18), stock)
+}
+
+// 107271, 107291, 107409, 107437: the five-day social step updates once,
+// then capability requests a second update. Every enterprise reads from
+// the same immutable previous district snapshot, regardless of firm count.
+fn social_stock(previous: Option<f64>, observed: f64) -> f64 {
+    let prior = previous.unwrap_or(observed);
+    let first = prior * 0.94 + observed * 0.06;
+    (first * 0.94 + observed * 0.06).clamp(0., 1.)
+}
+
+fn unserved_workplace(value: f64, referral: f64) -> f64 {
+    // In the basic unserved district, physical <= .46, mental <= .80,
+    // recovery <= 7.65/8*.55+.18. Even that upper bound hits the .90
+    // floor in L107405/416. Never extrapolate it to serviced districts.
+    let ceiling: f64 = 0.46 * 0.38 + 0.80 * 0.25 + (7.65 / 8. * 0.55 + 0.18) * 0.37;
+    let factor = (0.92 + (ceiling - 0.72) * 0.28).clamp(0.90, 1.055);
+    ((value * referral).min(1.) * factor * 1e6).round() / 1e6
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sim::{Cell, Kind};
+
+    #[test]
+    fn social_referrals_carry_block_history_through_crowding() {
+        let first = social_stock(None, 0.293);
+        assert!((first - 0.293).abs() < 1e-12);
+        let next = social_stock(Some(first), 0.248);
+        assert!((next - 0.287762).abs() < 1e-12);
+        let published = (next * 1000.).round() / 1000.;
+        let effective = unserved_workplace(0.8499, 1. + published * 0.08 - 0.025 * 0.04);
+        assert_eq!((400. * effective).round(), 313.);
+    }
 
     #[test]
     fn labor_dispatch_follows_broken_and_restored_road() {
@@ -205,7 +471,7 @@ mod tests {
         s.market.residents.insert(home, 10);
         s.market.active_positions.insert(job, 6.);
         t.mobility_grace = 0;
-        let life = Life::default();
+        let mut life = Life::default();
         t.access_jobs = life.labor_access(&t, &s);
         assert_eq!(t.access_jobs[&job], 1.);
         // Hold the census constant to isolate network reachability from power.
@@ -219,6 +485,82 @@ mod tests {
         assert_eq!(life.labor_access(&t, &s)[&job], 0.81);
     }
     #[test]
+    fn captured_d3_opportunity_uses_household_blocks_and_all_purposes() {
+        for (seed, y, x, home, new_home, firm, kind, slots, pop, expected) in [
+            (777, 37, 24, 2834, Some(2619), 2772, Kind::Shop, 4., 8, 14),
+            (22, 42, 20, 2906, None, 2919, Kind::Factory, 5., 16, 6),
+        ] {
+            let mut t = Town::generate(72, seed, 3);
+            t.cells.fill(Cell {
+                kind: Kind::Grass,
+                level: 0,
+            });
+            for u in 0..24 {
+                t.place(y * 72 + x + u, Kind::Road).unwrap();
+            }
+            t.day = 3;
+            t.weather = 0;
+            for i in [Some(home), new_home, Some(firm)].into_iter().flatten() {
+                t.place(i, if i == firm { kind } else { Kind::Home })
+                    .unwrap();
+                t.cells[i].level = 1;
+            }
+            if let Some(i) = new_home {
+                t.restore_zone_age(i, 0);
+            }
+            let mut s = t.stats();
+            s.traffic = 0;
+            s.pop = pop;
+            s.market.residents.insert(home, pop);
+            s.market.active_positions.insert(firm, slots);
+            let mut life = Life::default();
+            life.labor_access(&t, &s);
+            let scores = life.opportunity_scores(&t);
+            assert_eq!(scores[&home], expected);
+            if let Some(i) = new_home {
+                assert_eq!(scores[&i], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn seed22_d6_access_factor_caps_payroll_without_changing_t491() {
+        let mut t = Town::generate(72, 22, 3);
+        t.cells.fill(Cell {
+            kind: Kind::Grass,
+            level: 0,
+        });
+        let home = 2906;
+        let shop = 2983;
+        t.place(home, Kind::Home).unwrap();
+        t.place(shop, Kind::Shop).unwrap();
+        t.cells[home].level = 1;
+        t.cells[shop].level = 1;
+        let mut s = t.stats();
+        s.pop = 16;
+        s.health = 0;
+        s.education = 0;
+        s.market.residents.insert(home, 16);
+        s.market.active_positions.insert(shop, 4.);
+        let mut life = Life::default();
+        t.day = 4;
+        t.access_jobs = life.labor_access(&t, &s);
+        assert_eq!(t.access_jobs[&shop], 1.);
+        t.day = 5;
+        t.access_jobs = life.labor_access(&t, &s);
+        assert_eq!(life.network.raw_access[&shop], 1.);
+        assert_eq!(4. * t.access_jobs[&shop], 3.6);
+        t.day = 6;
+        t.access_jobs = life.labor_access(&t, &s);
+        assert_eq!(life.network.raw_access[&shop], 1.);
+        assert_eq!(t.access_jobs[&shop], 0.90);
+        t.day = 10;
+        s.health = 100;
+        t.access_jobs = life.labor_access(&t, &s);
+        assert_eq!(t.access_jobs[&shop], 1.);
+    }
+
+    #[test]
     fn labor_grace_is_city_wide_and_vacant_jobs_decay() {
         let mut t = Town::generate(72, 22, 3);
         let mut s = t.stats();
@@ -226,7 +568,7 @@ mod tests {
         let root = 123;
         s.market.active_positions.insert(root, 5.);
         t.mobility_grace = 14;
-        let life = Life::default();
+        let mut life = Life::default();
         assert_eq!(life.labor_access(&t, &s)[&root], 0.943);
         t.mobility_grace = 7;
         assert_eq!(life.labor_access(&t, &s)[&root], 0.81);

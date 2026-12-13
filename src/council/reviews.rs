@@ -16,20 +16,42 @@ pub(super) fn family(key: u8) -> usize {
     usize::from(FAMILIES[usize::from(key)])
 }
 
-pub(super) fn shock_observed(id: &str, t: &Town) -> bool {
+pub(super) fn shock_observed(id: &str, t: &Town, s: &Stats) -> bool {
     let hazard = |i: usize| t.hazard_days[i] > 0;
     match id {
         // Earthquake, flood, tornado, unrest, plague, drought, blizzard.
         // Routine fires, meteor strikes and leaks are not T793 review gates.
         "insurance" => [0, 1, 3, 5, 6, 7, 8].into_iter().any(hazard),
         "spongeCity" => t.weather == 2 || hazard(1),
+        // L106994: exactly 12% unmet demand does not open the review.
+        // A zero stock balance can coexist with fully satisfied demand.
+        "emergencyStockpile492" if s.market.indicators.is_some() => {
+            s.market.supply.iter().any(|&ratio| ratio < 0.88)
+        }
         "emergencyStockpile492" => t.food <= 0 || t.fuel <= 0,
         _ => true,
     }
 }
 
+// T793 L107002–06: sample the actual economic indicators used by the
+// market at approval. Older saves have no such sample and use legacy proxies.
+#[derive(Clone, Serialize, Deserialize)]
+struct MarketMetrics {
+    employment: f64,
+    affordability: f64,
+    pressure: f64,
+    occupancy: f64,
+    demand: f64,
+    production: f64,
+    supply_stress: f64,
+    capacity_stress: f64,
+    shortage: f64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Baseline {
+    #[serde(default)]
+    market: Option<MarketMetrics>,
     income: i32,
     demand: [i32; 3],
     pop: i32,
@@ -77,7 +99,24 @@ impl Baseline {
                 (i64::from(served) * 10_000 / i64::from(homes)) as i32
             }
         };
+        let m = &s.market;
+        let market = m
+            .indicators
+            .map(
+                |[demand, production, supply_stress, capacity_stress]| MarketMetrics {
+                    employment: m.employment,
+                    affordability: m.affordability,
+                    pressure: m.pressure,
+                    occupancy: m.occupancy,
+                    demand,
+                    production,
+                    supply_stress,
+                    capacity_stress,
+                    shortage: 1. - m.supply.into_iter().fold(1., f64::min),
+                },
+            );
         Self {
+            market,
             income: s.income,
             demand: s.demand,
             pop: s.pop,
@@ -98,8 +137,12 @@ impl Baseline {
         }
     }
 
-    fn employment(&self) -> f64 {
-        f64::from(self.jobs) / f64::from(self.pop.max(1))
+    fn job_ratio(&self) -> f64 {
+        if self.pop == 0 {
+            1.
+        } else {
+            f64::from(self.jobs) / f64::from(self.pop.max(1))
+        }
     }
     fn transit(&self) -> f64 {
         f64::from(self.riders) / f64::from(self.pop.max(self.riders).max(1))
@@ -112,12 +155,20 @@ impl Baseline {
         let change = |now: i32, before: i32| f64::from(now) - f64::from(before);
         let net = change(self.income, old.income);
         let joy = change(self.happy, old.happy);
-        let jobs = self.employment() - old.employment();
+        let jobs = self.job_ratio() - old.job_ratio();
+        let market = self.market.as_ref().zip(old.market.as_ref());
+        let diff =
+            |f: fn(&MarketMetrics) -> f64, legacy: f64| market.map_or(legacy, |(a, b)| f(a) - f(b));
+        let production = diff(|m| m.production, jobs);
+        let employment = diff(|m| m.employment, jobs);
         let trips = self.transit() - old.transit();
         let air = -change(self.pollution, old.pollution);
         let safety = change(self.safety, old.safety);
         let congestion = -change(self.traffic, old.traffic);
-        let demand = |i: usize| change(self.demand[i], old.demand[i]) / 12.;
+        // The HUD spans 0..100, T793 demand spans -1..1, so the
+        // 0.12 review scale represents six display points, not twelve.
+        let demand = |i: usize| change(self.demand[i], old.demand[i]) / 6.;
+        let business = diff(|m| m.demand, change(self.demand[1], old.demand[1]) / 50.);
         let normalized = |v: f64| v.clamp(-2., 2.);
         let weighted = |a, weight_a, b, weight_b| {
             (normalized(a) * weight_a + normalized(b) * weight_b) / (weight_a + weight_b)
@@ -132,7 +183,7 @@ impl Baseline {
                 net / 18.,
             ),
             5 => (change(self.tourists, old.tourists) / 120., 0.),
-            6 => (weighted(air / 15., 1., joy / 3., 0.5), jobs / 0.1),
+            6 => (weighted(air / 15., 1., joy / 3., 0.5), production / 0.1),
             7 => (weighted(trips / 0.07, 1., congestion / 7., 0.8), net / 24.),
             8 => (
                 weighted(
@@ -152,27 +203,60 @@ impl Baseline {
                 ),
                 0.,
             ),
-            10 => (weighted(jobs / 0.08, 0.8, jobs / 0.10, 1.), net / 22.),
-            11 => (demand(1), (safety / 2.).min(congestion / 5.)),
+            10 => (weighted(jobs / 0.08, 0.8, production / 0.10, 1.), net / 22.),
+            11 => (business / 0.12, (safety / 2.).min(congestion / 5.)),
             12 => (joy / 2.5, safety / 8.),
             13 => (safety / 10., net / 20.),
             14 => (trips / 0.06, congestion / 12.),
-            15 => (fallback, net / 18.),
-            17 => (trips / 0.1, 0.),
+            15 => (
+                diff(|m| m.affordability, fallback * 0.12) / 0.12,
+                (net / 18.).min(-diff(|m| m.pressure, 0.) / 0.12),
+            ),
+            17 => (
+                weighted(
+                    trips / 0.1,
+                    1.,
+                    diff(|m| m.occupancy, trips * 0.6) / 0.06,
+                    0.7,
+                ),
+                diff(|m| m.affordability, 0.) / 0.08,
+            ),
             18 | 19 => (
                 change(self.water, old.water)
                     / (f64::from(old.water.saturating_abs().max(10)) * 0.10),
                 0.,
             ),
-            20 => (air / 12., jobs / 0.08),
+            20 => (air / 12., production / 0.08),
             21 => ((old.incident_rate() - self.incident_rate()) / 0.12, 0.),
-            22 => (fallback, net / 24.),
-            23 => (demand(1), net / 20.),
-            24 => (jobs / 0.08, net / 20.),
+            22 => (
+                weighted(
+                    -diff(|m| m.supply_stress, -fallback * 0.12) / 0.12,
+                    0.9,
+                    -diff(|m| m.capacity_stress, -fallback * 0.12) / 0.12,
+                    1.,
+                ),
+                net / 24.,
+            ),
+            23 => (business / 0.12, net / 20.),
+            24 => (
+                weighted(production / 0.10, 1., employment / 0.08, 0.8),
+                net / 20.,
+            ),
             25 => (congestion / 8., 0.),
-            26 => (congestion / 6., demand(1)),
+            26 => (congestion / 6., business / 0.08),
             27 => (fallback, net / 18.),
-            28 => (change(self.reserves, old.reserves) / 2.5, net / 18.),
+            28 => {
+                let reserves = change(self.reserves, old.reserves) / 2.5;
+                (
+                    weighted(
+                        reserves,
+                        1.,
+                        -diff(|m| m.shortage, -reserves * 0.12) / 0.12,
+                        0.9,
+                    ),
+                    net / 18.,
+                )
+            }
             _ => (fallback, 0.),
         };
         (normalized(score), guard < -0.45)

@@ -19,6 +19,7 @@ use Skin::*;
 enum Cap {
     Deck,
     Pitched,
+    Hipped,
     Northlight,
 }
 use Cap::*;
@@ -110,14 +111,22 @@ pub fn block(
                         ),
                     );
                 }
-                1 => wings.push(
-                    Wing::new(3 * a / 4, 2 * b / 3, wall - 5, RedBrick, Pitched).shift(
-                        -a / 6,
-                        0,
-                        0,
-                    ),
-                ),
-                2 => wings.push(Wing::new(a - 2, 2 * b / 3, wall - 3, RedBrick, Deck).shift(
+                1 => {
+                    // Semi-detached cottages have low hipped roofs and a narrow
+                    // front garden. A deep parcel holds two separate pairs.
+                    let pairs = if d >= 3 { 2 } else { 1 };
+                    let depth = 3 * b / 4 / pairs;
+                    for j in 0..pairs {
+                        wings.push(
+                            Wing::new(4 * a / 5, depth, wall - 2, RedBrick, Hipped).shift(
+                                -a / 6,
+                                (2 * j + 1 - pairs) * depth,
+                                0,
+                            ),
+                        );
+                    }
+                }
+                2 => wings.push(Wing::new(a - 2, 2 * b / 3, wall + 2, RedBrick, Deck).shift(
                     0,
                     -b / 6,
                     0,
@@ -126,31 +135,57 @@ pub fn block(
                 _ => wings.push(Wing::new(
                     5 * a / 6,
                     5 * b / 6,
-                    wall + 3,
+                    wall + 6,
                     Sandstone,
                     Pitched,
                 )),
             }
         }
         (Kind::Home, 2) => {
-            let h = 20 + 4 * span;
+            let h = 21 + 4 * span;
             match style {
-                0 => {
-                    wings.push(Wing::new(a - 2, b * 4 / 5, h, Brownstone, Deck).shift(0, -b / 6, 0))
+                0 if d >= 3 && w == 1 => {
+                    // Detached rear walk-up with a shared green between the two entrances.
+                    for j in [-1, 1] {
+                        wings.push(Wing::new(a - 1, b / 4, h + 7, Brownstone, Deck).shift(
+                            0,
+                            j * b * 3 / 5,
+                            0,
+                        ));
+                    }
                 }
+                0 => wings.push(Wing::new(a - 1, b * 4 / 5, h + 7, Brownstone, Deck).shift(
+                    0,
+                    -b / 6,
+                    0,
+                )),
                 1 => {
-                    wings.push(Wing::new(a - 1, b / 2, h + 3, RedBrick, Deck).shift(0, -b / 2, 0));
-                    wings.push(Wing::new(a * 4 / 9, b / 2 - 1, h - 2, Plaster, Deck).shift(
-                        -a / 2,
-                        b / 2,
-                        0,
-                    ));
+                    wings.push(
+                        Wing::new(
+                            a - 1,
+                            b / 2,
+                            h + 6,
+                            if d > 1 { Ribbon } else { RedBrick },
+                            Deck,
+                        )
+                        .shift(0, -b / 2, 0),
+                    );
+                    wings.push(
+                        Wing::new(
+                            a * 4 / 9,
+                            b / 2 - 1,
+                            h,
+                            if d > 1 { Ribbon } else { Plaster },
+                            Deck,
+                        )
+                        .shift(-a / 2, b / 2, 0),
+                    );
                 }
                 2 => wings.push(Wing::new(
-                    5 * a / 6,
-                    b - 1,
-                    h + h / 3,
-                    if seed.is_multiple_of(2) {
+                    4 * a / 5,
+                    b - 2,
+                    h + h / 3 + if w.max(d) >= 3 { 6 } else { 2 },
+                    if seed.is_multiple_of(2) && span > 1 {
                         RedBrick
                     } else {
                         Plaster
@@ -161,7 +196,7 @@ pub fn block(
                 _ => wings.push(Wing::new(
                     4 * a / 5,
                     4 * b / 5,
-                    h + h / 4,
+                    h + h / 4 + 3,
                     Sandstone,
                     Pitched,
                 )),
@@ -202,8 +237,8 @@ pub fn block(
                         // Large glazed towers step back twice. Keep each
                         // shoulder wide enough for the pale parapet.
                         let (u, v) = (a * 3 / 10, b * 3 / 10);
-                        let body = 2 * h + 4;
-                        let penthouse = h / 2;
+                        let body = 2 * h + 17;
+                        let penthouse = h / 2 + 2;
                         wings.push(Wing::new(u, v, body, Ribbon, Deck).shift(0, 0, bottom));
                         wings.push(
                             Wing::new(2 * u / 3, 2 * v / 3, penthouse, Ribbon, Deck).shift(
@@ -283,22 +318,49 @@ pub fn block(
         (Kind::Shop, 2) => {
             let h = 20 + 4 * span;
             let (u, v, height, skin) = match style {
-                0 => (
-                    a - 2,
+                0 => (a - 2, 4 * b / 5, h + 19, RedBrick),
+                1 => (
+                    2 * a / 3,
                     4 * b / 5,
-                    h,
-                    if seed.is_multiple_of(2) {
-                        RedBrick
-                    } else {
-                        Plaster
-                    },
+                    h * 3 / 2 + if w == d { 6 } else { 0 },
+                    if w < d { Plaster } else { RedBrick },
                 ),
-                1 => (2 * a / 3, 4 * b / 5, h * 3 / 2, RedBrick),
-                2 => (a - 1, b - 1, h - 3, Arcade),
-                3 => (2 * a / 3, 2 * b / 3, h + 5, Ribbon),
+                2 => (a - 1, b - 1, h + 9, Arcade),
+                3 => (2 * a / 3, 2 * b / 3, h + 4, Ribbon),
                 _ => (7 * a / 8, 4 * b / 5, h * 3 / 2, Hotel),
             };
-            wings.push(Wing::new(u, v, height, skin, Deck).shift(0, (v - b) / 2, 0));
+            if skin == Ribbon && span >= 2 {
+                wings.push(Wing::new(u, v, height - 5, skin, Deck));
+                wings.push(Wing::new(3 * u / 4, 3 * v / 4, 13, skin, Deck).shift(
+                    -1,
+                    -1,
+                    height - 1,
+                ));
+            } else if skin == Arcade && d >= 2 {
+                let annex = b / 3;
+                wings.push(Wing::new(u, annex, height / 2, skin, Deck).shift(0, annex - b, 0));
+                wings.push(Wing::new(u, b - annex - 1, height, skin, Deck).shift(0, annex, 0));
+            } else if style == 0 && w.max(d) > 1 {
+                // Commercial streets are built from individual shop lots.
+                let count = if w < d && w == 1 { 1 } else { w.max(d).min(3) };
+                for j in 0..count {
+                    let slot = 2 * j + 1 - count;
+                    let facing = if j + 1 == count && count == 3 {
+                        Plaster
+                    } else {
+                        RedBrick
+                    };
+                    let h = height + ((j + (seed % 3) as i32) % 3 - 1) * 3;
+                    let (du, dv, da, db) = if w >= d {
+                        (u / count - 1, v, slot * u / count, 0)
+                    } else {
+                        (u, v / count - 1, 0, slot * v / count)
+                    };
+                    wings.push(Wing::new(du, dv, h, facing, Deck).shift(da, db + (v - b) / 2, 0));
+                }
+            } else {
+                wings.push(Wing::new(u, v, height, skin, Deck).shift(0, (v - b) / 2, 0));
+            }
         }
         (Kind::Factory, 1..=3) => {
             let h = match l {
@@ -341,7 +403,7 @@ pub fn block(
     } else if plaza {
         0x638253
     } else if kind == Kind::Shop {
-        0x6f7576
+        0x848179
     } else if yard {
         0x77a356
     } else {
@@ -359,19 +421,26 @@ pub fn block(
         let (u, v) = corners[(i + 1) % 4];
         s.p.line(x, y, u, v, mix(base, INK, 83));
     }
-    if wings.len() == 1 && w * d >= if kind == Kind::Factory { 4 } else { 6 } {
+    if wings.len() == 1
+        && (kind == Kind::Factory && w * d >= 4
+            || kind == Kind::Home && w * d >= 6 && wings[0].cap != Hipped)
+    {
         let body = &mut wings[0];
         let half = body.v / 2;
         body.v = (half - 1).max(3);
         body.b += half;
         let back = Wing {
             b: body.b - 2 * half,
-            h: body.h * 4 / 5,
+            h: if body.skin == Brownstone {
+                body.h - 1
+            } else {
+                body.h * 4 / 5
+            },
             ..*body
         };
         wings.push(back);
     }
-    if kind == Kind::Home || plaza {
+    if kind != Kind::Factory {
         for m in wings.iter().filter(|m| m.z == 0) {
             s.courtyard(*m, a, b, base, kind == Kind::Home);
         }
@@ -396,14 +465,18 @@ pub fn block(
             };
         }
         if kind == Kind::Home
-            && (m.cap == Pitched || span >= 2 && l == 2 && matches!(style, 0 | 1 | 4) && m.h >= 20)
+            && (m.cap == Pitched
+                || span >= 2
+                    && l == 2
+                    && (matches!(style, 1 | 4) || style == 0 && m.b >= 0)
+                    && m.h >= 20)
         {
             m.cap = Pitched;
             m.h -= if m.h >= 26 { 2 } else { 1 };
             if m.skin != RedBrick || span >= 2 {
                 m.skin = Sandstone;
             }
-            m.bays = w.max(d).max(2);
+            m.bays = if w == 1 { d.clamp(2, 3) } else { w.max(d) };
         }
         s.at(m.a, m.b, m.z).street_front(m, kind);
     }
@@ -425,7 +498,7 @@ impl Plot<'_> {
     fn courtyard(&mut self, m: Wing, w: i32, d: i32, base: u32, homes: bool) {
         // Project the wall shadow into the available yard, clipping it
         // in map space so neighbouring parcels stay untouched.
-        for (reach, shade) in [((m.h / 2).clamp(6, 16), 86), (3, 129)] {
+        for (reach, shade) in [((m.h * 2 / 3).clamp(8, 21), 119), (4, 162)] {
             let (du, dv) = match self.turn {
                 0 => (reach, 0),
                 1 => (0, -reach),
@@ -472,6 +545,26 @@ impl Plot<'_> {
                 }
             }
         }
+        // Low street fence, interrupted by the entrance paths.
+        if gap >= 5 && matches!(m.skin, Plaster | RedBrick | Brownstone) {
+            let step = if m.skin == Brownstone { 12 } else { 20 };
+            for a in m.a - m.u..m.a + m.u {
+                let t = (a - m.a + m.u) % step;
+                if (t - step / 2).abs() <= 3 {
+                    continue;
+                }
+                let (x, y) = self.point(a, d - 1, 0);
+                self.p.rect(
+                    x,
+                    y - 2,
+                    1,
+                    3,
+                    if t % 3 == 0 { INK } else { mix(base, INK, 122) },
+                );
+                self.p
+                    .pixel(x, y - 3, if self.snow { SNOW } else { 0x536634 });
+            }
+        }
         let side = m.a + m.u;
         if w - side >= 5 {
             for b in (m.b - m.v + 3..m.b + m.v - 1).step_by(17) {
@@ -493,14 +586,17 @@ impl Plot<'_> {
         let y = self.y + (u + v) / 2;
         let ind = kind == Kind::Factory;
         let shop = kind == Kind::Shop;
+        let street = shop && m.z == 0;
         let pal = match skin {
             Sandstone if self.seed % 3 == 1 => (0xddc4a1, 0x94735c, 0x9f392b),
             Sandstone if self.seed % 3 == 2 => (0xdac6ac, 0x8e7262, 0x9f392b),
             Sandstone => (0xe3d2b6, 0x97765a, 0x9f392b),
-            RedBrick => (0xae6045, 0x774337, 0x565962),
-            Brownstone if self.seed.is_multiple_of(3) => (0x9a6650, 0x613e31, 0x635548),
-            Brownstone => (0xa09880, 0x675644, 0x62544a),
-            Plaster => (0xece2cd, 0xb4a595, 0x575c65),
+            RedBrick if cap == Hipped => (0xf0ddc0, 0xb3a384, 0xaf5835),
+            RedBrick if shop && !self.seed.is_multiple_of(2) => (0x9c5639, 0x642f22, 0x705a4a),
+            RedBrick => (0x96492f, 0x693125, 0x505564),
+            Brownstone => (0x875d49, 0x513022, 0x5e5045),
+            Plaster if shop => (0xd9c7a4, 0xa38b69, 0x535863),
+            Plaster => (0xf3ead7, 0xc3b9a7, 0x505461),
             Ribbon if shop => (0xc2d3de, 0x7891a5, 0x526173),
             Ribbon => (0xb5c4d2, 0x61778b, 0x4d5966),
             Arcade => [
@@ -517,13 +613,21 @@ impl Plot<'_> {
                 (0xabaeb3, 0x626d79, 0x747e82),
             ][self.seed as usize / 2 % 4],
         };
-        let roof = if self.snow { SNOW } else { pal.2 };
-        let courses = (h / if ind {
+        let roof = if self.snow {
+            SNOW
+        } else if ind && self.seed.is_multiple_of(4) && self.seed % 3 == 1 {
+            0xa35d41
+        } else {
+            pal.2
+        };
+        let courses = (h / if cap == Hipped || ind || (skin == Sandstone && h < 25) {
             7
         } else if skin == Ribbon && shop {
             4
-        } else if matches!(skin, Ribbon | Hotel | Arcade) || shop {
+        } else if matches!(skin, Ribbon | Hotel | Arcade) {
             5
+        } else if shop {
+            7
         } else {
             8
         })
@@ -541,12 +645,21 @@ impl Plot<'_> {
                 Arcade | Hotel => 5,
                 Sandstone => {
                     if front {
-                        8
-                    } else {
                         6
+                    } else {
+                        7
                     }
                 }
                 Warehouse | Mill => 9,
+                Plaster if !shop => {
+                    if self.seed == 5 {
+                        7
+                    } else {
+                        9
+                    }
+                }
+                RedBrick if cap == Hipped => 8,
+                Brownstone => 5,
                 _ => 6,
             };
             p.poly(&[(x, y), (end, rear), (end, rear - h), (x, y - h)], base);
@@ -554,6 +667,9 @@ impl Plot<'_> {
                 let a = x + dir * i;
                 let b = y - i / 2;
                 let col = i / bay;
+                if cap == Hipped {
+                    p.rect(a, b - 6, 1, 6, if dir < 0 { 0x9b4730 } else { 0x702d20 });
+                }
                 let k = i % bay;
                 let period = match skin {
                     Sandstone => 4,
@@ -582,7 +698,8 @@ impl Plot<'_> {
                     let chance = match skin {
                         Ribbon => 0,
                         Mill | Warehouse => 5,
-                        Arcade | Hotel => 48,
+                        Arcade | Hotel => 32,
+                        RedBrick if shop => 14,
                         RedBrick | Brownstone => 22,
                         _ => 29,
                     };
@@ -611,44 +728,67 @@ impl Plot<'_> {
                                 0x425871
                             },
                         );
+                        if shop && m.z == 0 && h > 17 && z == 0 && i < 13 {
+                            let paint = [0xc96f54, 0xcb956e, 0xdd7593][self.seed as usize % 3];
+                            p.rect(a, b - z - 4, 1, 2, paint);
+                        }
                         p.pixel(a, b - z - 1, edge);
-                    } else if skin == Sandstone && !front {
-                        // Recessed side bays: every second pair shares a
-                        // pier. Keep the courses behind the sills broken.
-                        let pier = i % 12;
-                        let reveal = mix(base, INK, 154);
-                        if pier <= 1 {
+                    } else if cap == Hipped {
+                        if front && (2..=6).contains(&k) && i < width - 1 {
+                            p.rect(a, bottom - 4, 1, 6, 0xc5b294);
                             p.rect(
                                 a,
-                                b - z - ht + 1,
+                                bottom - 3,
                                 1,
-                                ht - 1,
-                                if pier == 0 {
-                                    edge
+                                4,
+                                if k == 2 || k == 6 { edge } else { glass },
+                            );
+                            p.pixel(a, bottom + 1, IVORY);
+                        }
+                        if front && floor == 1 {
+                            p.pixel(a, b - z, 0x864433);
+                            p.pixel(a, b - z - 1, 0xe5caa5);
+                        }
+                    } else if skin == Sandstone {
+                        // The street elevation has low punched openings, a broad
+                        // band of dressed stone and dark brick at the base.
+                        let ground = floor == 0;
+                        let mortar = mix(base, INK, if front { 82 } else { 120 });
+                        if ground {
+                            p.rect(a, b - 2, 1, 2, if (i / 3) % 3 == 1 { mortar } else { edge });
+                            p.pixel(a, b - 3, mix(base, IVORY, 85));
+                        }
+                        if !front && floor == 1 {
+                            p.rect(a, b - z - ht + 2, 1, ht - 3, mix(base, INK, 53));
+                        }
+                        let glazed = ground || floor == 1 && h >= 27 && (col + 1) % 3 != 0;
+                        if glazed && (2..=4).contains(&k) && i < width - 1 {
+                            let top = bottom - ht + 4;
+                            p.rect(a, top - 1, 1, ht - 3, mortar);
+                            p.rect(
+                                a,
+                                top,
+                                1,
+                                (ht - 5).clamp(2, 4),
+                                if lit {
+                                    LIGHT
+                                } else if front {
+                                    0x334557
                                 } else {
-                                    mix(base, IVORY, 41)
+                                    0x353b44
                                 },
                             );
-                        }
-                        if ((2..=5).contains(&k) && i < width - 1)
-                            && (floor == 0 || floor == 1 && (col + 1) % 3 != 0 && h >= 23)
-                        {
-                            let lintel = bottom - ht + 3;
-                            let trim = if k == 2 { reveal } else { edge };
-                            p.rect(a, lintel, 1, ht - 2, trim);
-                            p.rect(a, lintel + 1, 1, ht - 4, if lit { LIGHT } else { 0x41495a });
                             if k == 2 && !lit {
-                                p.pixel(a, lintel + 1, 0x7a8d96);
+                                p.pixel(a, top, 0x81919b);
                             }
-                            p.pixel(a, bottom + 1, mix(base, IVORY, 83));
+                            p.pixel(a, bottom, mix(base, IVORY, 95));
                         }
-                        if floor > 0 && pier > 1 {
-                            p.pixel(a, b - z - 1, edge);
-                            p.pixel(a, b - z, mix(base, IVORY, 43));
+                        if k == 0 && col % 3 == 0 && floor < 2 {
+                            p.rect(a, b - z - ht + 2, 1, ht - 3, mix(base, INK, 72));
                         }
                     } else if skin == Brownstone && !front && !shop {
-                        let pier = i % 12;
-                        if pier < 2 {
+                        let pier = i % 19;
+                        if pier < 2 && width > 36 {
                             p.rect(
                                 a,
                                 b - z - ht + 1,
@@ -661,8 +801,8 @@ impl Plot<'_> {
                                 },
                             );
                         }
-                        if width >= 22
-                            && (3..=5).contains(&k)
+                        if width >= 30
+                            && (2..=4).contains(&k)
                             && i < width - 1
                             && (floor > 0 || col % 3 != 0)
                         {
@@ -675,6 +815,8 @@ impl Plot<'_> {
                             edge
                         } else if lit && k != 1 {
                             LIGHT
+                        } else if self.night {
+                            if dir < 0 { 0x7994ab } else { 0x455568 }
                         } else if dir < 0 {
                             0xb6e2f3
                         } else {
@@ -692,7 +834,7 @@ impl Plot<'_> {
                             p.rect(a, bottom - 2, 1, 3, glass);
                             p.pixel(a, bottom - 3, rim);
                         }
-                    } else if floor == 0 && shop {
+                    } else if floor == 0 && street {
                         let c = if k == 0 {
                             INK
                         } else if lit && k % 2 == 1 {
@@ -705,7 +847,9 @@ impl Plot<'_> {
                             [0xc66b4b, 0x34817e, 0xe18a97, 0xdbbd6e][self.seed as usize % 4];
                         p.rect(a, b - ht, 1, 2, if i % 9 < 6 { stripe } else { IVORY });
                     } else if (2..=4).contains(&k) && i < width - 1 {
-                        if !shop && (val >> 13) % 9 == 1 {
+                        if !shop
+                            && ((val >> 13) % 9 == 1 || skin == Plaster && !front && col % 4 == 3)
+                        {
                             p.pixel(a, bottom + 1, mix(base, edge, 83));
                             continue;
                         }
@@ -727,7 +871,12 @@ impl Plot<'_> {
                             p.pixel(a, bottom - ht + 5, if lit { 0xeabf85 } else { 0x8f9da4 });
                         }
                     }
-                    if matches!(skin, RedBrick | Brownstone) && k == 0 && z > 0 && (front || shop) {
+                    if (skin == RedBrick && cap == Deck || skin == Brownstone)
+                        && k == 0
+                        && col % 2 == 0
+                        && z > 0
+                        && (front || shop)
+                    {
                         p.rect(a, b - z - ht + 1, 1, ht, if dir < 0 { rim } else { edge });
                     }
                 }
@@ -735,25 +884,72 @@ impl Plot<'_> {
                     p.rect(a, b - h + 1, 1, 2, rim);
                 }
             }
+            if !shop && !ind && skin != Ribbon {
+                p.line(x, y - 1, end, rear - 1, mix(base, INK, 133));
+            }
             p.line(x, y, end, rear, INK);
             p.line(end, rear, end, rear - h, INK);
             p.line(x, y - h, end, rear - h, rim);
             if cap == Pitched && skin == Sandstone {
                 for f in 1..courses {
                     let z = h * f / courses;
-                    p.line(x, y - z, end, rear - z, mix(base, INK, 113));
-                    p.line(x, y - z + 1, end, rear - z + 1, mix(base, IVORY, 65));
+                    p.line(x, y - z - 1, end, rear - z - 1, mix(base, INK, 72));
+                    p.line(x, y - z, end, rear - z, mix(base, INK, 146));
+                    p.line(x, y - z + 1, end, rear - z + 1, mix(base, IVORY, 104));
                 }
                 p.line(x, y - h + 2, end, rear - h + 2, mix(base, INK, 93));
             }
-            if shop && cap == Deck {
+            if street && cap == Deck {
                 let stone = if dir < 0 { 0xe4d8bb } else { 0xb1a189 };
                 p.line(x, y - 1, end, rear - 1, stone);
                 p.line(x, y - 2, end, rear - 2, mix(stone, INK, 78));
+                if skin == Arcade && h >= 30 && self.seed % 3 == 2 {
+                    for s in 0..4 {
+                        let col = if s == 3 { rim } else { mix(base, INK, 161) };
+                        p.line(x, y - 14 + s, end, rear - 14 + s, col);
+                    }
+                }
                 if full && h >= 17 {
                     let sill = y - h + 12;
                     p.line(x, sill, end, sill - width / 2, mix(base, INK, 135));
                     p.line(x, sill + 1, end, sill + 1 - width / 2, rim);
+                }
+            }
+            if cap == Deck && (skin == Plaster || skin == RedBrick) && h >= 18 {
+                // Deep cornice with a cast shadow over the upper-storey windows.
+                p.line(x, y - h + 2, end, rear - h + 2, mix(base, INK, 146));
+                p.line(x, y - h + 1, end, rear - h + 1, rim);
+                if shop && skin == RedBrick && h >= 36 {
+                    // A light stone shopfront beneath the masonry floors.
+                    for i in 1..width {
+                        let xx = x + dir * i;
+                        let yy = y - i / 2;
+                        if i % 7 < 2 {
+                            p.rect(xx, yy - 9, 1, 7, if dir < 0 { 0xe1d4ba } else { 0x87715f });
+                        }
+                        p.rect(xx, yy - 11, 1, 2, rim);
+                    }
+                }
+                if skin == RedBrick {
+                    for f in 1..courses {
+                        let z = h * f / courses;
+                        p.line(x, y - z, end, rear - z, mix(base, IVORY, 144));
+                    }
+                }
+                if front && skin == Plaster && !shop {
+                    // A wrought iron gallery projects above a raised stone plinth.
+                    for i in 1..width {
+                        let a = x + dir * i;
+                        let b = y - i / 2;
+                        p.rect(a, b - 2, 1, 2, edge);
+                        if (i + 3) % 18 < 14 {
+                            p.pixel(a, b - 8, INK);
+                            if i % 2 == 0 {
+                                p.rect(a, b - 11, 1, 3, edge);
+                            }
+                            p.pixel(a, b - 11, INK);
+                        }
+                    }
                 }
             }
             if front && matches!(skin, RedBrick | Brownstone) && h >= 19 {
@@ -761,18 +957,20 @@ impl Plot<'_> {
                 p.line(x, y - h + 2, end, rear - h + 2, stone);
                 p.line(x, y - 7, end, rear - 7, stone);
             }
-            if self.night && shop && front && width >= 14 {
-                let neon = [0x78d5da, 0xc96091, 0x9483ce, 0x78d5da][self.seed as usize % 4];
+            if self.night && street && front && width >= 14 {
+                let neon = [0xc96091, 0x78d5da, 0x9483ce, 0x78d5da, 0xc96091, 0xffb865]
+                    [(self.seed as usize + u as usize / 4 + v as usize) % 6];
                 let a = x + dir * 6;
                 if h > 18 {
-                    p.rect(a - 3, y - 22, 7, 13, mix(base, neon, 94));
-                    p.rect(a - 1, y - 23, 4, 15, mix(base, neon, 175));
-                    p.rect(a, y - 22, 2, 12, neon);
+                    p.rect(a - 4, y - 21, 10, 11, mix(base, neon, 126));
+                    p.rect(a - 2, y - 23, 6, 15, mix(base, neon, 220));
+                    p.rect(a - 1, y - 22, 4, 13, neon);
                     for dy in [0, 5, 9] {
                         p.pixel(a, y - 22 + dy, IVORY);
                     }
                 } else {
-                    p.rect(a - 6, y - 10, 8, 2, neon);
+                    p.rect(a - 7, y - 11, 11, 5, mix(neon, IVORY, 88));
+                    p.rect(a - 6, y - 10, 9, 3, neon);
                 }
             }
             if front && !ind && !shop && skin != Ribbon {
@@ -827,6 +1025,28 @@ impl Plot<'_> {
                         }
                     }
                 }
+                if !shop && matches!(skin, Brownstone | Plaster | RedBrick) {
+                    let spacing = if skin == Brownstone { 18 } else { 23 };
+                    for i in (4..2 * u - 2).step_by(spacing) {
+                        let a = left.0 + i + 3;
+                        let b = left.1 + i / 2 - 2;
+                        p.line(a, b, a + 5, b + 2, mix(roof, INK, 159));
+                        p.rect(
+                            a - 1,
+                            b - 6,
+                            3,
+                            7,
+                            if skin == Brownstone {
+                                0x77716b
+                            } else {
+                                0x775644
+                            },
+                        );
+                        p.rect(a - 1, b - 5, 1, 6, 0xa89983);
+                        p.rect(a - 2, b - 7, 5, 2, INK);
+                        p.rect(a - 1, b - 7, 3, 1, mix(roof, IVORY, 112));
+                    }
+                }
                 if v.min(u) >= 8 {
                     let bevel = mix(roof, IVORY, if shop { 139 } else { 65 });
                     let curb = [
@@ -845,6 +1065,29 @@ impl Plot<'_> {
                         p.line(a, b, c, d, if j < 2 { mix(roof, INK, 85) } else { bevel });
                     }
                 }
+                if shop
+                    && matches!(skin, Plaster | RedBrick)
+                    && u.min(v) >= 9
+                    && self.seed.is_multiple_of(5)
+                {
+                    let a = left.0 + 6;
+                    let b = left.1 + 2;
+                    let color = if self.seed % 2 == 1 {
+                        0xb2452c
+                    } else {
+                        0x365646
+                    };
+                    p.rect(a, b - 9, 1, 10, INK);
+                    p.rect(a + 9, b - 5, 1, 11, INK);
+                    for i in 0..10 {
+                        let y = b - 9 + i / 2;
+                        p.rect(a + i, y, 1, 6, INK);
+                        p.rect(a + i, y + 1, 1, 4, color);
+                        if i % 3 != 0 {
+                            p.pixel(a + i, y + 2, if self.night { LIGHT } else { IVORY });
+                        }
+                    }
+                }
                 let count = 1 + (u + v) / 44;
                 for i in 0..count {
                     let f = 2 * i + 1 - count;
@@ -857,7 +1100,7 @@ impl Plot<'_> {
                         p.rect(a + 4, b - 5, 3, 1, 0xceccbf);
                     }
                 }
-                if shop && matches!(skin, Arcade | Hotel | Ribbon) {
+                if street && matches!(skin, Arcade | Hotel | Ribbon) && u.min(v) > 7 {
                     if u.min(v) > 10 {
                         for dir in [-1, 1] {
                             let (a, b) = (self.x + dir * (u + v) / 3, z + dir * (u - v) / 6);
@@ -876,14 +1119,49 @@ impl Plot<'_> {
                     self.at(0, 0, h + 2).vent();
                 }
             }
+            Hipped => {
+                // Four planes meet a short ridge, with paired flues on the party wall.
+                let ridge = u.min(v);
+                let crown = |ax: i32, ay: i32| (self.x + ax - ay, z + (ax + ay) / 2 - 7);
+                let (ru, rv) = (u - ridge, v - ridge);
+                let a = crown(-ru, -rv);
+                let b = crown(ru, rv);
+                let e = crown(-ru, rv);
+                let f = crown(ru, -rv);
+                for (shape, tint) in [
+                    ([left, top, a, e], 0xb36140),
+                    ([right, top, a, f], 0x9a422c),
+                    ([left, foot, b, e], 0xbd714b),
+                    ([right, foot, b, f], 0xa65333),
+                ] {
+                    p.poly(&shape, if self.snow { SNOW } else { tint });
+                }
+                for (start, end) in [(left, e), (right, f), (foot, b), (top, a), (a, e), (a, f)] {
+                    p.line(
+                        start.0,
+                        start.1,
+                        end.0,
+                        end.1,
+                        if self.snow { 0xc9d7e5 } else { 0x8f4634 },
+                    );
+                }
+                for dx in [-2, 1] {
+                    p.rect(self.x + dx, z - 13, 3, 6, 0x6d3621);
+                    p.rect(self.x + dx, z - 15, 3, 3, INK);
+                    p.rect(self.x + dx, z - 15, 2, 2, 0xbf7757);
+                }
+                for e in [left, right] {
+                    p.line(e.0, e.1, foot.0, foot.1, 0x78432c);
+                }
+            }
             Pitched => self.terrace_roofs(m, pal),
             Northlight => {
-                let count = (u / 10).clamp(2, 4);
+                let count = (u / 14).clamp(2, 4);
                 for i in 0..count {
                     let (a, b) = (2 * u * i / count, 2 * u * (i + 1) / count);
                     let (near, far) = ((left.0 + a, left.1 + a / 2), (left.0 + b, left.1 + b / 2));
-                    let r = 8;
-                    let peak = (far.0, far.1 - r);
+                    let r = 6 + (self.seed % 3) as i32;
+                    let peak = (far.0, far.1 - r - 2);
                     let end = (peak.0 + 2 * v, peak.1 - v);
                     p.poly(&[near, far, peak], mix(roof, INK, 42));
                     p.poly(&[near, (near.0 + 2 * v, near.1 - v), end, peak], roof);
@@ -897,7 +1175,7 @@ impl Plot<'_> {
                             peak.1 - t / 2,
                             peak.0 + t,
                             far.1 - t / 2,
-                            if self.night { 0x68798b } else { 0x98a3a0 },
+                            if self.night { 0x657385 } else { 0x8695a2 },
                         );
                     }
                     p.line(near.0, near.1, peak.0, peak.1, mix(roof, IVORY, 85));
@@ -914,12 +1192,8 @@ impl Plot<'_> {
     fn terrace_roofs(&mut self, m: Wing, pal: (u32, u32, u32)) {
         let sign = if matches!(self.turn, 0 | 3) { 1 } else { -1 };
         let step = if self.turn < 2 { 1 } else { -1 };
-        let rise = if m.skin == RedBrick {
-            7
-        } else {
-            (8 + m.u / m.bays / 3).min(12)
-        };
-        let roof = [0xb75535, 0xa6392b, 0xcc6842, 0x91291e, 0xc4794c, 0x9b392e];
+        let rise = (8 + m.u / m.bays / 3).min(11);
+        let roof = [0xba5338, 0x962a1f, 0xc4623c, 0x932319, 0xc2794e, 0xa53728];
         for j in 0..m.bays {
             let a = step * (-m.u + 2 * m.u * j / m.bays);
             let b = step * (-m.u + 2 * m.u * (j + 1) / m.bays);
@@ -937,7 +1211,7 @@ impl Plot<'_> {
             let (light, shade) = if self.snow {
                 (SNOW, 0xbaced1)
             } else {
-                (mix(base, IVORY, 39), mix(base, 0x5f1c18, 50))
+                (mix(base, IVORY, 43), mix(base, 0x71241a, 34))
             };
             let p = &mut self.p;
             p.poly(&[l, back_l, rear, q], light);
@@ -958,15 +1232,12 @@ impl Plot<'_> {
             if j == 0 {
                 p.line(l.0, l.1, back_l.0, back_l.1, INK);
             }
-            let (x, y) = (q.0 + (rear.0 - q.0) / 8, q.1 + (rear.1 - q.1) / 8);
-            p.rect(x - 2, y - 6, 4, 10, 0x683e31);
-            p.rect(x - 2, y - 6, 1, 8, 0xa16347);
-            p.rect(x - 3, y - 7, 6, 2, INK);
-            p.rect(x - 2, y - 7, 4, 1, 0x83513e);
-            if m.skin == RedBrick {
-                p.rect(q.0 - 1, q.1 + 4, 3, 3, INK);
-                p.pixel(q.0, q.1 + 5, if self.night { LIGHT } else { 0xc1c9cb });
-            }
+            let (x, y) = (q.0 + (rear.0 - q.0) / 16, q.1 + (rear.1 - q.1) / 16);
+            let z = y - 8 - j.rem_euclid(2);
+            p.rect(x - 2, z, 5, y - z + 4, 0x643e30);
+            p.rect(x - 2, z, 2, y - z + 3, 0x90563b);
+            p.rect(x - 3, z - 1, 6, 2, INK);
+            p.rect(x - 2, z - 1, 4, 1, 0x87503b);
         }
     }
 }

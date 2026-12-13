@@ -593,16 +593,28 @@ pub fn widgets(g: &Game) -> Vec<Button> {
         Page::Inspect => {
             if let Some(i) = g.selected {
                 if g.state.town.damaged(g.state.town.anchor(i)) {
-                    for (n, label) in ["修復建物", "進口零件", "臨時搶修"].iter().enumerate()
+                    let highest = g.state.town.repair_priority(g.state.town.anchor(i)) == Some(0);
+                    for (n, label) in [
+                        "修復建物",
+                        "進口零件",
+                        "臨時搶修",
+                        if highest {
+                            "最高優先 P0"
+                        } else {
+                            "提至 P0"
+                        },
+                    ]
+                    .iter()
+                    .enumerate()
                     {
                         btn!(
-                            224 + n as i32 * 276,
+                            224 + n as i32 * 206,
                             463,
-                            254,
+                            194,
                             52,
                             label,
                             RestoreSite(n as u8),
-                            false
+                            n == 3 && highest
                         );
                     }
                 }

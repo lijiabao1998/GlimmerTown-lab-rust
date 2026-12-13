@@ -164,6 +164,12 @@ try {
   const rust = native(read('market-rust.log', 'Rust TRACE'));
   const { csv, summary } = compare(lab, rust);
   publish(csv);
+  for (const row of csv.trim().split('\n').slice(1)) {
+    const fields = row.split(',');
+    if (fields.length !== 32 || fields.some((v,i) => i >= 4 && i % 3 === 1 && Number(v) !== 0)) {
+      throw new InputError('十項統計有差異，請檢查 market.csv 的種子 ' + fields[0] + ' 第 ' + fields[1] + ' 天。');
+    }
+  }
   console.log('已寫入 62 筆逐日比較。以下各欄為 Rust 減 Lab，就業率以 0 到 1 表示。');
   console.log(summary);
 } catch (error) {

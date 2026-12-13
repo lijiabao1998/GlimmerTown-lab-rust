@@ -12,12 +12,15 @@ use access::{Graph, Ride, Services, dist};
 
 #[derive(Default)]
 pub(super) struct Report {
+    #[cfg(test)]
+    pairs: Vec<(usize, usize, usize, [f32; 6])>,
     counts: [[f32; 6]; 5],
     // Latent demand, including trips for which no destination was available.
     latent: f32,
     board: [f32; 4],
     space: f32,
     cars: f32,
+    parking_cost: Vec<f32>,
     origins: usize,
     excluded: usize,
 }
@@ -35,18 +38,30 @@ struct Block {
 }
 
 fn width(n: usize) -> usize {
-    match n {
-        0..=144 => 8,
-        145..=216 => 10,
-        217..=432 => 16,
-        _ => 24,
-    }
+    Town::mobility_width(n)
 }
 
 fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
     let mut blocks = BTreeMap::<usize, Block>::new();
     let n = t.n;
     let b = width(n);
+    // L92909 takes the mobility census before L93392 fire damage. Read
+    // those heads and jobs even when their tile was lost before presentation.
+    let add = |blocks: &mut BTreeMap<usize, Block>, i: usize, people: f32, jobs: f32| {
+        if i < n * n && (people > 0. || jobs > 0.) {
+            let (x, y) = (i % n / b * b, i / n / b * b);
+            let part = blocks.entry(y * n + x).or_default();
+            part.center = (y + b / 2).min(n - 1) * n + (x + b / 2).min(n - 1);
+            part.people += people;
+            part.supply[0] += jobs;
+        }
+    };
+    for (&i, &people) in &s.market.residents {
+        add(&mut blocks, i, people as f32, 0.);
+    }
+    for (&i, &jobs) in &s.market.active_positions {
+        add(&mut blocks, i, 0., jobs as f32);
+    }
     for i in t.occupied().chain(t.layered_sites().filter(|&j| {
         matches!(
             t.cells[j].kind,
@@ -54,6 +69,16 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
         )
     })) {
         let tile = t.cells[i];
+        // T491 runs before the day’s zone growth (92909 vs 93229–54).
+        // A newborn shop has no minimum shopping capacity until tomorrow.
+        if matches!(
+            tile.kind,
+            Kind::Home | Kind::Shop | Kind::Factory | Kind::Office
+        ) && (tile.level == 0 || t.born_today(i))
+            && !s.market.active_positions.contains_key(&i)
+        {
+            continue;
+        }
         let (x, y) = (i % n / b * b, i / n / b * b);
         let part = blocks.entry(y * n + x).or_default();
         part.center = (y + b / 2).min(n - 1) * n + (x + b / 2).min(n - 1);
@@ -76,12 +101,8 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
         if entry.is_some_and(|e| e.id == "parking") {
             part.parking += 160.;
         }
-        if !s.market.residents.is_empty() && class(tile.kind) == Some(Class::Housing) {
-            let residents = s.market.residents.get(&i).copied().unwrap_or_default();
-            if residents > 0 {
-                part.people += residents as f32;
-            }
-        } else if matches!(class(tile.kind), Some(Class::Housing))
+        if s.market.residents.is_empty()
+            && matches!(class(tile.kind), Some(Class::Housing))
             && crate::life::active_site(t, s, i)
         {
             let residents = if entry.is_some() {
@@ -159,9 +180,14 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
                 .copied()
                 .unwrap_or_default()
                 .max(0.) as f32;
-            if class(tile.kind) == Some(Class::Commerce) && (lv > 0 || entry.is_some()) {
+            // D19 lot 2987 had zero available jobs but still attracted
+            // shoppers before it burned down. Its daily census survives.
+            if class(tile.kind) == Some(Class::Commerce)
+                && (lv > 0 || entry.is_some() || s.market.active_positions.contains_key(&i))
+            {
                 jobs[1] = (jobs[0] * 2.15).max(8.);
             }
+            jobs[0] = 0.; // Counted in the pre-fire census above.
         }
         for (k, v) in jobs.into_iter().enumerate() {
             if v > 0. {
@@ -208,9 +234,18 @@ fn road_portal(t: &Town, center: usize) -> Option<usize> {
     }
     None
 }
-fn budget(people: f32, p: usize, s: &Stats) -> f32 {
-    let pp = if s.market.purchasing > 0. {
-        (s.market.purchasing as f32).clamp(0.45, 1.45)
+// Lab 103282: a car requires connected road portals. Its generalized fare
+// uses the distance between district centres, not the length of the driveway.
+fn car_distance(paths: &access::Paths, o: &Block, d: &Block, p: usize, n: usize) -> f32 {
+    if d.goals[p].is_some_and(|dest| paths.cost(dest, 2).is_finite()) {
+        dist(o.center, d.center, n) as f32
+    } else {
+        f32::INFINITY
+    }
+}
+fn budget(people: f32, p: usize, s: &Stats, purchasing: f64) -> f32 {
+    let pp = if purchasing > 0. {
+        (purchasing as f32).clamp(0.45, 1.45)
     } else {
         1.
     };
@@ -227,19 +262,25 @@ fn budget(people: f32, p: usize, s: &Stats) -> f32 {
 
 #[derive(Clone, Copy)]
 struct Choice {
+    #[cfg(test)]
+    from: usize,
     to: usize,
     weight: f32,
     costs: [f32; 4],
     ride: Ride,
+    bike_distance: f32,
 }
 
 impl Report {
     pub(super) fn read(l: &Life, t: &Town, s: &Stats) -> Self {
         let graph = Graph::new(t, s);
-        let mut services = Services::new(l, t, &graph);
         let blocks = parcels(t, s, &graph);
+        Self::with_grid(l, t, s, &graph, &blocks)
+    }
+    fn with_grid(l: &Life, t: &Town, s: &Stats, graph: &Graph, blocks: &[Block]) -> Self {
+        let mut services = Services::new(l, t, graph);
         let mut report = Self {
-            space: blocks.iter().map(|b| b.parking).sum(),
+            space: blocks.iter().map(|b| b.parking.max(5.)).sum(),
             ..Self::default()
         };
         let mut origins: Vec<_> = blocks.iter().filter(|b| b.people > 0.).collect();
@@ -263,11 +304,17 @@ impl Report {
         let mut data: [Vec<(Choice, f32)>; 5] = Default::default();
         let mut pressure = vec![0.; blocks.len()];
         let mut access = HashMap::new();
+        let [prior, current] = l.network.buying_power;
+        let purchasing = if current > 0. {
+            prior
+        } else {
+            s.market.purchasing
+        };
         for o in origins {
             let paths = graph.block_paths(o.center, o.start);
             let origin = services.access(&paths);
             for p in 0..5 {
-                let qty = budget(o.people, p, s);
+                let qty = budget(o.people, p, s, purchasing);
                 report.latent += qty;
                 if qty <= 0.05 {
                     continue;
@@ -300,7 +347,7 @@ impl Report {
                     } else {
                         graph.block_cost(&paths, block.center, 1)
                     };
-                    let car = block.goals[p].map_or(f32::INFINITY, |dest| paths.cost(dest, 2));
+                    let car = car_distance(&paths, o, block, p, t.n);
                     let target = access.entry(block.center).or_insert_with(|| {
                         if services.empty() {
                             Vec::new()
@@ -316,9 +363,7 @@ impl Report {
                         } else {
                             f32::INFINITY
                         },
-                        7. + car * 0.98
-                            + (s.traffic as f32 / 100.).clamp(0., 2.) * 7.
-                            + 6.5 * (pressure[i] / block.parking.max(5.)).min(2.),
+                        7. + car * 0.98 + t.surveyed_delay(o.start),
                         ride.cost * [0.93, 1., 0.95, 0.96, 1.08][p],
                     ];
                     let best = costs.iter().copied().fold(f32::INFINITY, f32::min);
@@ -327,10 +372,13 @@ impl Report {
                     }
                     let weight = block.supply[p] / (4. + if same { 1. } else { best }).powf(1.22);
                     options.push(Choice {
+                        #[cfg(test)]
+                        from: o.center,
                         to: i,
                         weight,
                         costs,
                         ride,
+                        bike_distance: if block.bike > 0. { bd } else { f32::INFINITY },
                     });
                 }
                 options.sort_by(|a, b| b.weight.total_cmp(&a.weight));
@@ -360,8 +408,7 @@ impl Report {
                     if v <= 0. {
                         continue;
                     }
-                    let share = shares(q.costs);
-                    pressure[q.to] += v * share[2] * [0.42, 0.56, 0.34, 0.34, 0.48][p];
+
                     data[p].push((q, v));
                 }
             }
@@ -370,16 +417,56 @@ impl Report {
             rows.sort_by(|a, b| b.1.total_cmp(&a.1));
             let cap = [160, 100, 90, 80, 90][p];
             report.excluded += rows.len().saturating_sub(cap);
-            for &(choice, take) in rows.iter().take(cap) {
-                let part = shares(choice.costs);
-                for (k, v) in part[..3].iter().enumerate() {
-                    report.counts[p][k] += take * v;
-                }
-                let desired = take * part[3];
-                let ride = services.board(choice.ride, desired);
-                // No seats: drive if a road path exists, otherwise count
-                // the generated OD as unserved, retaining it in total trips.
-                report.counts[p][if choice.costs[2].is_finite() { 2 } else { 5 }] += desired - ride;
+            rows.truncate(cap);
+            for (choice, take) in rows.iter() {
+                pressure[choice.to] += take * [0.42, 0.56, 0.34, 0.34, 0.48][p];
+            }
+        }
+        report.parking_cost = pressure
+            .iter()
+            .zip(blocks)
+            .map(|(d, b)| 6.5 * (d / b.parking.max(5.)).min(2.5))
+            .collect();
+        // T491 computes parking pressure from all represented OD rows before
+        // splitting modes. T502 reassigns riders to bicycles afterwards.
+        for (p, rows) in data.iter().enumerate() {
+            for &(choice, take) in rows {
+                let mut costs = choice.costs;
+                costs[1] = f32::INFINITY;
+                costs[2] += report.parking_cost[choice.to];
+                costs[3] = if choice.ride.cost <= costs[2] * 1.65 {
+                    choice.ride.cost
+                } else {
+                    f32::INFINITY
+                };
+                let part = shares(costs);
+                let ride = services.board(choice.ride, take * part[3]);
+                let mut walk = take * part[0];
+                let mut car = if costs[2].is_finite() {
+                    (take - walk - ride).max(0.)
+                } else {
+                    0.
+                };
+                let mut unserved = (take - walk - ride - car).max(0.);
+                let bike = rebalance_bikes(
+                    take,
+                    choice.bike_distance,
+                    &mut walk,
+                    &mut car,
+                    &mut unserved,
+                );
+                #[cfg(test)]
+                report.pairs.push((
+                    p,
+                    choice.from,
+                    blocks[choice.to].center,
+                    [take, walk, car, ride, bike, unserved],
+                ));
+                report.counts[p][0] += walk;
+                report.counts[p][1] += bike;
+                report.counts[p][2] += car;
+                report.counts[p][5] += unserved;
+                report.cars += (car * 10.).round() / 10. * [0.42, 0.56, 0.34, 0.34, 0.48][p];
                 report.counts[p][3 + usize::from(choice.ride.second.is_some())] += ride;
                 report.board[choice.ride.first] += ride;
                 if let Some(m) = choice.ride.second {
@@ -387,16 +474,58 @@ impl Report {
                 }
             }
         }
-        report.cars = pressure.into_iter().sum();
+
         report
     }
 }
 #[cfg(test)]
 impl Life {
+    pub(crate) fn trace_pairs(&self, t: &Town, s: &Stats) {
+        let w = width(t.n);
+        for (p, from, to, parts) in Report::read(self, t, s).pairs {
+            let [trips, walk, car, ride, bike, left] = parts;
+            // The T491 row value came from a thousandths allocation.
+            // Recover its decimal precision before displaying tenths.
+            let trips = (f64::from(trips) * 1000.).round() / 1000.;
+            println!(
+                "OD,{},{},{p},{},{},{},{},{trips:.1},{walk:.1},{car:.1},{ride:.1},{bike:.1},{left:.1}",
+                t.seed,
+                t.day,
+                from % t.n / w,
+                from / t.n / w,
+                to % t.n / w,
+                to / t.n / w
+            );
+        }
+    }
     pub(crate) fn od_count(&self, t: &Town, s: &Stats) -> f32 {
         let r = Report::read(self, t, s);
         r.counts.iter().flatten().sum()
     }
+}
+// L106503–510. Transfers from the other modes conserve the trip total.
+fn rebalance_bikes(
+    trips: f32,
+    distance: f32,
+    walk: &mut f32,
+    car: &mut f32,
+    unserved: &mut f32,
+) -> f32 {
+    if distance > 72. {
+        return 0.;
+    }
+    let target =
+        (trips * ((48. - distance) / 42.).clamp(0., 0.62)).min(*car + *unserved + *walk * 0.28);
+    if target <= 0.05 {
+        return 0.;
+    }
+    let a = unserved.min(target * 0.62);
+    *unserved -= a;
+    let b = car.min((target - a) * 0.78);
+    *car -= b;
+    let c = walk.min(target - a - b);
+    *walk -= c;
+    a + b + c
 }
 fn shares(costs: [f32; 4]) -> [f32; 4] {
     let mut w = costs.map(|v| if v.is_finite() { 1. / (v * v) } else { 0. });
@@ -607,6 +736,107 @@ mod tests {
         t.place(a + 6, Kind::Road).unwrap();
         assert_eq!(l.od_count(&t, &s), trips);
     }
+    #[test]
+    fn h02_fire_does_not_erase_earlier_census_or_duplicate_surviving_jobs() {
+        let (t, _) = fixture();
+        let mut s = t.stats();
+        let g = Graph::new(&t, &s);
+        // Seed 777 lost home 2766 on D18 and 2765 on D22, after dispatch.
+        for (home, residents, pop, jobs) in [(2766, 6, 60, 117), (2765, 5, 76, 105)] {
+            assert_eq!(t.cells[home].kind, Kind::Grass);
+            s.market.residents = BTreeMap::from([(home, residents), (2834, pop - residents)]);
+            s.market.active_positions = BTreeMap::from([(2772, 4.), (2560, jobs as f64 - 4.)]);
+            let blocks = parcels(&t, &s, &g);
+            assert_eq!(blocks.iter().map(|b| b.people).sum::<f32>(), pop as f32);
+            assert_eq!(blocks.iter().map(|b| b.supply[0]).sum::<f32>(), jobs as f32);
+        }
+    }
+    // Reconstruct the captured H02 D3 census without running the economy.
+    // The three new buildings visible on D3 entered after mobility dispatch.
+    #[test]
+    fn h02_seed22_d3_work_only_then_new_shop_becomes_eligible() {
+        let mut t = Town::generate(72, 22, 3);
+        t.cells.fill(Cell {
+            kind: Kind::Grass,
+            level: 0,
+        });
+        t.day = 3;
+        t.weather = 0;
+        let start = 42 * 72 + 20;
+        for j in start..start + 24 {
+            t.place(j, Kind::Road).unwrap();
+        }
+        for (i, k, age) in [
+            (2906, Kind::Home, 1),
+            (3195, Kind::Home, 1),
+            (2919, Kind::Factory, 1),
+            (2922, Kind::Factory, 0),
+            (2983, Kind::Shop, 0),
+            (3207, Kind::Factory, 0),
+        ] {
+            t.place(i, k).unwrap();
+            t.cells[i].level = 1;
+            t.restore_zone_age(i, age);
+        }
+        let mut s = t.stats();
+        s.pop = 16;
+        s.jobs = 5;
+        s.traffic = 0;
+        s.market.purchasing = 0.469;
+        s.market.residents = BTreeMap::from([(2906, 8), (3195, 8)]);
+        s.market.active_positions = BTreeMap::from([(2919, 5.)]);
+        s.powered.extend([2906, 3195, 2919, 2922, 2983, 3207]);
+        let mut life = Life::default();
+        assert!(life.commute_penalties(&t).is_empty());
+        let r = Report::read(&life, &t, &s);
+        assert!((life.od_count(&t, &s) - 1.9).abs() < 0.0001);
+        assert_eq!(r.counts[1], [0.; 6]);
+        assert_eq!((r.counts[0][0] * 10.).round(), 12.);
+        assert_eq!((r.counts[0][2] * 10.).round(), 7.);
+        assert_eq!((r.cars * 10.).round(), 3.);
+        assert_eq!(r.space, 20.);
+        t.access_jobs = life.labor_access(&t, &s);
+        assert_eq!(t.access_jobs[&2919], 1.);
+        let home_center = 44 * 72 + 28;
+        assert_eq!(life.network.opportunities[&home_center], 16);
+        assert_eq!(life.network.opportunities[&(home_center + 8)], 24);
+        assert!((life.commute_penalties(&t)[&2906] - 0.1596).abs() < 1e-8);
+        let saved = serde_json::to_string(&life).unwrap();
+        let restored: Life = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.commute_penalties(&t), life.commute_penalties(&t));
+        t.day += 1;
+        s.market
+            .active_positions
+            .extend([(2983, 4.), (2922, 5.), (3207, 5.)]);
+        s.jobs = 19;
+        life.network.buying_power = [0.469, 0.469];
+        let r = Report::read(&life, &t, &s);
+        assert_eq!((r.counts[1].iter().sum::<f32>() * 10.).round(), 9.);
+        assert_eq!((r.counts[0].iter().sum::<f32>() * 100.).round(), 276.);
+        assert_eq!((r.counts[1].iter().sum::<f32>() * 100.).round(), 89.);
+        s.market.purchasing = 1.;
+        t.mobility_grace = 11;
+        let matched = life.labor_access(&t, &s);
+        let same_day = Report::read(&life, &t, &s);
+        assert_eq!((life.od_count(&t, &s) * 10.).round(), 36.);
+        assert_eq!((same_day.counts[1].iter().sum::<f32>() * 100.).round(), 89.);
+        assert_eq!(matched[&2983], 1.);
+        assert!((matched[&2919] - 0.9548).abs() < 0.002);
+        assert!((matched[&2922] - 0.9373).abs() < 0.002);
+    }
+    #[test]
+    fn bike_rebalance_preserves_riders_and_respects_cutoff() {
+        let (mut walk, mut cars, mut missed) = (4., 4., 2.);
+        assert_eq!(
+            rebalance_bikes(10., 73., &mut walk, &mut cars, &mut missed),
+            0.
+        );
+        let bike = rebalance_bikes(10., 20., &mut walk, &mut cars, &mut missed);
+        assert!((bike - 6.2).abs() < 1e-5);
+        assert_eq!(missed, 0.);
+        assert!((walk + cars + missed + bike - 10.).abs() < 1e-5);
+    }
+
     #[test]
     fn wet_weather_and_signal_power_change_network_cost() {
         let (mut t, a) = fixture();

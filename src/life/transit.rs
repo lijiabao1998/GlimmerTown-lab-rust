@@ -483,10 +483,41 @@ impl Line {
 pub(super) struct Network {
     pub lines: Vec<Line>,
     pub focus: usize,
+    // Job opportunity percentages from the last completed mobility pass.
+    // Store one score per occupied block instead of an N² raster.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub opportunities: BTreeMap<usize, u8>,
+    // The mobility ledger closes before the economy. Keep the price index
+    // used by today's trips as well as the one for the following day.
+    #[serde(default)]
+    pub buying_power: [f64; 2],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub combined: BTreeMap<usize, u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_access: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub referrals: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connected: BTreeMap<usize, f64>,
 }
 impl Network {
     pub fn validate(&self, size: usize) -> bool {
-        self.lines.len() <= 32
+        self.combined.iter().all(|(&i, &v)| i < size && v <= 100)
+            && self
+                .raw_access
+                .iter()
+                .chain(self.referrals.iter())
+                .all(|(&i, &v)| i < size && (0.0..=1.18).contains(&v))
+            && self
+                .connected
+                .iter()
+                .all(|(&i, &v)| i < size && (0.0..=1.0).contains(&v))
+            && self.buying_power.iter().all(|v| (0.0..=10.).contains(v))
+            && self
+                .opportunities
+                .iter()
+                .all(|(&center, &score)| center < size && score <= 100)
+            && self.lines.len() <= 32
             && self.focus < self.lines.len().max(1)
             && self.lines.iter().enumerate().all(|(i, l)| {
                 l.valid(size)

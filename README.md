@@ -6,7 +6,7 @@
 
 此分支以 [GlimmerTown-lab v14.79（T793）](https://github.com/lijiabao1998/GlimmerTown-lab/commit/e817114c31e9b979f016041bb7d8f77a619430ef) 為基準，從 Rust 0.1 的河畔示範鎮擴充為原生桌面版。遊戲以 Rust 執行模擬、輸入、等距繪製和音訊，Bevy 負責視窗、事件和 GPU 呈現。啟動遊戲不需要瀏覽器或原版資料。
 
-**目前仍有差異。** 地形有固定種子回歸測試，建築、圖示和聲音重新製作。城市經濟、住戶旅次、政策效果及災害使用近似模型。網頁存檔只遷移可識別的子集。直式介面可在 Windows 窄視窗操作，尚未發行 Android 或 iOS 應用程式。詳見[本輪差距、逐日回放及前後畫面](docs/parity.md)、[功能驗收表](docs/results.md)、[測試及實拍對照](docs/verification.md)與[原版行為基準](docs/source-matrix.md)。
+**目前仍有差異。** 地形有固定種子回歸測試，建築、圖示和聲音重新製作。已核對兩個種子首月的[每日十項統計](docs/alignment/market.csv)、[候選判定與稅收](docs/alignment/decisions.csv)、[旅次起訖與運具](docs/alignment/od.csv)及[同址聘用和住戶資料](docs/alignment/payroll.csv)。企業信用、住房、個人旅次、部分政策與災後復建仍有近似計算。網頁存檔只遷移可識別的子集。直式介面可在 Windows 窄視窗操作，尚未發行 Android 或 iOS 應用程式。詳見[本輪差距、逐日回放及前後畫面](docs/parity.md)、[功能驗收表](docs/results.md)、[測試及實拍對照](docs/verification.md)與[原版行為基準](docs/source-matrix.md)。
 
 ## 啟動
 

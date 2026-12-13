@@ -252,6 +252,7 @@ fn contract_groups_round_separately_and_cancel_without_refunding_setup() {
 fn cooling_off_runs_from_activation_and_survives_withdrawal_and_reload() {
     let mut t = Town::blank();
     let mut s = t.stats();
+    s.market.public_staff_fill = None; // Pre-payroll fallback.
     s.income = 0;
     let mut c = Council::default();
     c.commission_plan(0, 10, &mut t, &s);
@@ -287,20 +288,21 @@ fn cooling_off_runs_from_activation_and_survives_withdrawal_and_reload() {
 fn tax_review_checks_demand_even_when_the_budget_improved() {
     let mut t = Town::blank();
     let mut s = t.stats();
+    s.market.public_staff_fill = None; // Pre-payroll fallback.
     let mut c = Council::default();
     s.income = 20;
     s.demand[0] = 50;
     c.commission_plan(0, 10, &mut t, &s);
     close_days(&mut c, &mut t, &s, 5);
     s.income = 38;
-    s.demand[0] = 44;
+    s.demand[0] = 47; // -0.06 / 0.12 crosses the -0.45 guardrail.
     close_days(&mut c, &mut t, &s, 7);
     let plan = &c.plans[&0];
     assert_eq!((plan.score, plan.confidence), (100, 78));
     assert!(plan.breached);
     assert_eq!(plan.verdict, 3);
     assert_eq!(plan.next, 36);
-    s.demand[0] = 45;
+    s.demand[0] = 48;
     close_days(&mut c, &mut t, &s, 23);
     assert_eq!(c.plans[&0].verdict, 1);
     assert_eq!(c.plans[&0].next, 0);
@@ -315,6 +317,7 @@ fn tax_review_checks_demand_even_when_the_budget_improved() {
 fn insurance_requires_a_disaster_for_a_conclusive_review() {
     let mut t = Town::blank();
     let mut s = t.stats();
+    s.market.public_staff_fill = None; // Pre-payroll fallback.
     s.income = 0;
     let mut c = Council::default();
     c.commission_plan(13, 0, &mut t, &s);
@@ -403,13 +406,14 @@ fn shock_gates_distinguish_earthquakes_from_meteor_damage() {
 fn tax_cuts_are_reviewed_for_demand_and_fiscal_guardrails() {
     let mut t = Town::blank();
     let mut s = t.stats();
+    s.market.public_staff_fill = None; // Pre-payroll fallback.
     let mut c = Council::default();
     s.income = 20;
     s.demand[2] = 40;
     c.commission_plan(2, -10, &mut t, &s);
     c.commission_plan(0, 10, &mut t, &s);
     close_days(&mut c, &mut t, &s, 5);
-    s.demand[2] = 52;
+    s.demand[2] = 46;
     s.income = 11;
     close_days(&mut c, &mut t, &s, 7);
     let p = &c.plans[&2];
@@ -417,4 +421,144 @@ fn tax_cuts_are_reviewed_for_demand_and_fiscal_guardrails() {
     assert_eq!(p.confidence, 70);
     assert!(p.breached);
     assert_eq!(p.verdict, 3);
+}
+
+#[test]
+fn t793_public_staff_fiscal_and_administrative_capacity_advance_once() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    s.income = 0;
+    t.cash = 100;
+    let mut c = Council::default();
+    c.commission_plan(0, 10, &mut t, &s);
+    // A staffed city, a half-filled one, and a cash deficit all differ.
+    s.market.public_staff_fill = Some(1.);
+    close_days(&mut c, &mut t, &s, 1);
+    c.tick(&mut t, &s);
+    assert_eq!(c.plans[&0].work, 820);
+    s.market.public_staff_fill = Some(0.5);
+    s.income = -1;
+    close_days(&mut c, &mut t, &s, 1);
+    assert_eq!(c.plans[&0].work, 820 + 599);
+    s.market.public_staff_fill = Some(0.);
+    t.cash = -1;
+    close_days(&mut c, &mut t, &s, 1);
+    assert_eq!(c.plans[&0].work, 820 + 599 + 373);
+    // Campus contributes two units per root. Cap at four units.
+    let campus = Kind::Project(catalog::find("adminCampus").unwrap());
+    for i in [0, 6, 12] {
+        t.cells[i].kind = campus;
+        t.cells[i].level = 0;
+    }
+    close_days(&mut c, &mut t, &s, 1);
+    assert_eq!(c.plans[&0].work, 820 + 599 + 373 + 553);
+}
+
+#[test]
+fn t793_progressive_effects_and_day_fees_have_distinct_scales() {
+    let mut t = Town::blank();
+    t.cash = 10_000;
+    let s = t.stats();
+    let mut c = Council::default();
+    c.commission_plan(36, 0, &mut t, &s); // mobility support, +10%
+    c.commission_plan(80, 0, &mut t, &s); // working capital passport, +4%
+    c.sync(&mut t);
+    assert_eq!(
+        (t.policy.transit, t.policy.tax_c, t.policy.daily_cost),
+        (1., 1., 7)
+    );
+    c.plans.get_mut(&36).unwrap().work = 7_000;
+    c.plans.get_mut(&80).unwrap().work = 14_000;
+    c.sync(&mut t);
+    assert!((t.policy.transit - 1.05).abs() < 1e-6);
+    assert!((t.policy.tax_c - 1.01748).abs() < 1e-6);
+    assert_eq!(t.policy.daily_cost, 12); // round(5.4) + round(7.425)
+    let mut loaded: Council = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+    assert!(loaded.valid());
+    close_days(&mut loaded, &mut t, &s, 45);
+    assert_eq!(
+        (t.policy.transit, t.policy.tax_c, t.policy.daily_cost),
+        (1.10, 1.04, 19)
+    );
+    loaded.decide(80, 2, t.day);
+    loaded.sync(&mut t);
+    assert_eq!((t.policy.tax_c, t.policy.daily_cost), (1., 8));
+}
+
+#[test]
+fn t793_reviews_use_cycle_metrics_and_housing_pressure_after_reload() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    s.income = 0;
+    s.market.public_staff_fill = Some(1.);
+    s.market.indicators = Some([0.4, 0.5, 0.3, 0.4]);
+    s.market.employment = 0.8;
+    s.market.affordability = 0.7;
+    s.market.pressure = 0.2;
+    let mut c = Council::default();
+    for key in [15, 22, 23, 24] {
+        c.commission_plan(key, 0, &mut t, &s);
+    }
+    let mut loaded: Council = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+    s.market.indicators = Some([0.52, 0.60, 0.18, 0.28]);
+    s.market.employment = 0.88;
+    s.market.affordability = 0.82;
+    s.market.pressure = 0.26;
+    close_days(&mut loaded, &mut t, &s, 28);
+    // Same jobs, population and RCI bars, but the market improved.
+    for key in [22, 23, 24] {
+        let p = &loaded.plans[&key];
+        assert_eq!((p.score, p.verdict), (100, 1));
+    }
+    let housing = &loaded.plans[&15];
+    assert_eq!(
+        (housing.score, housing.breached, housing.verdict),
+        (100, true, 3)
+    );
+}
+
+#[test]
+fn t793_shortage_gate_follows_actual_unmet_demand_and_retained_observation() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    t.food = 0;
+    s.market.indicators = Some([0.; 4]);
+    s.market.supply = [1.; 6];
+    s.market.supply[2] = 0.88;
+    let mut c = Council::default();
+    c.commission_plan(28, 0, &mut t, &s);
+    close_days(&mut c, &mut t, &s, 36);
+    assert!(c.plans[&28].live > 0);
+    assert!(!c.plans[&28].shock);
+    c.decide(28, 0, t.day);
+    s.market.supply[2] = 0.8799;
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(c.plans[&28].shock);
+    assert_eq!(c.plans[&28].next, 0);
+    c.decide(28, 1, t.day);
+    s.market.supply = [1.; 6];
+    close_days(&mut c, &mut t, &s, 30);
+    assert_eq!(c.plans[&28].verdict, 1);
+}
+
+#[test]
+fn t793_daily_fee_rounds_once_per_group_and_ignores_pending_city_toggles() {
+    let mut t = Town::blank();
+    let s = t.stats();
+    t.cash = 10_000;
+    let mut c = Council::default();
+    c.commission_plan(35, 0, &mut t, &s);
+    c.commission_plan(37, 0, &mut t, &s);
+    c.commission_plan(13, 0, &mut t, &s);
+    c.sync(&mut t);
+    // 9 + 14 = 23, and 35% is charged up front. Insurance is still pending.
+    assert_eq!(t.policy.daily_cost, 8);
+    // Two programmes costing 9 and 8: their 35% fees are 3.15 and 2.80.
+    c.decide(37, 2, t.day);
+    c.commission_plan(36, 0, &mut t, &s);
+    c.plans.get_mut(&35).unwrap().work = 2_000;
+    c.plans.get_mut(&36).unwrap().work = 1_600;
+    // 3.41 + 3.394... -> 7, not two individually rounded fees of 3.
+    c.sync(&mut t);
+    assert_eq!(t.policy.daily_cost, 7);
 }

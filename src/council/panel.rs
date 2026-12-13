@@ -211,6 +211,7 @@ impl Council {
         for (i, label) in TABS.iter().enumerate() {
             u.button(63 + 190 * i as i32, 100, 180, label, i == self.ui.tab);
         }
+        let policy_help;
         let help = match self.ui.tab {
             0 => {
                 self.draw_tech(&mut u, t);
@@ -218,7 +219,11 @@ impl Council {
             }
             1 => {
                 self.draw_programs(&mut u);
-                "啟動後由行政人力逐日執行。專案效果以現有城市指標估算，可在「執行與覆核」查看。"
+                policy_help = format!(
+                    "公職到位率 {:.1}%　　專案日費從 35% 起，隨進度增加。全市政策生效後按定額收費。效果按城市指標估算。",
+                    s.market.public_staff_fill.unwrap_or(0.78) * 100.
+                );
+                policy_help.as_str()
             }
             2 => {
                 self.draw_list(&mut u, false);
@@ -334,7 +339,7 @@ impl Council {
             (75, "項目"),
             (292, "生效後變化"),
             (580, "啟動費"),
-            (687, "日費"),
+            (687, "全額日費"),
             (783, "工作日"),
             (884, "狀態"),
             (1075, "操作"),

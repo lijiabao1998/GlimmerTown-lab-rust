@@ -307,7 +307,14 @@ fn services_cover_residents_and_unlock_vertical_growth() {
     t.place(site(17, 11), Factory).unwrap();
     t.cells[site(17, 11)].level = 3;
     t.place(site(10, 11), Park).unwrap();
+    // With T110 a dump affects homes up to five tiles away, and a
+    // power plant reaches six. Move both sources out of the clean block.
+    t.place(site(5, 9), Clear).unwrap();
+    t.place(site(11, 9), Clear).unwrap();
+    t.place(site(21, 9), Power).unwrap();
+    t.place(site(20, 9), tool("dump")).unwrap();
     let clean = t.stats();
+    assert_eq!(clean.fumes.get(&i).copied().unwrap_or(0), 0);
     assert!(clean.happy > 45 && clean.happy > polluted.happy);
     assert_eq!(
         (clean.health, clean.safety, clean.education),
@@ -362,7 +369,10 @@ fn borrowing_payments_and_tax_adjustment() {
     let before = city.stats();
     city.tax = 150;
     assert!(city.stats().income > before.income);
-    assert!(city.stats().happy < before.happy);
+    // T481 changes purchasing power. T488 affects housing costs on
+    // later days. The old immediate fixed happiness deduction had no basis.
+    assert!(city.stats().market.purchasing < before.market.purchasing);
+    assert_eq!(city.stats().happy, before.happy);
 }
 #[test]
 fn seasonal_output_food_and_visitor_income_respond_to_buildings() {
@@ -668,7 +678,7 @@ fn inspect_damaged_plant_both_layouts_and_undo_approval() {
         g.page = Page::Inspect;
         g.selected = Some(i);
         let b = crate::hud::widgets(&g);
-        for n in 0..3 {
+        for n in 0..4 {
             let q = b
                 .iter()
                 .find(|q| q.action == Action::RestoreSite(n))
@@ -799,7 +809,7 @@ fn d11_temporary_supply_has_a_single_charge_and_reopens_roads() {
     assert!(!t.road_closed(road));
     assert_eq!((t.fuel, t.cash), (0, cash - 160));
     let mut loaded = save_recovery(&t);
-    assert_eq!(loaded.availability(road), 0.30);
+    assert_eq!(loaded.availability(road), 0.50);
     loaded.incidents.remove(&road);
     assert!(!loaded.validate());
 }
@@ -828,9 +838,13 @@ fn d11_riot_and_plague_need_hotspots_and_responders_need_frontage() {
     t.place(site(15, 9), tool("police")).unwrap();
     t.place(site(16, 9), tool("ambulance")).unwrap();
     let mut copy = save_recovery(&t);
+    // L95359–60. Individual illness is distinct from a plague outbreak.
     let count = copy.recovery.sick.len();
+    assert!(count > 0);
+    copy.ailments.insert(site(12, 9));
     copy.dispatch();
-    assert_eq!(copy.recovery.sick.len(), count - 1);
+    assert!(copy.ailments.is_empty());
+    assert_eq!(copy.recovery.sick.len(), count);
     assert_eq!(copy.recovery.crime.len(), 1);
     copy.dispatch();
     assert!(copy.recovery.crime.is_empty());

@@ -230,7 +230,8 @@ impl Town {
             return;
         }
         self.forget_damage(i);
-        self.ailments.remove(&i);
+        self.clear_illness(i);
+        self.deaths.remove(&i);
         self.access_jobs.remove(&i);
         self.cells[i].level = 0;
         self.established.remove(&i);
@@ -428,7 +429,15 @@ impl Town {
                 if cases.is_empty() {
                     return false;
                 }
-                self.hazard_days[kind] = if kind == 5 { 10 } else { 12 } + (random % 10) as u8;
+                // L93124, L93157. A natural outbreak draws a duration after
+                // the trigger and counts the current day as the first.
+                let extra = if manual {
+                    (random % 10) as u8
+                } else {
+                    (self.sequence.unit() * 10.) as u8
+                };
+                self.hazard_days[kind] =
+                    if kind == 5 { 10 } else { 12 } + extra - u8::from(!manual);
                 let active = if kind == 5 {
                     &mut self.recovery.riots
                 } else {
@@ -491,22 +500,21 @@ impl Town {
         }
         self.hazard_days[1] = u8::from(!self.recovery.flood.is_empty());
     }
-    fn spread_fire(&mut self) {
-        let burning: Vec<_> = self.recovery.fires.keys().copied().collect();
-        let sources: Vec<_> = self.recovery.craters.iter().copied().collect();
+    fn spread_fire(&mut self, burning: Vec<usize>) {
         let claims = self.recovery.claims;
-        for (i, radius, odds) in sources
-            .into_iter()
-            .map(|i| (i, 3, 12))
-            .chain(burning.iter().map(|&i| (i, 1, 20)))
-        {
-            if roll(self.seed ^ 117, self.day, i) % 100 < odds {
-                let next = around(i, self.n, 1, radius)
-                    .filter(|&j| self.vulnerable(j) && !self.recovery.fires.contains_key(&j))
-                    .min_by_key(|&j| roll(self.seed ^ i as u32, self.day, j));
-                if let Some(j) = next
-                    && (radius == 3 || !self.blocked(j, 36484))
-                {
+        // L93393–93431. Only sites that were burning at the start of
+        // the fire phase can spread or age. A successful spread draws
+        // a second number only if the row-ordered neighborhood is nonempty.
+        for &i in &burning {
+            if self.sequence.unit() >= 0.20 {
+                continue;
+            }
+            let targets: Vec<_> = around(i, self.n, 1, 1)
+                .filter(|&j| self.vulnerable(j) && !self.recovery.fires.contains_key(&j))
+                .collect();
+            if !targets.is_empty() {
+                let j = targets[(self.sequence.unit() * targets.len() as f64) as usize];
+                if !self.blocked(j, 36484) {
                     self.ignite(j);
                 }
             }
@@ -524,16 +532,6 @@ impl Town {
             } else {
                 *self.recovery.fires.get_mut(&i).unwrap() += 1;
                 self.sync_incident(i);
-                if self.disasters
-                    && self.cells[i].kind == Factory
-                    && !self.recovery.leaks.contains_key(&i)
-                    && !self.blocked(i, 36486)
-                    && roll(self.seed ^ 137, self.day, i) % 100
-                        < [25, 50, 75, 50][self.difficulty as usize]
-                {
-                    self.recovery.leaks.insert(i, 6);
-                    self.hazard_days[9] = 6;
-                }
             }
         }
         if self.recovery.claims > claims {
@@ -573,7 +571,16 @@ impl Town {
         self.forecast();
         self.advance_storm();
         self.dispatch();
-        self.spread_fire();
+        // Impact craters are independent of the daily fire draws.
+        for i in self.recovery.craters.iter().copied().collect::<Vec<_>>() {
+            if roll(self.seed ^ 117, self.day, i) % 100 < 12
+                && let Some(j) = around(i, self.n, 1, 3)
+                    .filter(|&j| self.vulnerable(j) && !self.recovery.fires.contains_key(&j))
+                    .min_by_key(|&j| roll(self.seed ^ i as u32, self.day, j))
+            {
+                self.ignite(j);
+            }
+        }
         for (kind, mask) in [(5, POLICE), (6, CLINIC)] {
             let cases = if kind == 5 {
                 &mut self.recovery.riots
@@ -658,11 +665,19 @@ impl Town {
 
     /// Check in three passes. The draw order is significant even for newly
     /// developed lots. Minor illness is distinct from a citywide outbreak.
-    pub(super) fn daily_risks(&mut self, s: &Stats) {
+    pub(super) fn daily_risks(&mut self, s: &Stats, opened: &[usize]) {
+        let burning: Vec<_> = self.recovery.fires.keys().copied().collect();
         if !self.disasters || self.n == N {
+            self.spread_fire(burning);
             return;
         }
-        let lots: Vec<_> = self.occupied().filter(|&i| self.vulnerable(i)).collect();
+        // tickBld visits older roots in map order, then new roots in the
+        // order of successful draws. Sorting all sites changes who burns.
+        let mut lots: Vec<_> = self
+            .occupied()
+            .filter(|&i| self.vulnerable(i) && !opened.contains(&i))
+            .collect();
+        lots.extend(opened.iter().copied().filter(|&i| self.vulnerable(i)));
         let mut fires = Vec::new();
         let mut crimes = Vec::new();
         for &i in &lots {
@@ -685,6 +700,28 @@ impl Town {
                 fires.push(i);
             }
         }
+        fires.retain(|&i| !self.blocked(i, self.day.wrapping_add(36480)));
+        if !fires.is_empty() {
+            self.note("建築起火，請檢查消防車出勤路線");
+        }
+        for i in fires {
+            self.ignite(i);
+        }
+        self.spread_fire(burning);
+        lots.retain(|&i| self.vulnerable(i));
+        // L93433–42 includes new ignitions, even when the factory had
+        // already lost its power. The first day consumes one leak day.
+        for &i in &lots {
+            if self.cells[i].kind == Factory
+                && self.recovery.fires.contains_key(&i)
+                && !self.recovery.leaks.contains_key(&i)
+                && self.sequence.unit() < [0.25, 0.5, 0.75, 0.5][self.difficulty as usize]
+                && !self.blocked(i, 36486)
+            {
+                self.recovery.leaks.insert(i, 5);
+                self.hazard_days[9] = 5;
+            }
+        }
         for &i in &lots {
             let mask = s.coverage.get(&i).copied().unwrap_or(0);
             if mask & POLICE != 0 || self.recovery.crime.contains(&i) {
@@ -704,21 +741,18 @@ impl Town {
             }
             if s.coverage.get(&i).copied().unwrap_or(0) & CLINIC != 0 {
                 if self.ailments.contains(&i) && self.sequence.unit() < 0.5 {
-                    self.ailments.remove(&i);
+                    self.clear_illness(i);
                 }
-            } else if !self.ailments.contains(&i)
-                && self.sequence.unit() < 0.001 * f64::from(c.level)
+            } else if !self.ailments.contains(&i) && !self.deaths.contains_key(&i)
+                // L90509 and L93485 use the same draw. A disconnected
+                // household has quality D and no water delivery.
+                && self.sequence.unit() < 0.001 * f64::from(c.level) +
+                    if s.served.get(i).copied().unwrap_or(false) {0.} else {0.001 + 0.00055}
             {
                 self.ailments.insert(i);
             }
         }
-        fires.retain(|&i| !self.blocked(i, self.day.wrapping_add(36480)));
-        if !fires.is_empty() {
-            self.note("建築起火，請檢查消防車出勤路線");
-        }
-        for i in fires {
-            self.ignite(i);
-        }
+        self.age_cases(&lots);
         self.recovery.crime.extend(crimes);
     }
 }

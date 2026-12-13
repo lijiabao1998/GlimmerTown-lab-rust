@@ -88,7 +88,7 @@ impl Council {
                     let spec = &PROGRAMS[usize::from(key)];
                     if x < 278 {
                         self.ui.note = format!(
-                            "{}　啟動 $ {}　每日 $ {}　執行 {} 個工作日，生效後第 {} 天初次覆核。",
+                            "{}　啟動 $ {}　全額日費 $ {}　執行 {} 個工作日，生效後第 {} 天初次覆核。",
                             spec.name, spec.fee, spec.daily, spec.days, spec.checks[0]
                         );
                     } else if (y - POLICY_TOP) % 49 >= 3 && (y - POLICY_TOP) % 49 < 43 && x < 376 {
@@ -172,6 +172,7 @@ impl Council {
                 i == self.ui.tab,
             );
         }
+        let policy_hint;
         let hint = match self.ui.tab {
             0 => {
                 self.phone_research(&mut u, t);
@@ -179,7 +180,12 @@ impl Council {
             }
             1 => {
                 self.phone_plans(&mut u);
-                "點項目查看費用與覆核日期。計畫按現有城市指標估算效果。"
+                policy_hint = format!(
+                    "公職到位率 {:.1}%　政策日費 ${}。專案從 35% 起計費。點項目查看全額與覆核日。",
+                    s.market.public_staff_fill.unwrap_or(0.78) * 100.,
+                    t.policy.daily_cost
+                );
+                policy_hint.as_str()
             }
             2 if self.ui.interactions => {
                 self.phone_pairs(&mut u);
@@ -288,7 +294,7 @@ impl Council {
                 y + 4,
                 12,
                 GOLD,
-                format!("$ {}　日費 {}", spec.fee, spec.daily),
+                format!("$ {}　全額/日 {}", spec.fee, spec.daily),
             );
             let effect = if key < 3 {
                 format!(
