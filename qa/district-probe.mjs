@@ -1,4 +1,5 @@
 // Run from the Rust checkout with node qa/district-probe.mjs target/reference/lab-XXXXXX
+// Add --quarter to compare four cities through day 91.
 // Use an unmodified private QA copy made by qa/lab-reference.mjs. Only
 // numerical observations and construction actions are published.
 import fs from 'node:fs';
@@ -28,8 +29,14 @@ for (const [name, digest] of [
 }
 
 const { withGame } = createRequire(import.meta.url)(join(root, 'harness.js'));
-const days = 20;
+// Optional long run in separate files so the 21-day baseline stays intact.
+const quarter = process.argv.includes('--quarter');
+const tag = quarter ? 'quarter' : 'district';
+const days = quarter ? 90 : 20;
 const designs = [
+  ...(quarter ? [777,22].map((seed,k)=>({
+    seed, origin:k===0?[24,37]:[20,42], vertical:false, frontage:'R'.repeat(10)+'C'.repeat(5)+'I'.repeat(7)
+  })) : []),
   { seed: 41021, origin: [11, 36], vertical: false, frontage: 'RRRRRRRRRRCCCIII' },
   { seed: 87263, origin: [47, 33], vertical: true, frontage: 'IIIIIICCCCRRRRRRII' },
 ];
@@ -44,6 +51,13 @@ function instrument(bytes) {
   const before = (n, body) => {
     lines[n - 1] = 'if (window.districtDay) {' + body + ';}' + lines[n - 1];
   };
+  // Identify exactly which service day sees a wet site and which dispatch
+  // first reflects the lost generation. Keep only numeric observations.
+  if (quarter) {
+    before(92622, 'districtDay.dispatch=[day,weather,rainDays,power471.available,incidents493.map(v=>[v.root,v.severity,v.createdDay,v.stage])]');
+    before(93062, 'districtDay.runoff=[day,weather,rainDays,tickBld.filter(i=>tiles[i].flood),incidents493.map(v=>[v.root,v.severity,v.createdDay,v.stage])]');
+    before(93073, 'districtDay.afterDrain=districtMeter()');
+  }
   before(92859, 'districtDay.happiness.push([ci,housingCostAt488(ci,b),opportunityAccessAt491(ci).all,...happyParts.map(item=>item.val)])');
   before(92962, 'districtDay.purchaseMood=cityHappy');
   before(93230, 'Object.assign(districtDay,{pre:districtMeter(),demoMul,cityHappy,dem:{...dem},why:demWhy})');
@@ -90,6 +104,8 @@ function instrument(bytes) {
         access:spatialLaborRoot491.get(i), op:opportunityAccessAt491(i), firm:firm??null,
         finance:housing ? null : {
           credit:credit?.creditAccess, gap:credit?.financingGap, risk:credit?.defaultRisk,
+          cash:credit?.cash, debt:credit?.debt, employment:credit?.employed, utilization:credit?.utilization,
+          innovation:innovationFirm507(i) ?? null,
           multiplier:financialFirmMultiplier510(i)
         }
       }];
@@ -109,6 +125,8 @@ function instrument(bytes) {
         afterGrowth:start, prior:copy(prior),
         finance:copy({
           city:balance510.ready ? balance510.city : null,
+          lenders:balance510.ready ? balance510.intermediaries : null, cycle:businessCycle490,
+          deposits:(balance510.households || []).map(({key,liquid}) => [key,liquid]),
           mobility:mobility509.ready ? mobility509.city : null,
           growth:mobilityGrowthModifier509(), purchasing:financialConsumptionMultiplier510(),
           context:[innovation507.city, gpn508.city],
@@ -154,7 +172,19 @@ async function traceInWorker(call) {
     });
   };
   try {
-    return await withGame({ port:8247, fresh:true, log:() => {} }, ({cdp}) => cdp.evalJs(call));
+    return await withGame({port:quarter ? 8256 : 8247, fresh:true, log:() => {}}, async ({cdp}) => {
+      if (!quarter) return cdp.evalJs(call);
+      // Keep game stepping synchronous. Retrieve the completed observations
+      // in bounded messages rather than a single multi-megabyte CDP reply.
+      const n = await cdp.evalJs('window.quarterHistory=' + call + ';quarterHistory.rows.length');
+      assert.equal(n, days + 1);
+      const rows = await cdp.evalJs('quarterHistory.rows');
+      const detail = [];
+      for (let i = 0; i < n; i += 3) {
+        detail.push(...await cdp.evalJs('quarterHistory.detail.slice(' + i + ',' + (i + 3) + ')'));
+      }
+      return {rows, detail};
+    });
   } finally {
     fs.readFile = read;
   }
@@ -255,13 +285,16 @@ if (process.argv[3] === '--worker') {
   }
   assert.equal(rows.length, days + 1);
   assert.deepEqual([rows[0].tax_r, rows[0].tax_c, rows[0].tax_i], [0, 0, 0]);
-  assert(rows.at(-1).population > 0 && rows.at(-1).jobs > 0);
+  // Keep the opening growth guard on its original date. Unattended
+  // cities can lose all residents or jobs later due to disasters.
+  assert(rows[20].population > 0 && rows[20].jobs > 0);
+  assert(rows.every(r=>r.population >= 0 && r.jobs >= 0));
   process.stdout.write(JSON.stringify({seed: design.seed, actions, rows, detail}));
 } else {
   const cases = [], traces = [];
   for (const design of designs) {
     const output = execFileSync(process.execPath, [
-      fileURLToPath(import.meta.url), root, '--worker', String(design.seed),
+      fileURLToPath(import.meta.url), root, '--worker', String(design.seed), ...(quarter ? ['--quarter'] : []),
     ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true });
     const record = JSON.parse(output);
     assert.equal(record.seed, design.seed);
@@ -270,12 +303,12 @@ if (process.argv[3] === '--worker') {
     traces.push({seed, detail});
     console.log(record.seed, record.actions.length, 'placements', JSON.stringify(record.rows.at(-1)));
   }
-  const tmpDetail = join(base, '.district-detail-' + process.pid + '.tmp');
+  const tmpDetail = join(base, '.'+tag+'-detail-' + process.pid + '.tmp');
   writeFileSync(tmpDetail, JSON.stringify(traces) + '\n', {flag:'wx'});
-  renameSync(tmpDetail, join(base, 'district-detail.json'));
-  console.log('Wrote target/reference/district-detail.json');
-  const tmp = join(base, '.district-' + process.pid + '.tmp');
+  renameSync(tmpDetail, join(base, tag+'-detail.json'));
+  console.log('Wrote target/reference/'+tag+'-detail.json');
+  const tmp = join(base, '.'+tag+'-' + process.pid + '.tmp');
   writeFileSync(tmp, JSON.stringify({schema: 2, days, cases}) + '\n', {flag: 'wx'});
-  renameSync(tmp, join(base, 'district.json'));
-  console.log('Wrote target/reference/district.json');
+  renameSync(tmp, join(base, tag+'.json'));
+  console.log('Wrote target/reference/'+tag+'.json');
 }

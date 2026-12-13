@@ -17,14 +17,16 @@ pub(super) fn family(key: u8) -> usize {
 }
 
 pub(super) fn shock_observed(id: &str, t: &Town, s: &Stats) -> bool {
+    // L75113, L91156, L93068 and L106994. T504 reads the legacy
+    // floodTiles event list. Physical water marks and DRAIN_URBAN454
+    // do not populate it. Keep a legacy standalone flood countdown.
+    let legacy_flood = t.hazard_days[1] > 0 && t.recovery.flood.is_empty();
     let hazard = |i: usize| t.hazard_days[i] > 0;
     match id {
         // Earthquake, flood, tornado, unrest, plague, drought, blizzard.
         // Routine fires, meteor strikes and leaks are not T793 review gates.
-        "insurance" => [0, 1, 3, 5, 6, 7, 8].into_iter().any(hazard),
-        "spongeCity" => {
-            t.weather == 2 || t.recovery.rain >= 3 || !t.recovery.flood.is_empty() || hazard(1)
-        }
+        "insurance" => legacy_flood || [0, 3, 5, 6, 7, 8].into_iter().any(hazard),
+        "spongeCity" => t.weather_code() == 2 || t.recovery.rain >= 3 || legacy_flood,
         // L106994: exactly 12% unmet demand does not open the review.
         // A zero stock balance can coexist with fully satisfied demand.
         "emergencyStockpile492" if s.market.indicators.is_some() => {

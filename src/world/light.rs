@@ -11,6 +11,21 @@ pub(super) struct Sky {
     lean: i32,
     lamps: Vec<(i32, i32, i32)>,
     streets: Vec<(i32, i32, i32, bool)>,
+    buoys: Vec<(i32, i32, i32)>,
+}
+// Alpha-weighted screen on an opaque sRGB target. The renderer records the
+// near edge of each visible lot, so distant lamps cannot shine through it.
+fn screen(dst: &mut u32, colour: u32, alpha: f32) {
+    if alpha <= 0. {
+        return;
+    }
+    let amount = (alpha.min(1.) * 255.).round() as u32;
+    let component = |shift: u32| {
+        let under = (*dst >> shift) & 255;
+        let over = (colour >> shift) & 255;
+        (under + ((255 - under) * over * amount + 32512) / 65025) << shift
+    };
+    *dst = component(16) | component(8) | component(0);
 }
 impl Sky {
     pub(super) fn new(s: &Scene) -> Self {
@@ -34,7 +49,14 @@ impl Sky {
             lean: if phase <= 0.5 { 1 } else { -1 },
             lamps: Vec::new(),
             streets: Vec::new(),
+            buoys: Vec::new(),
         }
+    }
+    pub(super) fn night_depth(&self) -> f32 {
+        ((0.72 - self.sun) / 0.38).clamp(0., 1.)
+    }
+    pub(super) fn buoy(&mut self, x: i32, y: i32, z: f32) {
+        self.buoys.push((x, y, scaled(30, z)));
     }
     pub(super) fn clear(&self, p: &mut Canvas) {
         for y in 0..p.h {
@@ -106,7 +128,7 @@ impl Sky {
             0xfcb344,
         );
     }
-    pub(super) fn finish(&self, s: &Scene, p: &mut Canvas) {
+    pub(super) fn finish(&self, s: &Scene, p: &mut Canvas, occlusion: &[i32]) {
         let weather = s.town.weather;
         let ambient = match weather {
             1 => 0.90,
@@ -155,39 +177,64 @@ impl Sky {
         }
         // Composite the static street lamp after the dusk pass. A tapered
         // shaft reaches the road beneath a broad, soft falloff at the bulb.
-        let depth = ((0.72 - self.sun) / 0.38).clamp(0., 1.);
+        let depth = self.night_depth();
+        let strength = ((0.72 - self.sun) / 0.5).clamp(0., 1.);
+        for &(x, y, r) in &self.buoys {
+            for v in (-r).max(-y)..=r.min(p.h - 1 - y) {
+                for u in (-r).max(-x)..=r.min(p.w - 1 - x) {
+                    let index = ((y + v) * p.w + x + u) as usize;
+                    if occlusion.get(index).is_some_and(|&d| d > y) {
+                        continue;
+                    }
+                    let distance = ((u * u + v * v) as f32).sqrt() / r as f32;
+                    if distance < 1. {
+                        let lamp = u.abs() * 30 <= r && (v * 5 + r).abs() * 6 <= r;
+                        screen(
+                            &mut p.rgb[index],
+                            0xffdc8c,
+                            if lamp {
+                                strength
+                            } else {
+                                0.22 * depth * (1. - distance)
+                            },
+                        );
+                    }
+                }
+            }
+        }
         for &(x, y, r, warm) in &self.streets {
             if x < -r || x >= p.w + r || y < -2 * r || y >= p.h + r {
                 continue;
             }
-            let light = if warm { 0xffda9e } else { 0xdce9fc };
+            let light = if warm { 0xffc873 } else { 0xbbdfff };
+            let foot = y + scaled(27, s.view.zoom);
             for v in (-r).max(-y)..=(r * 2).min(p.h - 1 - y) {
                 let h = v as f32 / r as f32;
-                let width = (0.04 + 0.33 * h).max(0.01);
+                let width = (0.0625 + 0.32 * h).max(0.01);
                 for u in (-r).max(-x)..=r.min(p.w - 1 - x) {
+                    let index = ((y + v) * p.w + x + u) as usize;
+                    if occlusion.get(index).is_some_and(|&d| d > foot) {
+                        continue;
+                    }
                     let w = u as f32 / r as f32;
-                    let fade = (1. - (w * w + h * h).sqrt()).max(0.);
-                    if fade > 0. {
-                        blend(
-                            p,
-                            x + u,
-                            y + v,
-                            0xffce8a,
-                            (depth * fade * (54. + 91. * fade)) as u32,
-                        );
+                    let distance = (w * w + h * h).sqrt();
+                    if distance < 1. {
+                        let falloff = 0.64 * (1. - distance) + 0.21 * (1. - 2. * distance).max(0.);
+                        screen(&mut p.rgb[index], 0xffca72, strength * falloff);
                     }
                     if h >= 0. {
-                        let beam = (1. - w.abs() / width).max(0.) * (1. - h / 1.4).max(0.);
-                        let pool = (1. - w * w * 5. - (h - 1.45).powi(2) * 10.).max(0.);
-                        if beam + pool > 0. {
-                            blend(
-                                p,
-                                x + u,
-                                y + v,
-                                light,
-                                (depth * (beam * 55. + pool * 20.)) as u32,
-                            );
-                        }
+                        let beam = (1. - w.abs() / width).max(0.) * (1. - h * 24. / 34.).max(0.);
+                        let dy = h - 1.5;
+                        let pool = if w * w * 4.76 + dy * dy * 36. <= 1. {
+                            (1. - 2.4 * (w * w + dy * dy).sqrt()).max(0.)
+                        } else {
+                            0.
+                        };
+                        screen(
+                            &mut p.rgb[index],
+                            light,
+                            strength * (beam * 0.5 + pool * 0.55),
+                        );
                     }
                 }
             }

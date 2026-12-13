@@ -363,6 +363,222 @@ fn t505_block_stocks_reduce_stress_until_displacement() {
     assert!(b.valid());
 }
 
+// T454 L91124-59. Pipe components share capacity, but effective reach
+// starts only at a working pump. Keep this sparse even on million-cell maps.
+#[derive(Default)]
+pub(crate) struct Drainage {
+    n: usize,
+    factor: f64,
+    pipes: HashMap<usize, (usize, u16)>,
+    allocation: HashMap<usize, Option<(usize, bool)>>,
+    load: Vec<f64>,
+}
+impl Drainage {
+    fn district(&self, i: usize, radius: usize) -> Option<(usize, bool)> {
+        if self.pipes.is_empty() {
+            return None;
+        }
+        around(i, self.n, 1, radius)
+            .filter_map(|j| {
+                let &(d, hops) = self.pipes.get(&j)?;
+                let dx = (i % self.n).abs_diff(j % self.n);
+                let dy = (i / self.n).abs_diff(j / self.n);
+                Some((hops > 90, dx.max(dy), hops, d))
+            })
+            .min()
+            .map(|(dead, _, _, d)| (d, !dead))
+    }
+
+    fn penalty(&self, i: usize) -> f64 {
+        if self.factor == 0. {
+            return 0.;
+        }
+        let Some(&Some((d, true))) = self.allocation.get(&i) else {
+            return (0.025 * self.factor + 0.018).min(0.065);
+        };
+        let load = self.load[d];
+        if load > 1. {
+            (0.025 + (load - 1.) * 0.05).min(0.08)
+        } else if load >= 0.85 {
+            0.012
+        } else {
+            0.
+        }
+    }
+
+    pub(crate) fn severity(&self, i: usize) -> f64 {
+        match self.allocation.get(&i) {
+            None => 0.,
+            Some(Some((d, true))) => {
+                let load = self.load[*d];
+                if load > 1. {
+                    (0.55 + (load - 1.)).min(1.4)
+                } else {
+                    0.
+                }
+            }
+            _ => 0.75,
+        }
+    }
+
+    pub(crate) fn clear_chance(&self, i: usize, urban: bool) -> f64 {
+        let district = self
+            .allocation
+            .get(&i)
+            .copied()
+            .unwrap_or_else(|| self.district(i, 2));
+        let Some((d, _)) = district else {
+            return if urban { 0.08 } else { 0.15 };
+        };
+        let load = self.load[d];
+        if !urban {
+            if load < 1. { 0.28 } else { 0.15 }
+        } else if load < 0.85 {
+            0.62
+        } else if load <= 1. {
+            0.40
+        } else {
+            0.10
+        }
+    }
+}
+
+impl Town {
+    pub(crate) fn runoff(&self) -> Drainage {
+        let n = self.n;
+        let mut out = Drainage {
+            n,
+            ..Default::default()
+        };
+        let rain = match self.weather_code() {
+            1 => 1.,
+            2 => 1.8,
+            _ => 0.,
+        };
+        if !self.disasters || (rain == 0. && self.recovery.flood.is_empty()) {
+            return out;
+        }
+        out.factor =
+            rain * (1. + (f64::from(self.recovery.rain.saturating_sub(2)) * 0.08).min(0.55));
+        let pipes: BTreeSet<_> = self
+            .layered_sites()
+            .filter(|&i| self.has(i, "wpipe"))
+            .collect();
+        let pump = |j: usize| self.cells[j].kind.id() == "pumpStation";
+        let mut capacities = Vec::new();
+        let mut sources = VecDeque::new();
+        for &start in &pipes {
+            if out.pipes.contains_key(&start) {
+                continue;
+            }
+            let d = capacities.len();
+            let mut stack = vec![start];
+            let mut pumps = BTreeSet::new();
+            let mut outlet = false;
+            while let Some(i) = stack.pop() {
+                if out.pipes.contains_key(&i) {
+                    continue;
+                }
+                out.pipes.insert(i, (d, u16::MAX));
+                for j in adjacent(i, n) {
+                    outlet |= self.under(j).kind == Water;
+                    if pipes.contains(&j) {
+                        stack.push(j);
+                    }
+                    if pump(j) && pumps.insert(j) {
+                        stack.extend(adjacent(j, n).filter(|k| pipes.contains(k)));
+                    }
+                }
+            }
+            let mut capacity = 0.;
+            if outlet {
+                for j in pumps {
+                    let availability = f64::from(self.availability(j));
+                    if availability <= 0.02 {
+                        continue;
+                    }
+                    capacity += 60. * availability;
+                    sources.extend(
+                        adjacent(j, n)
+                            .filter(|k| pipes.contains(k))
+                            .map(|k| (k, 0u16)),
+                    );
+                }
+            }
+            capacities.push(capacity);
+        }
+        while let Some((i, hop)) = sources.pop_front() {
+            let Some((_, distance)) = out.pipes.get_mut(&i) else {
+                continue;
+            };
+            if hop >= *distance {
+                continue;
+            }
+            *distance = hop;
+            if hop < 90 {
+                sources.extend(adjacent(i, n).map(|j| (j, hop + 1)));
+            }
+        }
+        out.load.resize(capacities.len(), 0.);
+        if rain > 0. {
+            let mut green = HashSet::new();
+            if !pipes.is_empty() {
+                for i in self.occupied() {
+                    let kind = self.cells[i].kind;
+                    let radius = match kind.id() {
+                        "centralpark" => 8,
+                        "grandPark" => 12,
+                        _ if kind == Park => 4,
+                        _ => continue,
+                    };
+                    green.extend(around(i, n, 1, radius));
+                }
+            }
+            for i in self.occupied() {
+                let c = self.cells[i];
+                let k = c.kind;
+                let road = k.is_road();
+                if pump(i) || k.zone().is_some() && c.level == 0 {
+                    continue;
+                }
+                let a = out.district(i, if road { 1 } else { 2 });
+                out.allocation.insert(i, a);
+                let Some((d, _)) = a else {
+                    continue;
+                };
+                let base = match k {
+                    _ if road => 0.06,
+                    Home => 0.38,
+                    Shop | Office => 0.52,
+                    Factory | Power | Tower => 0.68,
+                    Park => 0.10,
+                    _ => match k.entry().map(|e| e.class) {
+                        Some(Class::Housing) => 0.38,
+                        Some(Class::Commerce | Class::Office) => 0.52,
+                        Some(Class::Power | Class::Water | Class::Industry) => 0.68,
+                        Some(Class::Park) => 0.10,
+                        Some(Class::Food) => 0.16,
+                        _ => 0.30,
+                    },
+                };
+                let area = k.size().clamp(1, 3).pow(2);
+                let relief = if !green.contains(&i) {
+                    1.
+                } else if road {
+                    0.78
+                } else {
+                    0.72
+                };
+                out.load[d] += base * (1. + (area - 1) as f64 * 0.22) * relief * out.factor;
+            }
+        }
+        for (load, cap) in out.load.iter_mut().zip(capacities) {
+            *load = if cap > 0. { *load / cap } else { f64::INFINITY };
+        }
+        out
+    }
+}
+
 struct HomeMood {
     i: usize,
     h: f64,
@@ -374,7 +590,7 @@ pub(super) struct Moods<'a> {
     pop: i32,
     season: usize,
     sewage: bool,
-    drainage: bool,
+    drainage: Drainage,
     nearby: HashMap<usize, Surroundings>,
     sanitation: Sanitation,
     grief: HashSet<usize>,
@@ -391,15 +607,12 @@ impl<'a> Moods<'a> {
             .map(|i| (i, Surroundings::default()))
             .collect();
         let mut sewage = false;
-        let mut drainage = false;
+        let drainage = t.runoff();
         if !nearby.is_empty() {
             for i in t.occupied() {
                 let k = t.cells[i].kind;
                 if k.id() == "sewage" {
                     sewage = true;
-                }
-                if k.id() == "pumpStation" {
-                    drainage = true;
                 }
                 if k == Park || matches!(k, Project(_)) {
                     stamp(t, &mut nearby, i, k);
@@ -431,7 +644,7 @@ impl<'a> Moods<'a> {
         let (density, wealth) = t.market.plots.get(&i).copied().unwrap_or((3, 1));
         let sensitivity = [0.5, 1., 2.][wealth as usize];
         let road = market::road_class(t, i, 1) as usize;
-        let mut h = 0.62 + [0., 0.05, 0.02, 0., -0.05, -0.12][road];
+        let mut h = 0.62 + t.event_happy() + [0., 0.05, 0.02, 0., -0.05, -0.12][road];
         h += match env.parks {
             0 => 0.,
             1 => 0.16,
@@ -485,16 +698,7 @@ impl<'a> Moods<'a> {
         h -= f64::from(crime) * 0.05 * sensitivity;
         let commute = t.commute.get(&i).copied().unwrap_or(0.);
         h -= commute;
-        // L91148/54. A town with no drainage at all has a known
-        // no-drain result. Network pressure needs a local drainage field.
-        if t.disasters
-            && matches!(t.weather, 1 | 2)
-            && (!self.drainage || !around(i, t.n, 1, 2).any(|j| t.has(j, "wpipe")))
-        {
-            let factor = if t.weather == 2 { 1.8 } else { 1.0 }
-                * (1. + (f64::from(t.recovery.rain.saturating_sub(2)) * 0.08).min(0.55));
-            h -= (0.025 * factor + 0.018).min(0.065);
-        }
+        h -= self.drainage.penalty(i);
         // L90508. Only the disconnected/D and fully served cases
         // are represented by the current binary utility input.
         if !v.served {
@@ -517,7 +721,7 @@ impl<'a> Moods<'a> {
         if !v.powered {
             h -= 0.30;
         }
-        h -= match t.weather {
+        h -= match t.weather_code() {
             1 => 0.02,
             2 => 0.05,
             _ => 0.,
@@ -545,7 +749,8 @@ impl<'a> Moods<'a> {
             - 0.07 * transit
             - relief)
             .clamp(0.34, 2.25)
-            * t.market.housing_adjustment();
+            * t.market.housing_adjustment_at(i);
+        let cost = cost.clamp(0.34, 2.45);
         let pay = market::resident_pay(t.market.purchase, k);
         h += t.market.night_mood;
         let base = ((0.92 - pay / cost) * 0.065).clamp(0., 0.065);
@@ -732,6 +937,48 @@ mod tests {
 
     fn near(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-10, "{a} vs {b}");
+    }
+
+    #[test]
+    fn t454_first_rain_saturation_and_storm_penalties_use_the_morning_sky() {
+        let (mut t, i) = block();
+        let mood = |t: &Town| {
+            let mut m = Moods::new(t, 8, 0, 0);
+            m.add(i, connected());
+            m.before_meals()
+        };
+        t.disasters = true;
+        t.weather = 1;
+        near(mood(&t), 0.62 - 0.043 - 0.02);
+        t.recovery.rain = 3;
+        near(mood(&t), 0.62 - 0.045 - 0.02);
+        t.weather = 3;
+        near(mood(&t), 0.62 - 0.065 - 0.05);
+        t.disasters = false;
+        near(mood(&t), 0.62 - 0.05);
+    }
+
+    #[test]
+    fn t454_pump_needs_a_connected_outlet_to_prevent_urban_flooding() {
+        let (mut t, i) = block();
+        t.weather = 1;
+        t.disasters = true;
+        let bare = t.runoff();
+        near(bare.severity(i), 0.75);
+        near(bare.clear_chance(i, true), 0.08);
+        near(bare.clear_chance(i, false), 0.15);
+        add_site(&mut t, i + 3, project("pumpStation"));
+        t.overlays
+            .insert(i + 2, vec![catalog::find("wpipe").unwrap()]);
+        let dead = t.runoff();
+        near(dead.severity(i), 0.75);
+        near(dead.penalty(i), 0.043);
+        t.cells[i + 2 + t.n].kind = Water;
+        let online = t.runoff();
+        near(online.severity(i), 0.);
+        near(online.penalty(i), 0.);
+        near(online.clear_chance(i, true), 0.62);
+        near(online.clear_chance(i, false), 0.28);
     }
 
     #[test]

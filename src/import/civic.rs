@@ -171,6 +171,13 @@ fn plan(key: u8, old: i32, target: i32, day: u32, row: Option<&Program>) -> Opti
     } else {
         max
     };
+    // T793 L107031/34 stores raw work in addition to capped progress.
+    // A completed programme can overshoot by at most one daily increment.
+    let completed_work = row
+        .filter(|_| live > 0)
+        .and_then(|p| p.work)
+        .map(|days| (days * 1000.).round() as u32)
+        .filter(|v| (max * 999 / 1000..=max + 1000).contains(v));
     let next = row
         .and_then(|p| p.next_review)
         .filter(|&n| live > 0 && n >= live && n <= day + 10000)
@@ -192,7 +199,7 @@ fn plan(key: u8, old: i32, target: i32, day: u32, row: Option<&Program>) -> Opti
     };
     Some(
         json!({"old":old,"target":target,"work":work,"started":started,"live":live,"next":next,
-        "reviews":reviews,"baseline":0,"delta":0,"verdict":verdict,"confidence":confidence,
+        "completed_work":completed_work,"reviews":reviews,"baseline":0,"delta":0,"verdict":verdict,"confidence":confidence,
         "shock":row.is_some_and(|p|p.shocks.unwrap_or(0)>0),"retained":live>0&&next==0}),
     )
 }
@@ -239,9 +246,15 @@ pub(super) fn restore(src: &Lab, s: &mut State) -> Result<(), String> {
             if !(1..=day).contains(&p.created) {
                 continue;
             }
-            if key < 29 && p.kind == "policy" {
+            // T793 L107016/31. Approval starts implementation, not
+            // cooldown. Activation is the fallback for cities without aiv470.
+            if key < 29
+                && p.kind == "policy"
+                && p.status != "implementing"
+                && let Some(d) = p.activated.filter(|d| (p.created..=day).contains(d))
+            {
                 let c = changed.entry(key).or_insert(0u32);
-                *c = (*c).max(p.created);
+                *c = (*c).max(d);
             }
             if !matches!(
                 p.status.as_str(),
@@ -290,6 +303,18 @@ pub(super) fn restore(src: &Lab, s: &mut State) -> Result<(), String> {
                 .collect();
             history.reverse();
             data["history"] = json!(history);
+        }
+    }
+    // L91578/86, L105885, L106121. The recorded last change also
+    // covers reversals, absent programmes and earlier effective settings.
+    if let Some(last) = src.aiv470.as_ref().and_then(|m| m.pl.as_ref()) {
+        for (id, &value) in &last.0 {
+            let Some(key) = policy_index(id).filter(|&k| k < 29) else {
+                continue;
+            };
+            if let Some(d) = u32::try_from(value).ok().filter(|d| (1..=day).contains(d)) {
+                changed.insert(key, d);
+            }
         }
     }
     data["plans"] = json!(plans);

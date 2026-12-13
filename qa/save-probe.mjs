@@ -1,6 +1,6 @@
 // Run against the verified T793 checkout. A disposable browser profile
-// owns slot 3. Keep only its original D7 payload in the ignored reference
-// directory for the Rust test. Never print the raw localStorage value.
+// owns slot 3. Retain one raw D7 payload and a compact D7–60 trace in
+// the ignored reference directory. Never print the localStorage value.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -8,10 +8,12 @@ import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from
 import { resolve } from 'node:path';
 
 const output = resolve('target/reference/lab-t793-seed777-day7.json');
+const traceOutput = resolve('target/reference/lab-t793-seed777-closes.json');
 assert(readFileSync('.gitignore', 'utf8').split(/\r?\n/).includes('/target/'));
 assert.equal(realpathSync('target/reference'), resolve(realpathSync('.'), 'target/reference'));
-if (existsSync(output)) {
-  const old = lstatSync(output);
+for (const path of [output, traceOutput]) {
+  if (!existsSync(path)) continue;
+  const old = lstatSync(path);
   assert(old.isFile() && old.nlink === 1);
 }
 const base = resolve(process.argv[2] || 'target/reference/lab-bCzJ63');
@@ -42,6 +44,9 @@ function probe() {
     return {
       v: data.v, z: data.z, n: data.n, day: data.day, money: data.money,
       bus: data.bus_rt?.[1], policy: [p?.status, p?.created, p?.work, data.pol?.insurance],
+      lastChange: GV.t470a().policy.last.insurance ?? 0,
+      activated: p?.activated, review: p?.reviewIndex, next: p?.nextReview,
+      verdict: p?.verdict, required: p?.implementationDays,
       ledger: data.p504?.ledger.length, first: data.hi?.d0, days: data.hi?.m.length,
       history: ['m','p','n','h'].map(k => data.hi?.[k].at(-1)),
       occupancy: data.h488, cycle: data.c490?.s
@@ -52,13 +57,19 @@ function probe() {
   GV.load();
   GV.setSpeed(0);
   const b = check();
-  GV.step(1);
-  return [a, b, check(), raw];
+  // Load only once. Saving a snapshot does not round the cash in memory.
+  const trace = [b];
+  for (let day = 8; day <= 60; ++day) {
+    GV.step(1);
+    trace.push(check());
+  }
+  return [a, trace, raw];
 }
 const run = await withGame({port: 8312, fresh: true}, async ({cdp}) =>
   cdp.evalJs('(' + probe.toString() + ')()'));
 assert(run.ok, run.fails.join(' / '));
-const [a,b,c,raw] = run.result;
+const [a,trace,raw] = run.result;
+const [b,c] = trace;
 console.log(JSON.stringify({saved:a,reloaded:b,continued:c}));
 assert.equal(a.v, 1);
 assert.equal(a.z, 1);
@@ -82,6 +93,29 @@ assert.deepEqual(c.bus, a.bus);
 assert.deepEqual(c.history, [2597,0,-1.4,0.6]);
 assert.deepEqual(c.policy, ['implementing',5,2.427,false]);
 
-// Capture before GV.load, publish only after both JS snapshots pass.
+assert.equal(trace.length, 54);
+for (const [index, row] of trace.entries()) {
+  assert.equal(row.day, 7 + index);
+  assert.equal(row.first, 2);
+  assert.equal(row.days, row.day - 1);
+  assert.equal(row.history[0], row.money);
+  assert.deepEqual(row.bus, a.bus);
+  assert.equal(row.required, 10);
+  assert.equal(row.lastChange, row.activated);
+  assert.equal(row.policy[1], 5);
+  assert(Number.isFinite(row.policy[2]));
+  if (row.day % 10 === 0 || row.activated === row.day || row.day === row.activated + 30) {
+    console.log(JSON.stringify(row));
+  }
+}
+assert.equal(trace[18 - 7].activated, 18);
+assert.equal(trace[18 - 7].policy[3], true);
+assert.equal(trace[48 - 7].verdict, 'indeterminate');
+assert(trace.at(-1).review >= 1);
+
+// Capture before GV.load, publish only after all JS snapshots pass.
 writeFileSync(output, raw, { encoding: 'utf8', mode: 0o600, flag: existsSync(output) ? 'w' : 'wx' });
+writeFileSync(traceOutput, JSON.stringify(trace), {
+  encoding: 'utf8', mode: 0o600, flag: existsSync(traceOutput) ? 'w' : 'wx'
+});
 console.log('Local D7 fixture SHA-256 ' + createHash('sha256').update(raw).digest('hex'));

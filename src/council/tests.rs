@@ -383,6 +383,23 @@ fn migrate_pre_review_saves_and_reject_impossible_policy_states() {
 }
 
 #[test]
+fn t504_surface_water_does_not_imply_an_insurance_shock() {
+    let mut t = Town::blank();
+    let s = t.stats();
+    let mut c = Council::default();
+    c.commission_plan(13, 0, &mut t, &s);
+    c.commission_plan(21, 0, &mut t, &s);
+    t.hazard_days[1] = 1;
+    t.recovery.flood.insert(12);
+    t.recovery.urban_flood.insert(12);
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(!c.plans[&13].shock && !c.plans[&21].shock);
+    t.recovery.rain = 3;
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(!c.plans[&13].shock && c.plans[&21].shock);
+}
+
+#[test]
 fn shock_gates_distinguish_earthquakes_from_meteor_damage() {
     let mut t = Town::blank();
     let s = t.stats();

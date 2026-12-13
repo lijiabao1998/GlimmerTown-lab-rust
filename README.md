@@ -6,7 +6,7 @@
 
 此分支以 [GlimmerTown-lab v14.79（T793）](https://github.com/lijiabao1998/GlimmerTown-lab/commit/e817114c31e9b979f016041bb7d8f77a619430ef) 為基準，從 Rust 0.1 的河畔示範鎮擴充為原生桌面版。遊戲以 Rust 執行模擬、輸入、等距繪製和音訊，Bevy 負責視窗、事件和 GPU 呈現。啟動遊戲不需要瀏覽器或原版資料。
 
-**目前仍有差異。** 地形有固定種子回歸測試，建築、圖示和聲音重新製作。已核對兩個種子首月的[每日十項統計](docs/alignment/market.csv)、[候選判定與稅收](docs/alignment/decisions.csv)、[旅次起訖與運具](docs/alignment/od.csv)及[同址聘用和住戶資料](docs/alignment/payroll.csv)。另以兩個獨立開局核對[共 42 筆逐日紀錄的十六欄](docs/alignment/district.csv)、[建設、金融、住戶與旅次](docs/alignment/district-decisions.csv)，將原版第 7 天的存檔直接匯入 Rust，核對第 8 天的續玩結果。四個情境之外的供應鏈、住房、個人旅次、政策組合及災後復建仍有近似計算。網頁存檔只遷移可識別的子集。直式介面可在 Windows 窄視窗操作，尚未發行 Android 或 iOS 應用程式。詳見[本輪差距、逐日回放及前後畫面](docs/parity.md)、[功能驗收表](docs/results.md)、[測試及實拍對照](docs/verification.md)與[原版行為基準](docs/source-matrix.md)。
+**目前仍有差異。** 地形有固定種子回歸測試，建築、圖示和聲音重新製作。已核對兩個種子首月的[每日十項統計](docs/alignment/market.csv)、[候選判定與稅收](docs/alignment/decisions.csv)、[旅次起訖與運具](docs/alignment/od.csv)及[同址聘用和住戶資料](docs/alignment/payroll.csv)。另以兩個獨立開局核對[共 42 筆逐日紀錄的十六欄](docs/alignment/district.csv)、[建設、金融、住戶與旅次](docs/alignment/district-decisions.csv)，將原版第 7 天的存檔直接匯入 Rust，[逐日核對至第 60 天](docs/alignment/continuation.csv)。四城另有[第 1 至 91 天的逐欄比較](docs/alignment/quarter.csv)，5,824 / 5,824 欄相符。[6,853 次生長抽樣](docs/alignment/quarter-draws.csv)的地塊、抽樣值及開發結果相符，[企業與銀行明細](docs/alignment/quarter-finance.csv)仍有現金、生產力和金融風險差異。四個情境之外的供應鏈、住房、個人旅次、政策組合及災後復建仍有近似計算。網頁存檔只遷移可識別的子集。直式介面可在 Windows 窄視窗操作，尚未發行 Android 或 iOS 應用程式。詳見[本輪差距、逐日回放及前後畫面](docs/parity.md)、[功能驗收表](docs/results.md)、[測試及實拍對照](docs/verification.md)與[原版行為基準](docs/source-matrix.md)。
 
 ## 啟動
 

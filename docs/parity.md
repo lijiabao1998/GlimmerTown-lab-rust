@@ -1,10 +1,58 @@
 # v14.79 對照紀錄
 
-比較 [Lab T793](source-matrix.md)、[上一版 Rust](https://github.com/lijiabao1998/GlimmerTown-lab-rust/tree/e8bc554e49c44fa1fbaf7732fa24e4427594544a) 和目前分支。這裡的「吻合」只涵蓋指明的輸入、畫面尺寸、日期與數值精度。每一組仍有差異或待測條件，見 [67 項驗收](results.md)。
+比較 [Lab T793](source-matrix.md)、[上一版 Rust](https://github.com/lijiabao1998/GlimmerTown-lab-rust/tree/19688e499f4b831949316ee88555d3fda480a966) 和目前分支。這裡的「吻合」只涵蓋指明的輸入、畫面尺寸、日期與數值精度。每一組仍有差異或待測條件，見 [67 項驗收](results.md)。
 
-本輪新增兩座獨立測試城、九個雙線公車案例、四個救援情境、路口政策組合，以及一份由原版測試程序新建的存檔。四座城在指定條件下的候選地塊、抽樣、生長結果與稅額通過對照。十張圖仍有可見差異，手機尚無實機結果。
+四座城市各跑 90 次日結。含第 1 天開局，共 364 / 364 筆日紀錄的 16 欄全部吻合。分欄計算有 5,824 / 5,824 項吻合，詳查企業和銀行帳仍有差異。原版存檔另測 54 個日期，18 欄全部通過。十張畫面仍有目視差異，尚無手機實機結果。
 
-## 四座城市的數值對照
+## 四城季度回放
+
+[逐日差異](alignment/quarter.csv)保留原值、Rust 值和 Rust 減原值。金額採顯示整數，聘用和空缺至小數二位，比率及工資指數四位，旅次一位，分項稅額六位。[生長與亂數](alignment/quarter-draws.csv)另核對每一日每次候選的格號、實際抽樣值、開發與否，以及洗牌前、生長後、起火、延燒、火損、犯罪、生病、死亡判定前和日終的累積抽樣次數。四城合計 6,853 次候選全數通過，3,240 個階段末的累計抽樣差均為零。這些檢查無法證明兩版的機率門檻或整體數值一致。
+
+下表箭頭由 Lab 指向 Rust。最後一天人口和職缺兩邊相同。四案均在開局完成施工後讓城市自行發展，未追加救援或擴建。多城後期缺電，最後的零職缺不代表繁榮城市也已通過。
+
+| 種子 | 吻合欄數 | 整日吻合 | 候選數 | 首個分歧 | 第 91 天現金 | 最後一天人口 / 職缺 |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 777 | 1456 / 1456 | 91 / 91 | 1780 | 無 | 2472 → 2472 | 14 / 0 |
+| 22 | 1456 / 1456 | 91 / 91 | 2072 | 無 | 1241 → 1241 | 25 / 0 |
+| 41021 | 1456 / 1456 | 91 / 91 | 1411 | 無 | 2641 → 2641 | 159 / 0 |
+| 87263 | 1456 / 1456 | 91 / 91 | 1590 | 無 | 1223 → 1223 | 24 / 0 |
+
+### 逐步核對
+
+- **發電和事故**　22 在第 36 天電廠積水，日初可用電力 52.65，事故後 6.32，第 38 天隔離完成後 9.48。原版 L93061、L103632–33、L103652 會立即重算供電，當天勞動帳仍保留原先的 58 名勞動人口。重算稅基、電費及當天新開的兩戶和工廠後，第 36 天兩邊均為人口 30、職缺 5、現金 1734。87263 在第 39 天和 777 在第 91 天也出現供電驟減。
+- **健康與治安**　T71 在犯罪第 15 天才開始每日抽取廢棄機率。保留破案後的獨立廢棄欄位。T487 用前一晚治安分數，修正 87263 第 52 天商店 2926 的判定。種子 22 的住宅 2910 在第 53 天有喪事，第 57 天又生病。L92644–45 在第 63 天將兩個狀態一起清除。原來第 58 天多抽一次，允許兩者同時存在後第 63 天少抽一次，補齊到期規則後全期順序一致。
+- **市況與活動**　T512 依前次掃描的地塊增建空間修正租金。T489 把停電企業的潛在職位納入分母，沿用零職位的招工上限。41021 的工廠 2474 在第 35 天由 5 修正為 4。T299 重建 61 組活動的日期、收入、食物和幸福規則。777 第 37 天有 24 戶各加 0.05，另一戶仍在下限，全市均值因此增加 0.048。這三天 75 筆住戶心情均吻合。
+- **聘用與金融**　開業新地塊先計入分區職缺，T507 讀取第 1 次調查後的資料。依 L107677、107798 將上一期供應商知識、移居戶就業互補和跨區網路帶入下一期。初測 41021 第 7 天商店 2470 的生產力是 0.9968，原版為 0.9970。第 28 天三家公司各少一分現金，金融風險因此從原版 0.1610 變為 0.1611。修正後三筆餘額、風險和第 29 天商業稅均吻合，第 42 天的 2471、2544、2759 號商店也都由 3 個職位修正為 4 個。87263 第 37 天 2929 號商店的聘用修正到 2.04。777 第 48 天 2846 號店恢復供電，當天先套用分區係數，聘用回到 0.90。
+- **購物與復電**　種子 22 在第 36 天的電力供應率跌至 0.0845。T490 按最終調度確認連續三日的緊急狀態，第 39 天的消費倍率變為 0.955。依 L107910–24 重新統計可營業企業和有人居住的區塊，保留日初已公布的勞動數據。停電商店仍有最低購物容量。T491 按旅次由大到小累加，先還原每筆的千分位，再統計全市旅次。第 38、39 天的 0.716、0.332、0.328、0.274 合計顯示 1.7，第 40 天的 0.730、0.344、0.316、0.260 合計顯示 1.6。兩種取整情境都在自動測試內。
+- **稅與地價**　777 第 51 天原本先把兩戶新屋稅額做小計，現在依 L93607 接在原有 22 戶後逐筆相加，住宅稅至六位為 10.104187。住戶調查也依 L110112 計入前一次的增建空間，兩個區塊第 50 天成本為 1.034、0.982，房貸負擔 0.0294。41021 第 77 天 2690 號工廠燒毀，2464 號地塊出現犯罪。依 L92606–10、93431 和 93453 即時更新空污，翌晨地價只重估犯罪範圍。區外 2541 號住宅第 78 天地價為 18，第 79 天為 36。原生存檔保留局部更新時使用的舊估值。
+- **同日利率**　T510 讓住戶與企業都使用當天 T490 收盤利率。41021 第 34 天進入放緩，年利率由 0.035 降至 0.033，第 41 天進入衰退再降至 0.024。原本企業落後一天，造成第 47 天銀行風險 0.1756 和原版 0.1757 不同。修正後第 48 天商業稅由 4.329535 回到 4.329533。
+- **沒有在職者的企業區**　87263 第 23 天，區塊 60005 保有兩家企業，沒有有效職位。依 L107519、107536，街區連結和工作能力仍有基礎值，群聚指數為 0.0947，外溢項為 0.0587。先讀有住戶的調查結果，再補沒有調查值的街區。依 L107664、107922，停電會強制重估 T507，T508 的七天供應商週期仍依上次供應商評估日起算。修正這兩項後，企業生產力吻合筆數從 4,699 增至 8,758，企業現金從 10,459 增至 10,519，系統風險從 332 增至 345。下表列出最後一次完整回放。
+- **對照範圍**　季度探針第一次跑到第 91 天時有 2,899 / 5,824 欄吻合。擴充觀測後再次從原版執行，季度結果檔 SHA-256 不變。Rust 會先把所有差異寫入 CSV，再檢查全部日期。第 1 到 31 天的舊測試另有地塊與旅次明細，詳見下方。
+
+### 企業與家庭財務
+
+[每日分區和企業帳目](alignment/quarter-finance.csv)用次日開局資料核對前一晚結算。兩端共同可讀的是第 2 到 90 天，每城 89 筆。銀行系統風險取四位小數。現金、負債、存款和聘用依原版發布值比較，金額至分。每一筆企業觀測代表一間公司的一日帳，並非不同的公司。原版的企業帳合計 10,572 筆，隔日仍能按地塊讀出的有 10,530 筆。失去地塊對應的 42 筆未列為吻合。
+
+| 種子 | 系統風險 | 企業現金 | 企業生產力 | 分區家庭存款 | 風險首差 | 現金首差 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 777 | 89 / 89 | 3246 / 3248 | 3023 / 3168 | 160 / 160 | 無 | 89 |
+| 22 | 86 / 89 | 2642 / 2643 | 2261 / 2576 | 172 / 172 | 59 | 90 |
+| 41021 | 89 / 89 | 1676 / 1682 | 1410 / 1644 | 178 / 178 | 無 | 57 |
+| 87263 | 81 / 89 | 2955 / 2957 | 2064 / 2861 | 223 / 223 | 60 | 86 |
+| 合計 | 345 / 356 | 10,519 / 10,530 | 8,758 / 10,249 | 733 / 733 | | |
+
+[財務差異逐筆紀錄](alignment/quarter-differences.csv)列出兩側的數字及差值，銀行風險是全市指標，地塊欄留白。系統風險有 11 筆不同，最大差距 0.0008。現金有 11 筆各差 0.01。生產力有 1,491 筆不同，最大差距 0.0003。生產力首差出現在種子 87263 第 35 天的地塊 2925，Lab 為 0.9871，Rust 為 0.9870。第 86 天同一地塊的企業現金分別為 52.17 與 52.16。這兩個讀值尚不足以判定因果。
+
+同址的 10,530 筆聘用和負債各自全部相符。分區存款是家戶合計，不能推論每位居民的個人資產相同。企業生產力只比對原版已有創新報告的地塊。晚期停電區、企業進出、特殊產業和供應鏈衝擊的回饋仍未完整重現。T502 目前按整個路網沿用上次步行成本，原版按起點快取。一般車和公車的逐車資料尚未接到道路繪圖。
+
+## 跨版與原生續玩
+
+[跨版逐日紀錄](alignment/continuation.csv)由隔離的原版測試城產生。種子 777 載入第 7 天存檔後兩端各結算 53 天，含起點 54 筆，每筆 18 欄，共 972 項相符。工時欄用千分之一工作日，第 18 天保險生效時實際為 10.517。原先第 48 天的覆核在 Rust 為部分達標，追查後修正了兩件事。重建水塔等建物後，讀檔需重新抽取天氣間隔。T504 的保險覆核讀取獨立災害紀錄，地格積水本身未寫入該紀錄。修正後兩邊都回報資料不足，下次覆核為第 108 天。第 60 天兩邊餘額 1770。這座城沒有居民，不能用來證明個人歷史完整遷移。
+
+另一個測試在四座有人口的城市各於第 31、37、61、74 天以原生 v2 寫入獨立檔案，重建遊戲並從磁碟讀回。與不中斷的 Rust 對照組比較到第 91 天，5,824 個欄位在上述精度下相符。這項測試用於發現存讀檔造成的變化，獨立於原版差異計數。
+
+
+## 前 21 至 31 天的細項對照
 
 | 種子 | 施工次數 | 比較日期 | 統計欄位 | 候選門檻相符 | 同址聘用相符 | 逐戶幸福相符 | 起訖旅次相符 |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -90,7 +138,7 @@
 - [起訖配對表](alignment/od.csv) 以種子、日、目的、起點和終點核對每筆 8×8 街區配對，表中按日與目的彙總。上班 237 組、購物 151 組。388 組的起訖、配對旅次和分項運具都在一位小數下吻合。逐筆核對步行、自行車、汽車、大眾運輸和未能分派的旅次。兩城都沒有公共交通和自行車服務，也無教育、服務及休閒目的地，零值不作為這些玩法的驗證。
 - 運具分配原本只有 196 組吻合。L103108、103282、103339 讀上次道路組件調查的負荷。兩座測試城沒有開交通調查，原版逐筆記錄的道路負荷都是零。Rust 先前把全市車流直接當作負荷。現在開啟交通營運時按連通道路的總流量和容量更新調查，和每日通勤壅堵分開處理。22 第 19 天的商店 2987 在出發後燒毀，分配購物時仍有最低吸引力。777 第 27、28 天的 4.450 趟以千分位分派後再轉為一位小數。
 - T491 在種子 22 第 3 天核對上班旅次 1.9（步行 1.2、汽車 0.7）、兩個街區的工作機會 16 和 24 及通勤扣分 0.1596。第 4 天商店開始吸引購物旅次。第 6 天商店 2983 的 4 個職缺因有效可達率 0.9 聘到 3.6 人。777 第 18、22 天燒毀的住宅仍參與當天早先派出的旅次。
-- 仍為近似的地方包括分級供水、垃圾分區的工廠人力分配、醫療床位、創新與貿易的地區資料、街區生活機會、移居信任度、夜間公共運量、金融干預及供應鏈衝擊。個人動畫最多抽樣 48 人，未對照所有個人路線、換乘座位與長期履歷。這四座標準新城沒有驗證大城、不同難度、全政策組合或第二個月。
+- 仍為近似的地方包括分級供水、垃圾分區的工廠人力分配、醫療床位、創新與貿易的地區資料、街區生活機會、移居信任度、夜間公共運量、金融干預及供應鏈衝擊。個人動畫最多抽樣 48 人，未對照所有個人路線、換乘座位與長期履歷。這四座標準新城沒有驗證大城、不同難度或所有政策組合。第 32 天後有全市統計和帳務對照，逐戶與逐趟比對仍限於上表日期。
 
 ## 復建、政策與續玩
 
@@ -110,38 +158,54 @@
 
 前八組在 5162026 展示城以相同鏡頭和光照相位比對，後兩組是各自產生的 777 新城。展示城中 924 個住商工單格重新劃為 341 個顯示街廓，主格、寬高、等級與樣式編號全部通過逐筆核對。原始位置和建物變體來自測試城，分組由 Rust 計算。展示城沒有日結和行人回放。詳細座標、倍率及兩種視窗的操作畫面見[實拍紀錄](verification.md)。
 
-點選每個誤差值可查看該次 Rust 畫面。數值為該圖對 Lab 實拍的 RGB 平均絕對誤差，0 表示所有 RGB 像素吻合。右欄是同時查看兩版畫面的觀察。相對 e8bc554，展示城八組誤差均下降，新城兩組持平。十組都還沒有達到逐像素相同。
+點選每個誤差值可查看該次 Rust 畫面。數值為該圖對 Lab 實拍的 RGB 平均絕對誤差，0 表示所有 RGB 像素吻合。右欄是同時查看兩版畫面的觀察。相對 19688e4，九組誤差下降，全景正午持平。十組都還沒有達到逐像素相同。
 
 | 場景 | 上一版 | 本輪 | 目視結果與仍可見的差異 |
 | --- | ---: | ---: | --- |
-| 都心正午 | [31.19](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/mid_day.png) | [31.09](alignment/mid_day.png) | 拱頂車站、三座吊臂與河灣位置清晰。原版商辦有較多退台，岸邊草色、堤線和小船仍不同。 |
-| 都心深夜 | [20.03](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/mid_night.png) | [19.62](alignment/mid_night.png) | 街燈位置改由格座標決定。站前與辦公商圈的窗光密度、色調和立面明暗仍不同。 |
-| 港區正午 | [39.20](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/near_day.png) | [39.06](alignment/near_day.png) | 港區補上吊索、駕駛艙及不同色貨櫃。吊臂方向、黃色搬運設備、貨櫃堆疊和鐵軌高度仍有差異。 |
-| 港區深夜 | [23.52](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/near_night.png) | [22.87](alignment/near_night.png) | 碼頭東側路燈較接近原版。招牌更規整，站廳的窗光較暗，水面偏藍。 |
-| 住宅正午 | [41.44](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/home_day.png) | [40.65](alignment/home_day.png) | 補山牆、屋脊、簷影與牆面層次。部分紅屋頂偏窄，樓面重複較多，庭院和住戶狀態圖示仍有缺漏。這組誤差最大。 |
-| 住宅日落 | [24.60](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/home_dusk.png) | [24.02](alignment/home_dusk.png) | 路燈按位置呈現不同色溫。傍晚的窗光、道路和建物交界仍有差異。 |
-| 住宅深夜 | [25.14](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/home_night.png) | [24.04](alignment/home_night.png) | 中央路口及左下角的燈暈位置接近。右方塔樓窗格較均勻，低樓偏暗，原版號誌更醒目。 |
-| 全景正午 | [8.16](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/far_day.png) | [8.06](alignment/far_day.png) | 縮至 0.45 倍時，街廓輪廓與海岸保留。樹冠顏色、道路和水面波紋仍有差異。 |
-| 桌面新城 | [18.58](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/desktop-new.png) | [18.58](alignment/desktop-new.png) | 本輪未改這個開局。水域、沙地和林地分布吻合，樹冠、字體、圖示、自動命名和工具列仍有區別。 |
-| 直式新城 | [13.12](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/phone-new.png) | [13.12](alignment/phone-new.png) | 本輪未改這個開局。底列有建造、檢視、拆除、撤銷和旋轉入口。原版有建築樣式切換，底列項目、按鈕尺寸及小地圖下方的留白仍有差別。 |
+| 都心正午 | [31.09](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/mid_day.png) | [30.60](alignment/mid_day.png) | 港區吊臂、貨櫃、鐵路與玻璃車站更清楚。辦公塔樓的退台、岸邊植被仍不同。 |
+| 都心深夜 | [19.62](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/mid_night.png) | [17.01](alignment/mid_night.png) | 水色加深，浮標有局部光暈。窗戶燈光的疏密、霓虹招牌與樹冠輪廓仍不同。 |
+| 港區正午 | [39.06](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/near_day.png) | [38.32](alignment/near_day.png) | 紅色吊臂、黃色門架和貨車較易辨認。貨櫃堆疊、鋼架角度、鐵道邊線及工廠外牆仍有差異。 |
+| 港區深夜 | [22.87](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/near_night.png) | [21.01](alignment/near_night.png) | 路燈和水面分開著色。碼頭背光、倉庫窗戶及站前照明的分布仍不同。 |
+| 住宅正午 | [40.65](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/home_day.png) | [38.76](alignment/home_day.png) | 連棟住宅補了階梯狀紅瓦、山牆、庭院和煙囪。窗格、圍籬、屋簷厚度和樓高仍不同，這組誤差最大。 |
+| 住宅日落 | [24.02](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/home_dusk.png) | [23.14](alignment/home_dusk.png) | 晚霞下紅瓦分面可見。高樓窗色與屋頂邊緣的反光仍不同。 |
+| 住宅深夜 | [24.04](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/home_night.png) | [22.78](alignment/home_night.png) | 遮擋測試抑制路燈穿透屋面。住宅窗光位置及道路小型標誌仍有差異。 |
+| 全景正午 | [8.06](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/far_day.png) | [8.06](alignment/far_day.png) | 地圖輪廓保留原先縮放，未使用近景水面效果。細小建築與樹叢仍有差異。 |
+| 桌面新城 | [18.58](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/desktop-new.png) | [15.32](alignment/desktop-new.png) | 上方指標、工具圖示與提示位置調整。下方目錄仍用翻頁，字型、城名和按鈕順序不同。 |
+| 直式新城 | [13.12](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/phone-new.png) | [12.95](alignment/phone-new.png) | 工具區和縮圖在直式視窗內可見。底部手勢、快捷鍵排列、縮圖標記及原生觸控仍須區分。 |
 
 ### 住宅正午
 
-| [前版 Rust](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/home_day.png) | [本輪 Rust](alignment/home_day.png) |
+| [前版 Rust](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/home_day.png) | [本輪 Rust](alignment/home_day.png) |
 | --- | --- |
-| ![前版住宅](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/home_day.png) | ![本輪住宅](alignment/home_day.png) |
+| ![前版住宅](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/home_day.png) | ![本輪住宅](alignment/home_day.png) |
 
 ### 住宅深夜
 
-| [前版 Rust](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/home_night.png) | [本輪 Rust](alignment/home_night.png) |
+| [前版 Rust](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/home_night.png) | [本輪 Rust](alignment/home_night.png) |
 | --- | --- |
-| ![前版住宅深夜](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/e8bc554e49c44fa1fbaf7732fa24e4427594544a/docs/alignment/home_night.png) | ![本輪住宅深夜](alignment/home_night.png) |
+| ![前版住宅深夜](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/home_night.png) | ![本輪住宅深夜](alignment/home_night.png) |
+
+### 港區與介面
+
+| 上版 Rust | 本輪 Rust |
+| --- | --- |
+| ![上版港區](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/near_day.png) | ![本輪港區](alignment/near_day.png) |
+| ![上版都心深夜](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/mid_night.png) | ![本輪都心深夜](alignment/mid_night.png) |
+| ![上版新城](https://github.com/lijiabao1998/GlimmerTown-lab-rust/blob/19688e499f4b831949316ee88555d3fda480a966/docs/alignment/desktop-new.png) | ![本輪新城](alignment/desktop-new.png) |
+
+夜景另取三個固定矩形，左上角為原點，單位為像素。下表是區域內各通道的平均值，補充全圖誤差與目視結果。水面仍能看見色帶，住宅的窗光沒有逐格吻合。
+
+| 場景 | 左上角與大小 | Lab RGB | 本輪 RGB |
+| --- | --- | --- | --- |
+| 都心深夜河面 | 248,410 · 64×42 | 14.6, 31.7, 85.3 | 13.6, 30.4, 83.4 |
+| 港區深夜河面 | 128,546 · 80×60 | 14.8, 32.2, 86.3 | 13.6, 30.5, 83.9 |
+| 住宅深夜屋頂 | 411,526 · 20×20 | 53.2, 34.7, 39.8 | 56.8, 38.7, 47.1 |
 
 ## 音訊與設備
 
 [16 段音訊量測](alignment/audio.csv) 使用 24 kHz PCM，列出每段的開始、長度、幀數、峰值、均方根和符號變化次數。靜音段全零，其餘 15 段非零，最高峰值 0.156438。早期版本另試聽了六個事件短音，按鈕、施工雙音、錯誤低音、慶祝上行音、成長提示及雷聲均能區分。雷聲尾段比按鈕音長。季節樂句、夜間節奏、路面、人群、工業、自然與雨天環境音有程式及波形驗證，未逐段和原版做聽感比對。音色與旋律均由本版獨立合成。
 
-本輪 CPAL 預設輸出收到 25632 幀靜音，偏好在三次重新啟動後依序切換 1 → 2 → 0 → 1。未改系統音量、未錄取麥克風或其他程式。無實體喇叭回錄、耳機熱拔插或手機觸控證據。390×844 使用 Windows 直式窄視窗，沒有驗證 Android 或 iOS。
+本輪 CPAL 預設輸出收到 26112 幀靜音，偏好在三次重新啟動後依序切換 1 → 2 → 0 → 1。未改系統音量、未錄取麥克風或其他程式。無實體喇叭回錄、耳機熱拔插或手機觸控證據。390×844 使用 Windows 直式窄視窗，沒有驗證 Android 或 iOS。
 
 ### 素材與真機驗收條件
 
@@ -163,6 +227,11 @@ node qa/market-compare.mjs
 node qa/stage-compare.mjs
 GLIMMER_H02_STAGES=1 cargo test --locked regression::district::compare_districts -- --ignored --nocapture --test-threads=1 > target/district-test.log 2>&1
 node qa/district-compare.mjs
+node qa/district-probe.mjs "$lab" --quarter
+GLIMMER_H02_STAGES=1 cargo test --locked quarter_lab -- --ignored --nocapture --test-threads=1 > target/quarter-test.log 2>&1
+node qa/quarter-compare.mjs
+cargo test --locked quarter_v2_continue
+cargo test --locked lab_t793_continuation_through_day60 -- --ignored --nocapture --test-threads=1
 cargo test --locked lab_t793_raw_d7_to_d8 -- --ignored --nocapture --test-threads=1
 cargo run --locked -- --gallery
 cargo run --locked -- --smoke
@@ -172,7 +241,7 @@ cargo run --locked -- --audio-check
 node qa/compare.mjs
 ```
 
-- PowerShell 將迴圈改成 `foreach ($p in "district","transfer","policy","rescue","save") { node "qa/$p-probe.mjs" $lab }`，先設 `$lab="target/reference/lab-XXXXXX"`。兩條含環境變數的命令都從 `cargo` 開始，執行前設 `$env:GLIMMER_H02_STAGES="1"`，兩條都跑完再設 `$env:GLIMMER_H02_STAGES=$null`。
+- PowerShell 將迴圈改成 `foreach ($p in "district","transfer","policy","rescue","save") { node "qa/$p-probe.mjs" $lab }`，先設 `$lab="target/reference/lab-XXXXXX"`。三條含環境變數的命令都從 `cargo` 開始，執行前設 `$env:GLIMMER_H02_STAGES="1"`，三條都跑完再設 `$env:GLIMMER_H02_STAGES=$null`。
 - 用瀏覽器開啟本機 `target/compare.html` 並排檢視 Lab 與 Rust。原作畫面、測試城及程式尚未確認再散布授權，只保存在本機。上表公開的是兩次 Rust 輸出。
 - `target/aligned/market.csv` 來自原版數值與 Rust 日誌。若遇到錯誤種子、重複日期、缺列、首批建設不同、十欄任一差值非零，核對工具會停止。
 - `target/aligned/cues.wav` 可重聽六個提示，`target/aligned/sound-check.wav` 有全部 16 段。音訊、視窗驗收及原版擷取為獨立流程。

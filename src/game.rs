@@ -596,7 +596,7 @@ impl Game {
         self.state.history.truncate(40);
         self.refresh();
     }
-    fn replace(&mut self, mut state: State) {
+    pub(crate) fn replace(&mut self, mut state: State) {
         self.original = None;
         state.observatory.reset_stale(state.town.day);
         state.council.sync(&mut state.town);
@@ -798,6 +798,7 @@ impl Game {
                     self.state.life.take_district_scores(),
                     self.state.life.district_parking(),
                 );
+                self.state.life.apply_work_access(t);
             }
             // Initial network build and first day each consume one grace step.
             let steps = if t.day == 2 && t.mobility_grace == 14 {

@@ -10,7 +10,13 @@ pub struct Recovery {
     pub ruins: BTreeSet<usize>,
     pub craters: BTreeSet<usize>,
     pub flood: BTreeSet<usize>,
+    pub urban_flood: BTreeSet<usize>,
+    // Previous pollution assessment on lots outside a partial T315 refresh.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) assessed_pollution: BTreeMap<usize, u8>,
     pub crime: BTreeSet<usize>,
+    pub crime_days: BTreeMap<usize, u16>,
+    pub abandoned: BTreeSet<usize>,
     pub riots: BTreeSet<usize>,
     // Legacy JSON calls this "sick". These are T137 plague cases (event 6),
     // not the separate T38 individual illness/death flags.
@@ -232,6 +238,7 @@ impl Town {
         let valid = |&i: &usize| i < self.cells.len();
         let zone = |&i: &usize| valid(&i) && matches!(self.cells[i].kind, Home | Shop | Factory);
         r.last_repair.is_none_or(|day| day <= self.day)
+            && r.assessed_pollution.keys().all(valid)
             && r.repairs.len() <= 12
             && r.repairs.iter().all(|(&i, q)| {
                 valid(&i)
@@ -258,7 +265,12 @@ impl Town {
                 .all(|i| zone(i) && self.incidents.contains_key(i))
             && r.craters.iter().all(valid)
             && r.flood.iter().all(valid)
+            && r.urban_flood.is_subset(&r.flood)
             && r.crime.iter().all(zone)
+            && r.crime_days
+                .iter()
+                .all(|(i, &d)| d > 0 && r.crime.contains(i))
+            && r.abandoned.iter().all(zone)
             && r.riots.len() <= 10
             && r.sick.len() <= 10
             && r.riots
@@ -276,9 +288,15 @@ impl Town {
     pub(super) fn tax_suspended(&self, i: usize) -> bool {
         self.recovery.fires.contains_key(&i)
             || self.recovery.riots.contains(&i)
+            || self.recovery.abandoned.contains(&i)
             || self.recovery.sick.contains(&i)
             || self.ailments.contains(&i)
             || self.deaths.contains_key(&i)
+    }
+    pub(super) fn lost_generation_today(&self) -> bool {
+        self.recovery.repairs.iter().any(|(&i, q)| {
+            q.started == self.day && matches!(sector(self.cells[i].kind), Sector::Power)
+        })
     }
     pub fn availability(&self, i: usize) -> f32 {
         let root = self.anchor(i);
@@ -339,6 +357,8 @@ impl Town {
         r.fires.remove(&i);
         r.ruins.remove(&i);
         r.crime.remove(&i);
+        r.crime_days.remove(&i);
+        r.abandoned.remove(&i);
         r.riots.remove(&i);
         r.sick.remove(&i);
         r.repairs.remove(&i);
@@ -377,7 +397,14 @@ impl Town {
         } else if r.fires.contains_key(&i) {
             Some("火災，等待消防車".into())
         } else if r.flood.contains(&i) {
-            Some("河岸淹水".into())
+            Some(
+                if r.urban_flood.contains(&i) {
+                    "都市積水"
+                } else {
+                    "河岸淹水"
+                }
+                .into(),
+            )
         } else if r.sick.contains(&i) {
             Some("疫情，持續醫療照護".into())
         } else if let Some(days) = self.deaths.get(&i) {
@@ -591,11 +618,15 @@ impl Town {
         CrewRoads { component, sources }
     }
 
+    #[cfg(test)]
     pub(super) fn repair_step(&mut self) {
-        if self.recovery.repairs.is_empty() || self.recovery.last_repair == Some(self.day) {
+        self.repair_for_day(self.day);
+    }
+    pub(super) fn repair_for_day(&mut self, day: u32) {
+        if self.recovery.repairs.is_empty() || self.recovery.last_repair == Some(day) {
             return;
         }
-        self.recovery.last_repair = Some(self.day);
+        self.recovery.last_repair = Some(day);
         let mut half = 2usize;
         let mut portals = Vec::new();
         let mut bases = Vec::new();
@@ -635,7 +666,7 @@ impl Town {
         for i in order {
             let mut q = self.recovery.repairs[&i];
             let k = self.cells[i].kind;
-            if self.day <= q.started {
+            if day <= q.started {
                 continue;
             }
             match q.stage {
@@ -646,7 +677,7 @@ impl Town {
                     self.incidents.remove(&i);
                     self.note(&format!(
                         "設施恢復服務，耗時 {} 天，支出 ${}",
-                        self.day - q.started,
+                        day - q.started,
                         q.spent
                     ));
                     continue;
@@ -937,6 +968,7 @@ impl Town {
             }
             POLICE_CAR => {
                 self.recovery.crime.remove(&i);
+                self.recovery.crime_days.remove(&i);
                 self.note("警方沿道路到場處理案件");
             }
             _ => {

@@ -9,9 +9,17 @@ pub(super) struct Households {
     mobility: Option<[f64; 5]>,
     migration_day: u32,
     ledger_day: u32,
+    // L106419, 106450: path weather belongs to a version of the active
+    // network. Keep the snapshot over a native save, never the paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_weather: Option<(u64, u8)>,
     talent: f64,
     diaspora: f64,
     blocks: BTreeMap<u32, District>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    workplaces: std::collections::BTreeSet<usize>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    weekly_workplaces: std::collections::BTreeSet<usize>,
     ready: bool,
     risk: f64,
     credit: f64,
@@ -44,6 +52,8 @@ struct District {
     safety: f64,
     service: f64,
     opportunity: f64,
+    opportunity_gap: f64,
+    migration_labor: Option<f64>,
     affordability: f64,
     displacement: f64,
     jobs: f64,
@@ -72,6 +82,8 @@ struct District {
     global_pull: f64,
     diaspora: f64,
     diaspora_stock: f64,
+    weekly_bridge: f64,
+    weekly_complement: f64,
     education: f64,
     cohorts: [f64; 7],
     established: f64,
@@ -166,19 +178,72 @@ fn admin_capacity(t: &Town, s: &Stats) -> f64 {
                 },
     )
 }
+// L107774/780. The weekly report fixes each input to four decimals
+// before the workplace multiplier is computed, even on later survey days.
+fn mobility_labor(share: f64, complement: f64, credential: f64, loss: f64, pressure: f64) -> f64 {
+    let delta = rounded(share)
+        * (rounded(complement) * 0.045 + rounded(credential) * 0.025
+            - rounded(loss) * 0.04
+            - rounded(pressure) * 0.02);
+    (1. + delta).clamp(0.96, 1.055)
+}
+
+impl Town {
+    pub(crate) fn mobility_weather(&self) -> u8 {
+        match self.market.household.path_weather {
+            Some((key, weather)) if weather == self.weather || key == self.active_route_key() => {
+                weather
+            }
+            _ => self.weather,
+        }
+    }
+
+    pub(crate) fn survey_labor(&self) -> impl Iterator<Item = (usize, [f64; 3])> + '_ {
+        let h = &self.market.household;
+        let width = Town::mobility_width(self.n);
+        h.workplaces.iter().filter_map(move |&i| {
+            if i >= self.cells.len()
+                || !matches!(self.cells[i].kind, Shop | Factory | Office | Project(_))
+            {
+                return None;
+            }
+            let key = (i / self.n / width * 10000 + i % self.n / width) as u32;
+            let q = h.blocks.get(&key)?;
+            if q.residents <= 0. {
+                return None;
+            }
+            let mobility = if h.weekly_workplaces.contains(&i) {
+                q.migration_labor.unwrap_or(1.)
+            } else {
+                1.
+            };
+            Some((i, [q.referral(), q.capacity_multiplier(), mobility]))
+        })
+    }
+}
+
 impl District {
-    fn work_capacity(&self) -> f64 {
+    // L107273 and L107416 use the published stock and availability.
+    fn referral(&self) -> f64 {
+        (1. + milli(self.connected) * 0.08 - self.opportunity_gap * 0.025).clamp(1., 1.18)
+    }
+    fn capacity_multiplier(&self) -> f64 {
+        (0.92 + (self.work_availability() - 0.72) * 0.28).clamp(0.90, 1.055)
+    }
+    fn work_availability(&self) -> f64 {
         // T506 closing health, autonomy and workforce availability.
         let quality = if self.schedule_quality > 0. {
             self.schedule_quality
         } else {
             0.66
         };
-        let availability = rounded(sat(self.functional
+        rounded(sat(self.functional
             * (1. - (1. - self.care) * 0.22)
             * (1. - self.time_poverty * 0.08)
-            * (0.88 + 0.12 * quality)));
-        rounded((self.functional + self.autonomy + availability) / 3.)
+            * (0.88 + 0.12 * quality)))
+    }
+    fn work_capacity(&self) -> f64 {
+        rounded((self.functional + self.autonomy + self.work_availability()) / 3.)
     }
 
     // L107888: the city's first balance sheet is a baseline. A new
@@ -277,6 +342,7 @@ impl District {
             + environment * 0.10
             + sat((aff * 0.92 + 0.08) / 1.1) * 0.07
             + common;
+        self.opportunity_gap = sat(milli(sat(high)) - milli(sat(low)));
         self.opportunity = milli(sat(low * self.low
             + mid * self.middle
             + high * self.high.unwrap_or_default()));
@@ -577,6 +643,15 @@ impl District {
             + self.global_pull * 0.12
             + (share * 0.18).min(0.06)
             - loss * 0.08);
+        self.weekly_bridge = rounded(bridging);
+        self.weekly_complement = rounded(complement);
+        self.migration_labor = Some(mobility_labor(
+            share,
+            complement,
+            self.credential,
+            loss,
+            pressure,
+        ));
         let labor =
             sat(if fill > 0. { fill } else { 1. } + complement * share * 0.04 - pressure * 0.03);
         let old = sat(self.opportunity * 0.31
@@ -641,12 +716,12 @@ fn noise(seed: u32, k: u32) -> f64 {
 impl Households {
     // L107519. An enterprise-only block is a real survey block,
     // distinct from the missing-block fallback in L107536.
-    pub(super) fn work_region(&self, key: u32) -> firm::Region {
+    fn work_region(talent: f64, district: Option<&District>, work: &LocalWork) -> firm::Region {
         let mut region = firm::Region::workplace();
-        if self.talent > 0. {
-            region.talent = self.talent;
+        if talent > 0. {
+            region.talent = talent;
         }
-        if let Some(q) = self.blocks.get(&key).filter(|q| q.residents > 0.) {
+        if let Some(q) = district {
             region.residents = q.residents;
             region.trust = milli(q.civic);
             region.connected = milli(q.connected);
@@ -658,6 +733,19 @@ impl Households {
                 100.,
             );
             region.skills = rounded(sat(advanced / workers.max(1.) * 2.8));
+        }
+        region = region.with_jobs(work.count, work.positions);
+        if let Some(q) = district.filter(|q| q.mobility_ready) {
+            let share = rounded(sat(q.newcomers / q.start.max(1.)));
+            let link = rounded(sat(
+                q.cohorts[6] / q.newcomers.max(1.) + q.diaspora_stock * 0.16
+            ));
+            region = region.with_migration(
+                rounded(q.diaspora_stock) * 0.08 + link * 0.06,
+                q.weekly_bridge * 0.05,
+                rounded(q.credential) * share * 0.08,
+                q.weekly_complement * share * 0.06,
+            );
         }
         region
     }
@@ -687,9 +775,18 @@ impl Households {
                     && (0.0..=1e12).contains(&v[1])
                     && v[2..].iter().all(|x| (0.0..=1.).contains(x))
             })
+            && self.path_weather.is_none_or(|(_, w)| w <= 4)
+            && self
+                .workplaces
+                .iter()
+                .chain(&self.weekly_workplaces)
+                .all(|&i| i < 1_000_000)
             && self.blocks.iter().all(|(&k, q)| {
                 k / 10000 < 125
                     && k % 10000 < 125
+                    && (0.0..=1.).contains(&q.opportunity_gap)
+                    && q.migration_labor
+                        .is_none_or(|v| (0.96..=1.055).contains(&v))
                     && [
                         q.low,
                         q.middle,
@@ -729,6 +826,8 @@ impl Households {
                         q.global_pull,
                         q.diaspora,
                         q.diaspora_stock,
+                        q.weekly_bridge,
+                        q.weekly_complement,
                         q.education,
                     ]
                     .into_iter()
@@ -823,7 +922,9 @@ impl Households {
                 + 1.65 * t.commute.get(&i).copied().unwrap_or(0.)
                 - 0.07 * t.opportunity(i) * 0.78)
                 .clamp(0.34, 2.25)
-                * self.rent();
+                // L110112: T505 also sees the previous site's option
+                // premium. The new T512 scan runs after this close.
+                * t.market.housing_adjustment_at(i);
             b.people += people;
             for (q, v) in b.incomes.iter_mut().zip([low, mid, 1. - low - mid]) {
                 *q += v * people;
@@ -854,12 +955,17 @@ impl Households {
             };
             Some((i, capacity))
         });
+        self.workplaces.clear();
         let existing = s.market.active_positions.iter().map(|(&i, &v)| (i, v));
         for (j, num) in existing.chain(starting) {
             if num <= 0. {
                 continue;
             }
-            let block = jobs.entry(comfort::block(j, t.n)).or_default();
+            let district = comfort::block(j, t.n);
+            if totals.contains_key(&district) {
+                self.workplaces.insert(j);
+            }
+            let block = jobs.entry(district).or_default();
             block.positions += num;
             block.count += 1.;
             let (night, var) = match t.cells[j].kind {
@@ -874,7 +980,18 @@ impl Households {
             block.night += night;
             block.variability += var;
         }
-        let passes = 2 * usize::from(t.day.is_multiple_of(5))
+        // T507 sees the active slots and sites opened today. Include
+        // commercial districts without households in this same snapshot.
+        let key = |i: usize| ((i / t.n / w) * 10000 + i % t.n / w) as u32;
+        let mut regions = BTreeMap::new();
+        for (&i, work) in &jobs {
+            if !totals.contains_key(&i) {
+                regions.insert(key(i), Self::work_region(self.talent, None, work));
+            }
+        }
+        let rebuild = t.lost_generation_today();
+        let passes = 6 * usize::from(rebuild)
+            + 2 * usize::from(t.day.is_multiple_of(5))
             + 4 * usize::from(t.day.is_multiple_of(7))
             + 2 * usize::from(t.day.saturating_sub(2).is_multiple_of(7));
         for (&i, b) in &mut totals {
@@ -908,13 +1025,35 @@ impl Households {
                 .opportunity_scores
                 .get(&center)
                 .map_or(sat(b.access / n), |&x| sat(f64::from(x) / 100.));
+            if rebuild || t.day.is_multiple_of(7) {
+                // L107536 precedes the two social passes inside T509.
+                // Never advance the actual social stocks twice.
+                let mut early = q.clone();
+                early.observe(t, s, center, passes - 2);
+                regions.insert(k, Self::work_region(self.talent, Some(&early), work));
+            }
             q.observe(t, s, center, passes);
+            regions
+                .entry(k)
+                .or_insert_with(|| Self::work_region(self.talent, Some(q), work));
+        }
+        // L107519, L107536. A district with enterprises but no active jobs
+        // still has baseline connectivity and capability.
+        for &(i, _, _, _) in accounts {
+            regions
+                .entry(key(i))
+                .or_insert_with(|| Self::work_region(self.talent, None, &LocalWork::default()));
         }
         // L107519–39 and L107888–901. T507 consumes today's T506
         // capabilities. A newly populated job district is no longer vacant.
-        let exposure = market
-            .firms
-            .close_after_survey(t, accounts, self.risk(), t.day, self);
+        let exposure = market.firms.close_after_survey(
+            t,
+            accounts,
+            self.risk(),
+            t.day,
+            market.benchmark(),
+            &regions,
+        );
         let mut city_firms = [0.; 6];
         for (i, indicators) in market.firms.indicators() {
             let block = jobs.entry(comfort::block(i, t.n)).or_default();
@@ -936,13 +1075,12 @@ impl Households {
                 .expect("observed residential district");
             let n = b.people;
             let work = &jobs[&i];
-            let capability = q.work_capacity();
-            q.cluster = rounded(sat(sat(work.count / 8.) * 0.22
-                + sat(q.jobs / (n * 0.75).max(8.)) * 0.12
-                + milli(q.connected) * 0.15
-                + capability * 0.10));
+            // L107771 reads the T507 report, including the previous
+            // migration survey and its links with the diaspora.
+            let region = regions[&k];
+            q.cluster = region.cluster;
             q.spillover = if work.weight > 0. {
-                rounded(q.cluster * 0.62)
+                rounded(q.cluster * 0.62 + region.cross * 0.25)
             } else {
                 0.
             };
@@ -952,8 +1090,7 @@ impl Households {
                 1.
             };
             q.innovation_pull = q.cluster * 0.25 + productivity / 1.18 * 0.20 + q.spillover * 0.18;
-            skills +=
-                sat((q.low * 0.05 + q.middle * 0.20 + q.high.unwrap_or_default() * 0.52) * 2.8);
+            skills += region.skills;
             let child = 0.16 * 0.532 + 0.12 * q.incumbent + 0.12 * q.connected + 0.06;
             let stable = child * 0.28
                 + q.incumbent * 0.18
@@ -965,8 +1102,13 @@ impl Households {
             total += n;
             b.opportunity = Some(q.opportunity);
         }
-        if !self.ready || t.day.is_multiple_of(7) || t.day.saturating_sub(2).is_multiple_of(7) {
-            let forced = !self.ready || !t.day.is_multiple_of(7) || t.day.is_multiple_of(28);
+        if rebuild
+            || !self.ready
+            || t.day.is_multiple_of(7)
+            || t.day.saturating_sub(2).is_multiple_of(7)
+        {
+            let forced =
+                rebuild || !self.ready || !t.day.is_multiple_of(7) || t.day.is_multiple_of(28);
             let talent = if self.talent > 0. { self.talent } else { 0.18 };
             self.talent =
                 talent + (pipeline / total.max(1.) - talent) * if forced { 0.018 } else { 0.006 };
@@ -996,19 +1138,33 @@ impl Households {
         if self.ready && self.ledger_day >= t.day {
             return;
         }
-        let accounts = if !self.ready
+        if s.pop > 0 || s.market.active_positions.values().any(|&q| q > 0.) {
+            let key = t.active_route_key();
+            if self.path_weather.is_none_or(|(old, _)| old != key) {
+                self.path_weather = Some((key, t.weather));
+            }
+        }
+        // L107910–24: invalidated enterprises trigger a full authority
+        // refresh before the bank close, even between weekly reviews.
+        let rebuild = t.lost_generation_today();
+        let accounts = if rebuild
+            || !self.ready
             || t.day.is_multiple_of(5)
             || t.day.is_multiple_of(7)
             || t.day.saturating_sub(2).is_multiple_of(7)
         {
             self.survey(t, market, s, opened, accounts)
         } else {
-            market
-                .firms
-                .close_after_survey(t, accounts, self.risk(), t.day, self)
+            market.firms.close_after_survey(
+                t,
+                accounts,
+                self.risk(),
+                t.day,
+                market.benchmark(),
+                &BTreeMap::new(),
+            )
         };
-        let benchmark: f64 =
-            0.035 + [0., 0.006, 0.019, -0.002, -0.011, 0.002][market.cycle as usize];
+        let benchmark = market.benchmark();
         let banks = t
             .occupied()
             .filter(|&i| t.cells[i].kind.id() == "bank")
@@ -1035,7 +1191,10 @@ impl Households {
         let mut assets = 0.;
         let mut losses = 0.;
         let mut financial = [0.; 3];
-        let weekly = !self.ready || t.day.is_multiple_of(7);
+        let weekly = rebuild || !self.ready || t.day.is_multiple_of(7);
+        if weekly {
+            self.weekly_workplaces.clone_from(&self.workplaces);
+        }
         let mut city = [0_f64; 5];
         let mut diaspora = 0.;
         let employment = if s.market.workers <= 1 && s.pop == 0 {
@@ -1215,6 +1374,91 @@ impl Households {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn t502_weather_survives_save_until_the_active_network_changes() {
+        let mut t = Town::generate(20, 22, 3);
+        let i = 10 * t.n + 10;
+        t.cells[i] = Cell {
+            kind: Road,
+            level: 0,
+        };
+        let key = t.active_route_key();
+        let old: Households = serde_json::from_str("{}").unwrap();
+        t.market.household = old;
+        t.weather = 1;
+        assert_eq!(t.mobility_weather(), 1);
+        t.market.household.path_weather = Some((key, 0));
+        let saved = serde_json::to_string(&t.market.household).unwrap();
+        t.market.household = serde_json::from_str(&saved).unwrap();
+        assert_eq!(t.mobility_weather(), 0);
+        t.cells[i] = Cell {
+            kind: Home,
+            level: 1,
+        };
+        assert_eq!(t.mobility_weather(), 1);
+        t.market.household.path_weather = Some((key, 5));
+        assert!(!t.market.household.valid());
+    }
+
+    #[test]
+    fn t509_quarterly_payroll_uses_last_week_only_for_existing_workplaces() {
+        // Exact T509 district inputs from quarter-detail, then D32/D26 pay.
+        for (seed, root, connected, inputs, expected) in [
+            (
+                777,
+                2843,
+                0.275,
+                [0.2624, 0.2546, 0.4197, 0.2588, 0.3898],
+                1.0009975136,
+            ),
+            (
+                87263,
+                2928,
+                0.283,
+                [0.3203, 0.267, 0.4194, 0.2413, 0.3729],
+                1.001726417,
+            ),
+        ] {
+            let [share, complement, credential, loss, pressure] = inputs;
+            let factor = mobility_labor(share, complement, credential, loss, pressure);
+            assert!((factor - expected).abs() < 1e-12);
+            let mut t = Town::generate(72, seed, 3);
+            for i in [root, root + 1] {
+                t.cells[i] = Cell {
+                    kind: Shop,
+                    level: 1,
+                };
+            }
+            let h = &mut t.market.household;
+            h.workplaces.extend([root, root + 1]);
+            h.weekly_workplaces.insert(root);
+            h.blocks.insert(
+                (root / 576 * 10000 + root % 72 / 8) as u32,
+                District {
+                    residents: 24.,
+                    connected,
+                    opportunity_gap: 0.043,
+                    migration_labor: Some(factor),
+                    ..Default::default()
+                },
+            );
+            {
+                let mut rows = t.survey_labor();
+                let (r, [social, cap, mobility]) = rows.next().unwrap();
+                assert_eq!(r, root);
+                assert!((social - (1. + connected * 0.08 - 0.043 * 0.025)).abs() < 1e-12);
+                assert_eq!((cap, mobility), (0.9, factor));
+                assert_eq!(rows.next().unwrap().1[2], 1.);
+            }
+            // Zero staffing yesterday means no sampled access. Survey
+            // coverage still applies when the doors reopen this morning.
+            let mut life = crate::life::Life::default();
+            life.apply_work_access(&mut t);
+            assert!((t.access_jobs[&root] - 0.90 * factor).abs() < 1e-10);
+            assert_eq!(t.access_jobs[&(root + 1)], 0.90);
+        }
+    }
+
     #[test]
     fn t510_new_district_collects_cash_but_not_credit_history_on_arrival() {
         let h = noise(22, 50002);

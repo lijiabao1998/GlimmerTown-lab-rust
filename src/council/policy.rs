@@ -14,6 +14,10 @@ pub(super) struct Plan {
     pub old: i32,
     pub target: i32,
     pub work: u32,
+    /// T504 keeps the actual final instalment, even when it overshoots.
+    /// Older native saves contain only the capped progress above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_work: Option<u32>,
     pub started: u32,
     pub live: u32,
     pub next: u32,
@@ -105,6 +109,9 @@ impl Council {
                             && p.verdict == 0
                             && p.reviews == 0
                             && !p.retained))
+                    && p.completed_work.is_none_or(|v| {
+                        p.live > 0 && (spec.days * 999..=spec.days * 1000 + 1000).contains(&v)
+                    })
                     && p.work <= spec.days * 1000
                     && p.started > 0
                     && p.verdict <= 4
@@ -189,6 +196,7 @@ impl Council {
                 old,
                 target,
                 work: 0,
+                completed_work: None,
                 started: t.day,
                 live: 0,
                 next: 0,
@@ -257,6 +265,7 @@ impl Council {
                 }
                 // T793 accepts a programme when it reaches 99.9% progress.
                 if p.work >= spec.days * 999 {
+                    p.completed_work = Some(p.work);
                     p.work = spec.days * 1000;
                     p.live = t.day;
                     p.next = t.day.saturating_add(spec.checks[0]);
@@ -342,6 +351,7 @@ impl Council {
                     p.live = self.last_changes.get(&key).copied().unwrap_or(day);
                     p.started = p.live;
                     p.verdict = 0;
+                    p.completed_work = None;
                     p.work = spec.days * 1000;
                     p.next = 0;
                 }

@@ -51,6 +51,23 @@ impl Wing {
             bays: 1,
         }
     }
+    // Offsets along the parcel's original street edge. Doors, paving and
+    // gate openings all use this axis, including after a quarter turn.
+    fn entries(self) -> impl Iterator<Item = i32> {
+        let span = 2 * self.u;
+        let pitch = match self.skin {
+            Brownstone => 14,
+            RedBrick if self.cap == Hipped => 23,
+            _ => 20,
+        };
+        let count = if span < 9 {
+            0
+        } else {
+            ((span + pitch / 3) / pitch).max(1)
+        };
+        (0..count).map(move |i| (2 * i + 1) * span / (2 * count))
+    }
+
     fn shift(mut self, a: i32, b: i32, z: i32) -> Self {
         self.a = a;
         self.b = b;
@@ -114,11 +131,20 @@ pub fn block(
                 1 => {
                     // Semi-detached cottages have low hipped roofs and a narrow
                     // front garden. A deep parcel holds two separate pairs.
-                    let pairs = if d >= 3 { 2 } else { 1 };
+                    // Subdivide a deep run into party walls with their own
+                    // short ridges. Leave a recessed joint between neighbours.
+                    let pairs = (3 * b / 4 + 8) / 16;
                     let depth = 3 * b / 4 / pairs;
                     for j in 0..pairs {
                         wings.push(
-                            Wing::new(4 * a / 5, depth, wall - 2, RedBrick, Hipped).shift(
+                            Wing::new(
+                                4 * a / 5,
+                                depth - i32::from(pairs > 1),
+                                wall - 2,
+                                RedBrick,
+                                Hipped,
+                            )
+                            .shift(
                                 -a / 6,
                                 (2 * j + 1 - pairs) * depth,
                                 0,
@@ -452,8 +478,24 @@ pub fn block(
         };
         wings.push(back);
     }
-    if kind != Kind::Factory {
-        for m in wings.iter().filter(|m| m.z == 0) {
+    // Resolve the final facade before projecting its footprint into the
+    // courtyard. A converted terrace must not inherit a walk-up's stairs.
+    for m in &mut wings {
+        if kind == Kind::Home
+            && (m.cap == Pitched
+                || span >= 2
+                    && l == 2
+                    && (style == 1 || matches!(style, 0 | 4) && m.b >= 0)
+                    && m.h >= 20)
+        {
+            m.cap = Pitched;
+            m.h -= if m.h >= 26 { 2 } else { 1 };
+            if m.skin != RedBrick || span >= 2 {
+                m.skin = Sandstone;
+            }
+            m.bays = if w == 1 { d.clamp(2, 3) } else { w.max(d) };
+        }
+        if kind != Kind::Factory && m.z == 0 {
             s.courtyard(*m, a, b, base, kind == Kind::Home);
         }
     }
@@ -476,37 +518,54 @@ pub fn block(
                 4
             };
         }
-        if kind == Kind::Home
-            && (m.cap == Pitched
-                || span >= 2
-                    && l == 2
-                    && (style == 1 || matches!(style, 0 | 4) && m.b >= 0)
-                    && m.h >= 20)
-        {
-            m.cap = Pitched;
-            m.h -= if m.h >= 26 { 2 } else { 1 };
-            if m.skin != RedBrick || span >= 2 {
-                m.skin = Sandstone;
-            }
-            m.bays = if w == 1 { d.clamp(2, 3) } else { w.max(d) };
-        }
         s.at(m.a, m.b, m.z).street_front(m, kind);
-    }
-    if yard {
-        for sign in [-1, 1] {
-            for i in 0..=28 {
-                let (x, y) = (x + i * sign, y + 14 - i / 2);
-                s.p.rect(x, y - 3, 1, 4, if i % 7 == 0 { INK } else { 0x607645 });
-                s.p.pixel(x, y - 4, if snow { SNOW } else { 0x97b764 });
-            }
-        }
-        for (u, v) in [(-9, 10), (12, -8), (10, 11)] {
-            s.at(u, v, 0).shrub(4);
+        if yard && m.b + m.v > 0 {
+            s.garden_edge(m, a, b);
         }
     }
 }
 
 impl Plot<'_> {
+    fn garden_edge(&mut self, m: Wing, w: i32, d: i32) {
+        // Draw only the two foreground sides of this hedge. Its gates
+        // stay on the street edge while the camera rotates.
+        let front = if matches!(self.turn, 0 | 3) {
+            d - 2
+        } else {
+            2 - d
+        };
+        let side = if self.turn < 2 { w - 2 } else { 2 - w };
+        for (steps, along) in [(w - 2, true), (d - 2, false)] {
+            for i in -steps..=steps {
+                if along && front > 0 && m.entries().any(|a| (i - (m.a - m.u + a)).abs() < 4) {
+                    continue;
+                }
+                let (x, y) = if along {
+                    self.point(i, front, 0)
+                } else {
+                    self.point(side, i, 0)
+                };
+                let post = (i + steps) % 7 == 0 || i == steps;
+                self.p
+                    .rect(x, y - 3, 1, 4, if post { INK } else { 0x466038 });
+                self.p.pixel(
+                    x,
+                    y - 4,
+                    if self.snow {
+                        SNOW
+                    } else if post {
+                        0xb2ab91
+                    } else {
+                        0x8fac50
+                    },
+                );
+                if !post && i % 3 == 0 {
+                    self.p.pixel(x, y - 2, 0x68883b);
+                }
+            }
+        }
+    }
+
     fn courtyard(&mut self, m: Wing, w: i32, d: i32, base: u32, homes: bool) {
         // Project the wall shadow into the available yard, clipping it
         // in map space so neighbouring parcels stay untouched.
@@ -534,44 +593,55 @@ impl Plot<'_> {
         }
         let front = m.b + m.v;
         let gap = d - front;
-        if gap >= 3 {
-            let lo = m.a - m.u;
-            let hi = m.a + m.u;
-            let step = if m.skin == Brownstone { 12 } else { 20 };
+        let lo = m.a - m.u;
+        let hi = m.a + m.u;
+        if gap >= 3 && m.skin != Ribbon {
+            // Flagstones follow the local grid. Draw a recessed joint
+            // and a lit edge on each stone, leading up to the doorstep.
             let end = if m.skin == Brownstone && gap > 15 {
-                front + 6
+                front + 8
             } else {
                 d
             };
-            for a in (lo + step / 2..hi).step_by(step as usize) {
-                for b in (front + 1..end).step_by(3) {
-                    let (x, y) = self.point(a, b, 0);
-                    self.p.line(
-                        x - 2,
-                        y - 1,
-                        x + 2,
-                        y + 1,
-                        if self.snow { SNOW } else { 0xc5b9a0 },
-                    );
-                    self.p.line(x - 2, y, x + 2, y + 2, 0xa29681);
+            for entry in m.entries() {
+                let a = lo + entry;
+                let corners = [
+                    self.point(a - 3, front, 0),
+                    self.point(a + 3, front, 0),
+                    self.point(a + 3, end, 0),
+                    self.point(a - 3, end, 0),
+                ];
+                self.p.poly(&corners, 0x746e5d);
+                for b in (front..end).step_by(4) {
+                    let e = (b + 3).min(end);
+                    let stone = [
+                        self.point(a - 2, b, 0),
+                        self.point(a + 2, b, 0),
+                        self.point(a + 2, e, 0),
+                        self.point(a - 2, e, 0),
+                    ];
+                    self.p.poly(&stone, if self.snow { SNOW } else { 0xb8ad96 });
+                    let [(x, y), (u, v), ..] = stone;
+                    self.p
+                        .line(x, y, u, v, if self.snow { IVORY } else { 0xd5c7aa });
                 }
             }
-            if gap >= 6 && m.cap != Hipped {
+            if gap >= 6 && m.u >= 8 {
                 for a in [lo + 2, hi - 2] {
-                    self.at(a, front + 3, 0).shrub(3);
+                    let b = front + gap.min(10) / 2;
+                    let (x, y) = self.point(a, b, 0);
+                    self.p.ellipse(x + 1, y + 1, 4, 2, mix(base, INK, 94));
+                    self.at(a, b, 0).shrub(if m.cap == Hipped { 4 } else { 3 });
                 }
             }
         }
-        // Low street fence, interrupted by the entrance paths.
         if gap >= 5
             && matches!(m.skin, Plaster | RedBrick | Brownstone)
             && m.cap != Hipped
             && m.b >= 0
         {
-            let step = if m.skin == Brownstone { 12 } else { 20 };
-            for a in m.a - m.u..m.a + m.u {
-                let t = (a - m.a + m.u) % step;
-                if (t - step / 2).abs() <= 3 {
+            for a in lo..hi {
+                if m.entries().any(|entry| (a - lo - entry).abs() <= 3) {
                     continue;
                 }
                 let (x, y) = self.point(a, d - 1, 0);
@@ -580,7 +650,11 @@ impl Plot<'_> {
                     y - 2,
                     1,
                     3,
-                    if t % 3 == 0 { INK } else { mix(base, INK, 122) },
+                    if (a - lo) % 3 == 0 {
+                        INK
+                    } else {
+                        mix(base, INK, 122)
+                    },
                 );
                 self.p
                     .pixel(x, y - 3, if self.snow { SNOW } else { 0x536634 });
@@ -862,6 +936,13 @@ impl Plot<'_> {
                             p.pixel(a, b - z, 0x864433);
                             p.pixel(a, b - z - 1, 0xe5caa5);
                         }
+                        if !front && floor == 0 {
+                            // Small ventilators above a dark brick skirt.
+                            if i % 13 < 3 && i > 3 {
+                                p.rect(a, b - 5, 1, 2, mix(base, INK, 165));
+                            }
+                            p.pixel(a, b - 6, 0x9b6041);
+                        }
                     } else if skin == Sandstone {
                         // The street elevation has low punched openings, a broad
                         // band of dressed stone and dark brick at the base.
@@ -881,6 +962,17 @@ impl Plot<'_> {
                                 && h >= 27
                                 && (!front || width > 35)
                                 && (col + 1) % 4 != 0;
+                        if !glazed && front {
+                            // Offset mortar joints and sparse brick repairs
+                            // break up the blank band below each gable.
+                            let ashlar = mix(base, INK, 67);
+                            if (i + 3 * floor) % 9 == 0 {
+                                p.rect(a, b - z - ht + 3, 1, (ht - 5).max(1), ashlar);
+                            }
+                            if (i + z) % 11 < 3 {
+                                p.pixel(a, b - z - ht / 2, mix(base, IVORY, 122));
+                            }
+                        }
                         if glazed && (2..=if front { 4 } else { 5 }).contains(&k) && i < width - 1 {
                             let top = bottom - ht + 4;
                             p.rect(a, top - 1, 1, ht - 3, mortar);
@@ -900,10 +992,26 @@ impl Plot<'_> {
                             if k == 2 && !lit {
                                 p.pixel(a, top, 0x81919b);
                             }
+                            if !front && k == 4 {
+                                p.rect(a, top, 1, (ht - 5).clamp(2, 4), mix(base, INK, 148));
+                            }
                             p.pixel(a, bottom, mix(base, IVORY, 95));
                         }
                         if k == 0 && col % 4 == 0 && floor < 2 {
                             p.rect(a, b - z - ht + 2, 1, ht - 3, mix(base, INK, 72));
+                        }
+                    } else if skin == Brownstone && front && !shop {
+                        // Flush brick piers frame a pair of recessed sash
+                        // windows. Only the opening is luminous at night.
+                        if (1..=3).contains(&k) && i < width - 1 {
+                            let lintel = b - z - ht + 2;
+                            p.rect(a, lintel, 1, ht - 2, mix(base, INK, 125));
+                            p.rect(a, lintel + 1, 1, ht - 4, if lit { LIGHT } else { pane });
+                            p.pixel(a, lintel + ht / 2, mix(base, INK, 97));
+                            p.pixel(a, b - z - 1, mix(base, IVORY, 123));
+                        }
+                        if k == 0 && col % 3 == 0 {
+                            p.rect(a, b - z - ht, 1, ht, mix(base, INK, 86));
                         }
                     } else if skin == Brownstone && !front && !shop {
                         let pier = i % 19;
@@ -990,7 +1098,7 @@ impl Plot<'_> {
                             p.pixel(a, bottom - ht + 5, if lit { 0xeabf85 } else { 0x8f9da4 });
                         }
                     }
-                    if (skin == RedBrick && cap == Deck || skin == Brownstone)
+                    if (skin == RedBrick && cap == Deck || skin == Brownstone && shop)
                         && k == 0
                         && col % 2 == 0
                         && z > 0
@@ -1084,7 +1192,11 @@ impl Plot<'_> {
                 }
             }
             if front && matches!(skin, RedBrick | Brownstone) && h >= 19 {
-                let stone = mix(base, IVORY, 178);
+                let stone = mix(
+                    base,
+                    IVORY,
+                    if !shop && skin == Brownstone { 76 } else { 178 },
+                );
                 p.line(x, y - h + 2, end, rear - h + 2, stone);
                 p.line(x, y - 7, end, rear - 7, stone);
             }
@@ -1105,25 +1217,32 @@ impl Plot<'_> {
                 }
             }
             if front && !ind && !shop && skin != Ribbon {
-                let step = if skin == Brownstone { 12 } else { 20 };
-                for i in (step / 2..width - 3).step_by(step as usize) {
-                    let (a, b) = (x + dir * i, y - i / 2);
-                    p.rect(a - 2, b - 7, 5, 7, edge);
-                    p.rect(a - 1, b - 6, 3, 6, 0x543a37);
-                    p.rect(a - 2, b - 8, 5, 1, rim);
-                    p.pixel(a + 1, b - 3, 0xf9ce78);
+                for entry in m.entries() {
+                    let i = if dir < 0 { width - entry } else { entry };
+                    // Recover the half-row discarded when the wing origin
+                    // was projected. Round once, exactly as for the path.
+                    let half_row = (m.a + m.b).rem_euclid(2);
+                    let a = x + dir * i;
+                    let b = self.y + (u + v - i + half_row).div_euclid(2);
+                    let rise = if skin == Brownstone { 3 } else { 0 };
+                    p.rect(a - 2, b - rise - 7, 5, 7, edge);
+                    p.rect(a - 1, b - rise - 6, 3, 6, 0x543a37);
+                    p.rect(a - 2, b - rise - 8, 5, 1, rim);
+                    p.pixel(a + 1, b - rise - 3, 0xf9ce78);
                     if skin == Brownstone {
-                        for j in 0..4 {
-                            p.line(
-                                a - 2 + dir * j,
-                                b + j / 2,
-                                a + 2 + dir * j,
-                                b + j / 2 - dir,
-                                0xa59885,
-                            );
+                        // Stone stoop. Each tread projects a pixel further
+                        // towards the street and drops below the previous one.
+                        for j in 0..=5 {
+                            let ax = a + dir * j;
+                            let by = b - rise + j;
+                            p.line(ax - 3, by + 1 + dir, ax + 3, by + 1 - dir, 0x73685c);
+                            p.line(ax - 3, by + dir, ax + 3, by - dir, 0xb8aa94);
                         }
-                        for dx in [-2, 2] {
-                            p.line(a + dx, b - 2, a + dx + dir * 4, b + 2, INK);
+                        for side in [-1, 1] {
+                            let xx = a + side * 3;
+                            let yy = b - rise - side * dir;
+                            p.line(xx, yy - 4, xx + dir * 5, yy + 1, INK);
+                            p.rect(xx + dir * 5, yy + 1, 1, 5, INK);
                         }
                     }
                 }
@@ -1283,6 +1402,7 @@ impl Plot<'_> {
                 }
                 for e in [left, right] {
                     p.line(e.0, e.1, foot.0, foot.1, 0x78432c);
+                    p.line(e.0, e.1 + 1, foot.0, foot.1 + 1, mix(pal.1, INK, 112));
                 }
             }
             Pitched => self.terrace_roofs(m, pal),
@@ -1351,9 +1471,14 @@ impl Plot<'_> {
             let tint = mix(endwall, base, if j % 2 == 0 { 18 } else { 34 });
             p.poly(&[l, q, r], tint);
             if m.skin == Sandstone && (l.0 - r.0).abs() > 7 {
+                // Dressed stone is keyed into each party wall, with a
+                // narrow recessed attic vent under the ridge.
+                let seam = mix(endwall, INK, 76);
+                p.line(l.0, l.1, l.0, l.1 + m.h.min(13), seam);
                 p.line(q.0 - 1, q.1 + 4, q.0 + 1, q.1 + 4, mix(tint, INK, 83));
                 p.pixel(q.0, q.1 + 5, mix(tint, INK, 116));
                 p.line(l.0, l.1 + 1, r.0, r.1 + 1, mix(endwall, IVORY, 97));
+                p.line(l.0, l.1 + 2, r.0, r.1 + 2, seam);
             }
             p.line(l.0, l.1, q.0, q.1, mix(base, INK, 158));
             p.line(q.0, q.1, r.0, r.1, mix(base, INK, 76));

@@ -309,6 +309,7 @@ pub struct MarketReport {
     // fire and demolition. Accessibility comes from the day's T491 pass.
     pub(super) land_snapshot: BTreeMap<usize, f64>,
     pub(crate) night_safety: Option<f64>,
+    pub(crate) night_activity: Option<f64>,
     pub(super) access_snapshot: BTreeMap<usize, [u8; 5]>,
     pub(super) parking_snapshot: BTreeMap<usize, u8>,
     pub public_staff_fill: Option<f64>,
@@ -356,12 +357,16 @@ pub struct MarketReport {
 pub struct MarketState {
     pub(super) neighbours: BTreeMap<usize, comfort::Neighbourhood>,
     pub(super) night_mood: f64,
+    pub(crate) safety_last_night: Option<f64>,
     firms: firm::Firms,
     household: households::Households,
     pub milestones: u8,
     pub best_stars: u8,
     pub plots: BTreeMap<usize, (u8, u8)>,
     pub(super) housing_demands: [f64; 4],
+    // T512. The previous close stores option values in ten-thousandths.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    site_options: BTreeMap<usize, u16>,
     pub(super) affordability: [f64; 4],
     pub(super) remainder: f64,
     pub supplies: f64,
@@ -406,12 +411,14 @@ impl Default for MarketState {
         Self {
             neighbours: Default::default(),
             night_mood: 0.,
+            safety_last_night: None,
             firms: Default::default(),
             household: Default::default(),
             milestones: 0,
             best_stars: 0,
             plots: BTreeMap::new(),
             housing_demands: [0.; 4],
+            site_options: BTreeMap::new(),
             affordability: [1.; 4],
             remainder: 0.,
             supplies: 0.,
@@ -460,6 +467,12 @@ impl MarketState {
         let mut report = std::mem::take(&mut self.household);
         report.close(t, self, s, opened, accounts);
         self.household = report;
+        self.scan_sites(t, s);
+    }
+    // T510 uses one rate for households and businesses, from today's
+    // closing T490 cycle. Opening prices still come from yesterday.
+    fn benchmark(&self) -> f64 {
+        0.035 + [0., 0.006, 0.019, -0.002, -0.011, 0.002][self.cycle as usize]
     }
     pub(super) fn growth_modifier(&self) -> f64 {
         growth::feedback(
@@ -469,6 +482,61 @@ impl MarketState {
     }
     pub(super) fn housing_adjustment(&self) -> f64 {
         self.household.rent()
+    }
+    pub(super) fn housing_adjustment_at(&self, i: usize) -> f64 {
+        // L110112. This is the ordinary residential site premium. Managed
+        // redevelopment projects and their construction discount are separate.
+        let option = f64::from(self.site_options.get(&i).copied().unwrap_or_default()) / 1e4;
+        self.housing_adjustment() * (1. + 0.105 * option)
+    }
+
+    // T512 L110118-121, L110130, L110148. Scan after today's survey, including
+    // sick households. Only tomorrow's rents use the refreshed site values.
+    fn scan_sites(&mut self, t: &Town, s: &Stats) {
+        self.site_options.clear();
+        for (&i, &(density, _)) in &self.plots {
+            let Some(&Cell { kind: Home, level }) = t.cells.get(i) else {
+                continue;
+            };
+            if level == 0 || t.towers.contains_key(&i) {
+                continue;
+            }
+            let band = match density {
+                1 | 2 => 0,
+                3 => 1,
+                _ => 2,
+            };
+            let demand = sat(self.housing_demands[band] * 0.5 + 0.5);
+            let opportunity = t.opportunity(i);
+            let bus = around(i, t.n, 1, 3).any(|j| t.has(j, "bus"));
+            let transit = sat(0.78 * opportunity + if bus { 0.22 * 0.18 } else { 0. });
+            let assessment = s
+                .market
+                .land_snapshot
+                .get(&i)
+                .copied()
+                .unwrap_or_else(|| land_at(t, i, &s.coverage, &s.fumes));
+            let land = if assessment == 0. { 128. } else { assessment } / 255.;
+            let pressure = demand * 0.38 + transit * 0.25 + opportunity * 0.22 + land * 0.15;
+            if pressure <= 0.50 {
+                continue;
+            }
+            let capacity = |lv: u8, den: u8| {
+                let base = [0., 8., 22., 54.][usize::from(lv.min(3))];
+                (base * DENSITY_SCALE[usize::from(den.clamp(1, 5) - 1)]).round()
+            };
+            let built = capacity(level, density);
+            let allowed = capacity(level + u8::from(pressure > 0.70), density + 1);
+            if allowed > built {
+                let gap = (allowed - built) / allowed;
+                let value = gap
+                    * (0.24 + transit * 0.24 + opportunity * 0.22 + demand * 0.20 + land * 0.10);
+                let points = (banks::fixed(sat(value), 1e4) * 1e4).round() as u16;
+                if points > 0 {
+                    self.site_options.insert(i, points);
+                }
+            }
+        }
     }
     pub(super) fn awards(&mut self, pop: i32, rating: u8) -> (i32, i32) {
         const STEPS: [(i32, i32); 8] = [
@@ -501,8 +569,15 @@ impl MarketState {
         self.neighbours
             .iter()
             .all(|(&i, q)| i < 1_000_000 && q.valid())
+            && self
+                .safety_last_night
+                .is_none_or(|x| (0.0..=1.0).contains(&x))
             && (-0.012..=0.014).contains(&self.night_mood)
             && self.household.valid()
+            && self
+                .site_options
+                .iter()
+                .all(|(&i, &value)| i < 1_000_000 && (1..=10_000).contains(&value))
             && self.firms.valid()
             && self.affordability.iter().all(|q| (0.3..=1.65).contains(q))
             && self.partners.valid()
@@ -861,7 +936,14 @@ pub(super) fn land_at(
             .filter(|j| t.recovery.crime.contains(j))
             .count()
     };
-    let pollution = f64::from(fumes.get(&i).copied().unwrap_or_default());
+    let pollution = f64::from(
+        t.recovery
+            .assessed_pollution
+            .get(&i)
+            .or_else(|| fumes.get(&i))
+            .copied()
+            .unwrap_or_default(),
+    );
     ((128. + 8. * f64::from(flags.count_ones()) - 1.20 * pollution - 10. * incidents as f64)
         .clamp(0., 255.)
         .floor() // Uint8 static field
@@ -890,6 +972,7 @@ struct HousingBand {
     land: f64,
     access: f64,
 }
+const DENSITY_SCALE: [f64; 5] = [0.70, 0.85, 1., 1.25, 1.60];
 fn housing_profile(t: &Town, i: usize, cap: i32) -> (usize, i32, f64) {
     let k = t.cells[i].kind;
     if k == Home
@@ -901,7 +984,7 @@ fn housing_profile(t: &Town, i: usize, cap: i32) -> (usize, i32, f64) {
             3 => 1,
             _ => 2,
         };
-        let scale = [0.70, 0.85, 1., 1.25, 1.60][density as usize - 1];
+        let scale = DENSITY_SCALE[density as usize - 1];
         return (
             band,
             (f64::from(cap) * scale).round() as i32,
@@ -955,7 +1038,7 @@ impl Housing {
                 .clamp(0.34, 2.25);
             row.land += land * n;
             row.access += access * n;
-            row.cost += cost * t.market.housing_adjustment() * n;
+            row.cost += (cost * t.market.housing_adjustment_at(i)).clamp(0.34, 2.45) * n;
             row.capacity += n;
             if eligible {
                 row.effective += n;
@@ -1066,16 +1149,32 @@ impl Census {
     // L93254–56, L76484–86 and L93605–10. New zones enter the tax roll
     // after the labor and housing census. Unlisted firms start at full
     // utilization. Their jobs and resident journeys still begin tomorrow.
+    pub(super) fn new_occupants(t: &Town, i: usize) -> (i32, i32) {
+        let c = t.cells[i];
+        match c.kind {
+            Home => {
+                let (band, cap, _) = housing_profile(t, i, 8);
+                ((f64::from(cap) * t.market.occ[band]).round() as i32, 0)
+            }
+            Shop | Office => (0, positions(t, i, "shop", 5, 0.48)),
+            Factory => (0, positions(t, i, "factory", 7, 0.48)),
+            _ => (0, 0),
+        }
+    }
+
     pub(super) fn opening_tax(t: &Town, s: &Stats, lots: &[usize], rates: [f64; 3]) -> [f64; 3] {
         let mut sites = Self::default();
         let mut capacity = [0.; 3];
+        let mut homes = s.market.taxes[0];
         for &i in lots {
             let c = t.cells[i];
             if c.level != 1 || t.tax_suspended(i) || t.towers.contains_key(&i) {
                 continue;
             }
             match c.kind {
-                Home => capacity[0] += f64::from(sites.housing.add(t, i, 8, t.market.occ)),
+                Home => {
+                    sites.housing.add(t, i, 8, t.market.occ);
+                }
                 Shop | Office => capacity[1] += 5. * shop_location(t, i),
                 Factory => capacity[2] += 7.,
                 _ => {}
@@ -1088,11 +1187,13 @@ impl Census {
                 .get(&i)
                 .copied()
                 .unwrap_or_else(|| land_at(t, i, &s.coverage, &s.fumes));
-            sites.housing.adjustment +=
-                residents as f64 * (wealth * (1. + 0.15 * (land - 128.) / 128.) - 1.);
+            // L93607 appends each new home individually. A separately
+            // rounded batch flips a half-unit at six-place precision.
+            homes += f64::from(residents) * rates[0] * wealth * (1. + (land - 128.) / 128. * 0.15);
         }
-        capacity[0] += sites.housing.adjustment;
-        std::array::from_fn(|i| capacity[i] * rates[i])
+        let mut delta = std::array::from_fn(|i| capacity[i] * rates[i]);
+        delta[0] = homes - s.market.taxes[0];
+        delta
     }
     pub(super) fn queue_home(&mut self, t: &Town, i: usize, cap: i32) {
         if cap > 0 {
@@ -1242,6 +1343,10 @@ impl Census {
                 * f64::from(t.policy.tax_r)
                 * tax
                 * (1. + (land - 128.) / 128. * 0.15);
+            #[cfg(test)]
+            if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
+                println!("LEVY,{},{},{i},{residents},{land},{tax}", t.seed, t.day + 1);
+            }
             self.residential_base.push((i, 0, base));
         }
     }
@@ -1260,7 +1365,8 @@ impl Census {
         let r = &mut report;
         self.housing.project(t, &mut next, r, pop);
         r.residents = self.housing.residents.clone();
-        let potential = self.firms.iter().map(|row| row.2).sum::<i32>();
+        let mut potential = self.firms.iter().map(|row| row.2).sum::<i32>();
+        let mut utilization_weight = 0.;
         let active = self.firms.iter().map(|row| row.3).sum::<i32>();
         let jobs = self.public + active;
         let workers = (pop as f64 * 0.60).round();
@@ -1286,6 +1392,7 @@ impl Census {
             // L76480, L76486: round root utilization before tax.
             let utilization = fix(rate(employed, n as f64), 1e4);
             let taxable = n as f64 * utilization;
+            utilization_weight += taxable;
             if matches!(t.cells[root].kind, Factory | Shop | Office) {
                 accounts.push((root, n, employed, utilization));
             }
@@ -1474,6 +1581,7 @@ impl Census {
             + count("fishfarm") * 4.;
         let food = (grown
             * (1. + (cold * 0.05 + silo * 0.035).min(0.20))
+            * t.event_food()
             * if t.hazard_days[7] > 0 { 0.5 } else { 1. })
         .round()
             + prev.ordered_food as f64;
@@ -1777,6 +1885,10 @@ impl Census {
                 }
                 _ => continue,
             };
+            // T489 L76478–82 includes offline roots in potential capacity.
+            // They contribute neither employees nor weighted utilization.
+            potential += n;
+            next.hiring.insert(i, (c.kind, 0));
             accounts.push((i, n, 0., 0.));
         }
         accounts.sort_unstable_by_key(|a| a.0);
@@ -1801,8 +1913,8 @@ impl Census {
             steel_used: ship_steel.round() as i32,
             accelerated,
             cycle: CycleInputs {
-                util: rate(staff, potential as f64),
-                fill,
+                util: fix(rate(utilization_weight, potential as f64), 1e4),
+                fill: fix(fill, 1e4),
                 power_service,
                 reserve: grid_reserve,
                 overload,
@@ -1829,7 +1941,7 @@ pub(super) struct Close {
     pub steel: i32,
     pub steel_used: i32,
     pub accelerated: Vec<usize>,
-    cycle: CycleInputs,
+    pub(super) cycle: CycleInputs,
     pub industrial_employed: f64,
 }
 fn consume(stock: &mut f64, request: f64) -> f64 {
@@ -1845,7 +1957,7 @@ impl Quota {
         n
     }
 }
-struct CycleInputs {
+pub(super) struct CycleInputs {
     util: f64,
     fill: f64,
     power_service: f64,
@@ -1871,28 +1983,32 @@ impl Close {
         )
     }
     // L76519–47, L76554–59. Use evening dispatch and the rolling road
-    // histogram. Night activity retains its neutral fallback.
+    // histogram. T487 publishes commerce activity to three places.
     pub(super) fn cycle(&mut self, net: i32) {
-        let c = &self.cycle;
-        let r = &self.report;
-        let s = &mut self.state;
+        self.cycle
+            .settle(&mut self.state, &mut self.report, self.jobs, net);
+    }
+}
+
+impl CycleInputs {
+    pub(super) fn redispatch(&mut self, service: f64, reserve: f64) {
+        self.power_service = service;
+        self.reserve = reserve;
+    }
+    pub(super) fn settle(&self, s: &mut MarketState, r: &mut MarketReport, jobs: i32, net: i32) {
+        let c = self;
         let emp = r.employment;
         let supply = r.supply.iter().sum::<f64>() / 6.;
         let log = sat((r.logistics - 0.35) / 0.65);
-        let demand = fix(
-            0.24 * sat((r.purchasing - 0.45) / 0.85)
-                + 0.20 * emp
-                + 0.18 * sat(r.utilization / 1.05)
-                + 0.14 * r.supply[GOODS]
-                + 0.12 * r.supply[FOOD]
-                + 0.08 * sat((r.affordability - 0.55) / 0.65)
-                + 0.04 * 0.55,
-            1e4,
-        );
-        let production = fix(
-            c.util * 0.38 + c.fill * 0.20 + log * 0.18 + supply * 0.16 + c.power_service * 0.08,
-            1e4,
-        );
+        let demand = 0.24 * sat((r.purchasing - 0.45) / 0.85)
+            + 0.20 * emp
+            + 0.18 * sat(r.utilization / 1.05)
+            + 0.14 * r.supply[GOODS]
+            + 0.12 * r.supply[FOOD]
+            + 0.08 * sat((r.affordability - 0.55) / 0.65)
+            + 0.04 * sat(r.night_activity.unwrap_or(0.55));
+        let production =
+            c.util * 0.38 + c.fill * 0.20 + log * 0.18 + supply * 0.16 + c.power_service * 0.08;
         let stress = (1. - emp) * 0.34
             + r.pressure * 0.28
             + sat((r.living - 1.) / 0.38) * 0.20
@@ -1900,7 +2016,7 @@ impl Close {
         let inventory = c.stock.map(|x| sat((x - 0.72) / 0.60)).iter().sum::<f64>() / 3.;
         let supply_stress =
             (1. - supply) * 0.55 + (1. - log) * 0.25 + (1. - c.power_service) * 0.20;
-        let capacity = 0.30 * sat(r.vacancies / self.jobs.max(1) as f64)
+        let capacity = 0.30 * sat(r.vacancies / jobs.max(1) as f64)
             + 0.28 * sat((r.occupancy - 0.92) / 0.08).max(r.pressure)
             + 0.22 * c.overload
             + 0.20 * sat((0.20 - c.reserve) / 0.20);
@@ -1925,7 +2041,11 @@ impl Close {
         if s.history.len() == 7 {
             s.history.remove(0);
         }
-        s.history.push(fix(now, 1e6));
+        // T490 L76529–30 uses the unrounded current observation against
+        // seven previously published (four decimal place) components.
+        let demand = fix(demand, 1e4);
+        let production = fix(production, 1e4);
+        s.history.push((demand + production + fix(emp, 1e4)) / 3.);
         let emergency = c.power_service < 0.45 || emp < 0.45 || pulse < 0.25;
         let weak = matches!(s.cycle, 3 | 4);
         let want = if emergency {
@@ -1978,13 +2098,13 @@ impl Close {
                 s.count = 0;
             }
         }
-        self.report.indicators = Some([
+        r.indicators = Some([
             demand,
             production,
             fix(supply_stress, 1e4),
             fix(capacity, 1e4),
         ]);
-        self.report.cycle = s.cycle;
+        r.cycle = s.cycle;
     }
 }
 
@@ -2050,6 +2170,38 @@ mod tests {
         let neutral = c.settle(&t, 8, 0, |_, _| 0.05, (0, 1., 0.25));
         assert_eq!(neutral.report.imports, second.report.imports);
         assert_eq!(neutral.report.import_cost, 7);
+    }
+    #[test]
+    fn t512_next_day_rent_uses_local_capacity_gap_and_expires_on_rescan() {
+        let mut town = Town::blank();
+        let mut stats = town.stats();
+        let mut state = MarketState {
+            housing_demands: [0.063, 0.068, 0., 0.],
+            ..Default::default()
+        };
+        for (i, density, access) in [(1, 2, 54), (2, 3, 54), (3, 3, 51)] {
+            town.cells[i] = Cell {
+                kind: Home,
+                level: 1,
+            };
+            town.opportunity_scores.insert(i, access);
+            state.plots.insert(i, (density, 0));
+            stats.market.land_snapshot.insert(i, 128.);
+        }
+        assert_eq!(state.housing_adjustment_at(1), 1.);
+        state.scan_sites(&town, &stats);
+        assert_eq!(state.site_options, BTreeMap::from([(1, 770), (2, 1234)]));
+        assert_eq!(state.housing_adjustment_at(3), 1.);
+        let mut loaded: MarketState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(loaded.valid());
+        let cost = loaded.housing_adjustment_at(2) * 1.010447843492019;
+        assert!((cost - 1.0235402162001452).abs() < 1e-12);
+        loaded.housing_demands = [0.033, 0.038, 0., 0.];
+        loaded.scan_sites(&town, &stats);
+        assert!(loaded.site_options.is_empty());
+        loaded.site_options.insert(1, 10_001);
+        assert!(!loaded.valid());
     }
     #[test]
     fn t488_homes_use_current_occupancy_once_for_residents_and_tax() {

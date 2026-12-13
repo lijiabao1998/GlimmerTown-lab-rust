@@ -16,6 +16,7 @@ pub(crate) fn fixed(value: f64, scale: f64) -> f64 {
     }
 }
 
+pub(crate) mod city_event;
 mod daily;
 mod disasters;
 mod grid;
@@ -228,6 +229,8 @@ pub struct Town {
     immigration: u8,
     pub market: daily::MarketState,
     close: Option<daily::CensusClose>,
+    #[serde(default)]
+    pub(crate) event: city_event::CityEvent,
     pub recovery: disasters::Recovery,
     pub hazard_days: [u8; 10],
     #[serde(skip)]
@@ -280,6 +283,7 @@ impl Default for Town {
             immigration: 0,
             market: Default::default(),
             close: None,
+            event: Default::default(),
             recovery: Default::default(),
             hazard_days: [0; 10],
             policy: Default::default(),
@@ -553,13 +557,12 @@ impl Town {
                 .sick_days
                 .iter()
                 .any(|(i, &v)| v == 0 || !self.ailments.contains(i))
-            || self.deaths.iter().any(|(&i, &v)| {
-                i >= self.cells.len()
-                    || v >= 10
-                    || self.ailments.contains(&i)
-                    || self.cells[i].kind != Home
-            })
+            || self
+                .deaths
+                .iter()
+                .any(|(&i, &v)| i >= self.cells.len() || v >= 10 || self.cells[i].kind != Home)
             || !self.market.valid()
+            || !self.event.valid()
             || !self.valid_recovery()
             || [self.food, self.goods, self.waste, self.steel, self.fuel]
                 .iter()
@@ -905,6 +908,7 @@ impl Town {
 
     pub fn place(&mut self, i: usize, k: Kind) -> Result<(), &'static str> {
         self.can_place(i, k)?;
+        self.recovery.assessed_pollution.clear();
         if k.is_road() || self.cells[i].kind.is_road() {
             self.mobility_load.clear();
         }

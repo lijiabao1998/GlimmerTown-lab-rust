@@ -46,10 +46,44 @@ impl Paths {
         self.0[k].get(&i).map_or(INF, |&u| u as f32 / 100.)
     }
 }
+impl Town {
+    // T502's distance map is cached by network revision, not calendar day.
+    // Only roads and active travel infrastructure change the graph. Avoid
+    // invalidating on every new house or workplace in the district.
+    pub(crate) fn active_route_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.n.hash(&mut h);
+        let active = |id: &str| {
+            id.ends_with("502")
+                || id == "bikeLane"
+                || id.starts_with("station") && id.ends_with("008")
+        };
+        for i in self.occupied() {
+            let kind = self.cells[i].kind;
+            let id = if let Kind::Project(k) = kind {
+                catalog::get(k).id
+            } else {
+                ""
+            };
+            if kind.is_road() || active(id) {
+                (i, id, self.road_closed(i)).hash(&mut h);
+            }
+        }
+        for i in self.layered_sites() {
+            for &k in self.layers(i) {
+                if active(catalog::get(k).id) {
+                    (i, k).hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+}
 impl Graph {
     pub(super) fn new(t: &Town, s: &Stats) -> Self {
         let mut nodes = vec![Node::default(); t.cells.len()];
-        let wet = match t.weather {
+        let wet = match t.mobility_weather() {
             1 => 0.5,
             2 => 1.,
             _ => 0.,

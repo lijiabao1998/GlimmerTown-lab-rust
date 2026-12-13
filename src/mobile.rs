@@ -236,7 +236,7 @@ pub(super) fn notes(p: &mut Canvas, f: &mut Type, g: &Game) {
 const CHIP: u32 = 0x141d32;
 const INSET: u32 = 0x0b1120;
 
-fn amount(value: i32) -> String {
+pub(super) fn amount(value: i32) -> String {
     let n = value.unsigned_abs();
     let sign = if value < 0 { "-" } else { "" };
     match n {
@@ -247,8 +247,7 @@ fn amount(value: i32) -> String {
     }
 }
 
-fn counter_icon(p: &mut Canvas, x: i32, i: usize, happiness: i32) {
-    let y = 16;
+pub(super) fn counter_icon(p: &mut Canvas, x: i32, y: i32, i: usize, happiness: i32) {
     match i {
         0 => {
             p.rect(x - 2, y - 5, 5, 2, GOLD);
@@ -290,51 +289,47 @@ fn counter_icon(p: &mut Canvas, x: i32, i: usize, happiness: i32) {
     }
 }
 
-fn season_icon(p: &mut Canvas, x: i32, season: usize, weather: u8, hour: i32) {
+pub(super) fn season_icon(p: &mut Canvas, x: i32, y: i32, season: usize, weather: u8, hour: i32) {
     let leaves = [0x82d57c, 0x3db685, 0xeaa349, 0xc6dff8][season];
-    p.line(x, 49, x, 43, 0x9bba68);
-    p.ellipse(x - 2, 42, 3, 1, leaves);
-    p.ellipse(x + 2, 44, 2, 1, leaves);
-    p.rect(x - 2, 49, 5, 1, 0xca9859);
+    p.line(x, y + 4, x, y - 2, 0x9bba68);
+    p.ellipse(x - 2, y - 3, 3, 1, leaves);
+    p.ellipse(x + 2, y - 1, 2, 1, leaves);
+    p.rect(x - 2, y + 4, 5, 1, 0xca9859);
     let x = x + 16;
     if matches!(weather, 1..=3) {
-        p.ellipse(x, 43, 4, 3, 0xe1ecf9);
-        p.rect(x - 6, 43, 12, 3, 0x9cafc9);
+        p.ellipse(x, y - 2, 4, 3, 0xe1ecf9);
+        p.rect(x - 6, y - 2, 12, 3, 0x9cafc9);
         for dx in [-3, 0, 3] {
             if weather == 2 {
-                p.pixel(x + dx, 48, PAPER);
+                p.pixel(x + dx, y + 3, PAPER);
             } else {
-                p.line(x + dx, 47, x + dx - 1, 49, 0x65b9f1);
+                p.line(x + dx, y + 2, x + dx - 1, y + 4, 0x65b9f1);
             }
         }
     } else if (6..18).contains(&hour) {
-        p.ellipse(x, 45, 4, 4, 0xffc54f);
-        p.rect(x - 5, 45, 11, 1, GOLD);
-        p.rect(x, 40, 1, 11, GOLD);
-        p.ellipse(x, 45, 3, 3, GOLD);
+        p.ellipse(x, y, 4, 4, 0xf69139);
+        p.rect(x - 5, y, 11, 1, GOLD);
+        p.rect(x, y - 5, 1, 11, GOLD);
+        p.ellipse(x, y, 3, 3, GOLD);
     } else {
-        p.ellipse(x, 45, 4, 5, 0xe1dcaa);
-        p.ellipse(x + 2, 43, 3, 4, CHIP);
+        p.ellipse(x, y, 4, 5, 0xf4e9ac);
+        p.ellipse(x + 2, y - 2, 3, 4, CHIP);
     }
 }
 
-pub(super) fn status(p: &mut Canvas, f: &mut Type, g: &Game, cash: &str, _calendar: &str) {
+pub(super) fn status(p: &mut Canvas, f: &mut Type, g: &Game, cash: &str, date: &str) {
     let t = &g.state.town;
     let stats = &g.stats;
     p.rect(0, 0, p.w, 61, INSET);
     p.rect(0, 61, p.w, 1, LINE);
     let rating = goals::stars(stats);
-    let bank = if t.sandbox {
-        cash.to_owned()
-    } else {
-        amount(t.cash)
-    };
+    let bank = cash.to_owned();
     for (i, (label, color)) in [
         (bank, if t.cash < 0 { RED } else { GOLD }),
         (amount(stats.pop), PAPER),
         (format!("{}%", stats.happy), PAPER),
         (
-            if stats.pop < 50 {
+            if rating == 0 {
                 "–".to_owned()
             } else {
                 rating.to_string()
@@ -347,24 +342,20 @@ pub(super) fn status(p: &mut Canvas, f: &mut Type, g: &Game, cash: &str, _calend
     {
         let x = 4 + i as i32 * 77;
         p.panel(x, 4, 74, 24, CHIP);
-        let mut size = 12;
+        let mut size = 11;
         while size > 9 && text_width(&label, size) > 52 {
             size -= 1;
         }
         let left = x + (74 - text_width(&label, size) - 15) / 2;
-        counter_icon(p, left + 5, i, stats.happy);
+        counter_icon(p, left + 5, 16, i, stats.happy);
         f.draw(p, left + 15, 15 - size / 2, size as u16, color, &label);
     }
 
     p.panel(4, 33, 151, 24, CHIP);
-    let day = t.day.saturating_sub(1);
     let hour = g.state.hour as i32;
-    let date = format!("第{}年 第{}天", day / 360 + 1, day % 360 + 1);
-    season_icon(p, 16, goals::season(t.day), t.weather, hour);
-    f.draw(p, 42, 39, 10, PAPER, &date);
-    if text_width(&date, 10) < 80 {
-        f.draw(p, 123, 39, 10, SOFT, &format!("{hour:02}時"));
-    }
+    let left = 4 + (151 - text_width(date, 10) - 32) / 2;
+    season_icon(p, left + 5, 45, goals::season(t.day), t.weather, hour);
+    f.draw(p, left + 32, 39, 10, PAPER, date);
     p.panel(158, 33, 151, 24, 0x334263);
     p.panel(159, 34, 149, 22, 0x182137);
     for (i, color) in [0x58c470, 0x559be6, 0xe9b74e].into_iter().enumerate() {
@@ -377,6 +368,7 @@ pub(super) fn status(p: &mut Canvas, f: &mut Type, g: &Game, cash: &str, _calend
     // just the compact demand bars, as in the portrait reference.
     if g.tool.is_some() {
         f.draw(p, 164, 39, 10, GOLD, &shorten(name(g.tool), 5));
+        f.draw(p, 260, 39, 10, SOFT, &format!("{hour:02}時"));
     }
 }
 
@@ -445,9 +437,15 @@ pub(super) fn city_button(p: &mut Canvas, f: &mut Type, g: &Game, b: &Button) ->
             }
         }
         Open(Page::Layers) => {
-            p.panel(b.x, b.y, b.w, b.h, if hot { BUTTON_BG } else { TILE });
-            crate::icons::icon(p, b.x + 14, y, b.action);
-            center(p, f, x + 10, y - 7, 12, PAPER, &shorten(&b.label, 4));
+            p.panel(
+                b.x + 2,
+                b.y + 2,
+                b.w - 4,
+                b.h - 4,
+                if hot { BUTTON_BG } else { NAVY },
+            );
+            crate::icons::small(p, b.x + 16, y, b.action);
+            center(p, f, x + 10, y - 6, 11, PAPER, &shorten(&b.label, 4));
         }
         Select(None) | Select(Some(Clear)) | Undo | Rotate | Open(Page::Catalog) => {
             let build = b.action == Open(Page::Catalog);
@@ -462,10 +460,10 @@ pub(super) fn city_button(p: &mut Canvas, f: &mut Type, g: &Game, b: &Button) ->
             } else {
                 PAPER
             };
-            let active = hot || selected || build;
-            let w = if build { 60 } else { 56 };
+            let active = hot || build;
+            let w = if build { 56 } else { 50 };
             let bg = if active { BUTTON_BG } else { 0x1b263d };
-            if build || selected {
+            if build {
                 p.panel(x - w / 2 - 1, y - 27, w + 2, 54, mix(NAVY, accent, 145));
             }
             p.panel(x - w / 2, y - 26, w, 52, bg);
@@ -473,9 +471,14 @@ pub(super) fn city_button(p: &mut Canvas, f: &mut Type, g: &Game, b: &Button) ->
                 p.rect(x - 7, y - 11, 15, 3, GOLD);
                 p.rect(x - 1, y - 17, 3, 15, GOLD);
             } else {
-                crate::icons::icon(p, x, y - 9, b.action);
+                crate::icons::icon(p, x, y - 11, b.action);
             }
-            center(p, f, x, y + 5, 12, accent, &b.label);
+            if b.action == Select(None) {
+                center(p, f, x, y + 1, 10, accent, &b.label);
+                center(p, f, x, y + 12, 9, GOLD, "拖曳平移");
+            } else {
+                center(p, f, x, y + 4, 11, accent, &b.label);
+            }
         }
         _ => return false,
     }
@@ -496,6 +499,39 @@ mod tests {
         assert_eq!(amount(i32::MIN), "-2.1B");
         for n in [0, 390, 3_000, -999_999, i32::MAX] {
             assert!(text_width(&amount(n), 9) + 15 < 74);
+        }
+    }
+
+    #[test]
+    fn minimap_frame_matches_phone_crop_and_desktop_picks() {
+        let mut g = Game::default();
+        let n = g.state.town.n;
+        g.view.n = n;
+        g.view.zoom = 3.;
+        g.view.pan = (0, 0);
+        g.state.pin = None;
+        for (narrow, width, height) in [(true, 390, 844), (false, 1280, 800)] {
+            g.narrow = narrow;
+            let (left, top, side) = minimap_bounds(narrow);
+            assert_eq!(minimap_pick(left, top, n, narrow), Some(0));
+            assert_eq!(minimap_pick(left + side, top, n, narrow), None);
+            assert_eq!(minimap_pick(left, top + side, n, narrow), None);
+            assert_eq!(
+                minimap_pick(left + side / 2, top + side / 2, n, narrow),
+                Some(n / 2 * n + n / 2)
+            );
+            let mut canvas = Canvas::new(width, height);
+            for turn in 0..4 {
+                g.view.turn = turn;
+                minimap(&mut canvas, &g);
+                let i = g
+                    .view
+                    .pick(640 - width / 2, 400 - height / 2)
+                    .expect("centred viewport corner");
+                let cx = left + (((2 * (i % n) + 1) * side as usize) / (2 * n)) as i32;
+                let cy = top + (((2 * (i / n) + 1) * side as usize) / (2 * n)) as i32;
+                assert_eq!(canvas.rgb[(cy * width + cx) as usize], 0xe5f3dc);
+            }
         }
     }
 

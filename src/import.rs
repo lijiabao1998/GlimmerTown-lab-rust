@@ -103,6 +103,8 @@ struct Lab {
     ctr: Option<String>,
     fl: Option<String>,
     cm: Option<String>,
+    cmd: Option<String>,
+    ab: Option<String>,
     sk: Option<String>,
     skd: Option<String>,
     dt: Option<String>,
@@ -118,6 +120,7 @@ struct Lab {
     star: Option<u8>,
     fuel364: Option<f64>,
     steel364: Option<f64>,
+    cev: Option<extras::Event>,
     aim: Option<u8>,
     aiv470: Option<extras::Mayor>,
     sc: Option<extras::Campaign>,
@@ -231,8 +234,8 @@ fn share_bytes(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// A channel consists of single ASCII values, using ':' through '=' for trees
-// 10 through 13. A z=1 run is asterisk + count + comma + one encoded byte.
+// Each cell is one ASCII value offset by '0'. Trees extend to '=' (13)
+// and crime clocks to '?' (15). A z=1 run is asterisk + count + comma + one encoded byte.
 // Check each count before extending the output, including the final run.
 fn expand(s: &str, len: usize, packed: bool, max: u8) -> Result<Vec<u8>, &'static str> {
     let mut bytes = s.bytes().peekable();
@@ -361,7 +364,6 @@ impl Lab {
         // chosen by the terrain generator's dry/wet map retry loop.
         town.seed = seed;
         town.day = self.day;
-        town.resume_lab();
         town.sandbox = true; // Placement rebuilds indexes, without charging twice.
         for (i, cell) in town.cells.iter_mut().enumerate() {
             let (kind, level) = match ground[i] {
@@ -481,10 +483,11 @@ impl Lab {
                 }
                 town.market.plots.insert(i, plot);
             }
-            if zone
+            if (zone || kind == Tower)
                 && skipped == before
                 && let Some(v) = artwork
                 && (0.0..12.0).contains(&v)
+                && (kind != Tower || v < 5.)
                 && v.fract() == 0.0
             {
                 town.styles.insert(i, v as u8);
@@ -504,6 +507,10 @@ impl Lab {
                 skipped += 1;
             }
         }
+        // The native placement helper rolls a new tower style. A loaded
+        // building already has its variant (L106065), so these temporary
+        // draws must not advance the resumed L106030/96 weather stream.
+        town.resume_lab();
         town.sandbox = difficulty == 3;
         town.cash = self.money;
         town.goods = goods.round() as i32;
@@ -870,6 +877,78 @@ mod tests {
     }
 
     #[test]
+    fn imported_tower_preserves_variant_and_weather_rng() {
+        let mut v = city();
+        v["day"] = json!(7);
+        v["seed"] = json!(777);
+        v["bl"][1][3] = json!(4);
+        let tower = parse(&v.to_string()).unwrap().town;
+        assert_eq!(tower.styles.get(&2), Some(&4));
+        v["bl"] = json!([]);
+        let bare = parse(&v.to_string()).unwrap().town;
+        for t in [tower, bare] {
+            // First Mulberry32 sample after 777 ^ 7 is 0.1940457...
+            assert_eq!(t.sequence.state, 1_831_566_595);
+            let sequence = serde_json::to_value(t.sequence).unwrap();
+            assert_eq!(sequence["remaining"], 3);
+        }
+    }
+
+    #[test]
+    fn imported_insurance_preserves_only_valid_completed_work() {
+        let mut city = city();
+        let key = crate::council::policy_index("insurance")
+            .unwrap()
+            .to_string();
+        for (reported, expected) in [
+            (None, None),
+            (Some(9.989), None),
+            (Some(9.990), Some(9990)),
+            (Some(10.517), Some(10517)),
+            (Some(11.), Some(11000)),
+            (Some(11.001), None),
+        ] {
+            city["p504"] = json!({"v":1,"programs":[{
+                "kind":"policy","key":"insurance","old":false,"target":true,
+                "status":"active","created":5,"activated":18,"work":reported
+            }]});
+            let state = parse(&city.to_string()).unwrap();
+            let restored = serde_json::to_value(state.council).unwrap();
+            let plan = &restored["plans"][&key];
+            assert_eq!(plan["work"], 10000);
+            assert_eq!(plan["completed_work"].as_u64(), expected);
+        }
+    }
+
+    #[test]
+    fn policy_cooldown_uses_the_effective_change_not_approval() {
+        let mut v = city();
+        v["p504"] = json!({"v":1,"programs":[
+            {"kind":"policy","key":"taxR","old":1.1,"target":1.4,"work":1.625,
+             "created":85,"activated":0,"status":"implementing"},
+            {"kind":"policy","key":"insurance","old":false,"target":true,
+             "created":5,"activated":18,"status":"active","nextReview":108}
+        ]});
+        let insurance = crate::council::policy_index("insurance")
+            .unwrap()
+            .to_string();
+        let changes = |v: &serde_json::Value| {
+            let s = parse(&v.to_string()).unwrap();
+            assert!(s.valid());
+            serde_json::to_value(s.council).unwrap()["last_changes"].clone()
+        };
+        let initial = changes(&v);
+        assert_eq!(initial[&insurance], 18);
+        assert!(initial.get("0").is_none());
+        v["aiv470"] = json!({"pl":{"insurance":32,"taxR":44,"taxI":-999,
+            "taxC":300,"unknown":10,"completeStreets":0}});
+        let recorded = changes(&v);
+        assert_eq!(recorded[&insurance], 32);
+        assert_eq!(recorded["0"], 44);
+        assert_eq!(recorded.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
     fn web_programs_keep_pending_work_and_research_without_new_spending() {
         let mut v = city();
         v["spec386"] = json!("green");
@@ -936,6 +1015,91 @@ mod tests {
     }
 
     #[test]
+    fn t299_lab_event_restores_only_remaining_days_and_survives_native_save() {
+        let mut v = city();
+        for off in [json!(0), json!({"i":-1,"d":2}), json!({"i":61,"d":1})] {
+            v["cev"] = off;
+            let t = parse(&v.to_string()).unwrap().town;
+            assert_eq!(t.event_happy(), 0.);
+            assert_eq!(t.event_income(10.25), 10.25);
+        }
+        v["cev"] = json!({"i":18,"d":2});
+        let s = parse(&v.to_string()).unwrap();
+        let raw = serde_json::to_vec(&s).unwrap();
+        let mut restored: State = serde_json::from_slice(&raw).unwrap();
+        assert!(restored.valid());
+        let t = &mut restored.town;
+        assert_eq!(t.event_happy(), 0.05);
+        assert_eq!(t.event_food(), 1.6);
+        assert_eq!(t.event_income(15.5), 19.);
+        t.step_event(0);
+        assert_eq!(t.event_happy(), 0.05);
+        t.day += 1;
+        t.step_event(0);
+        assert_eq!(t.event_happy(), 0.);
+        v["cev"] = json!({"i":37});
+        let mut t = parse(&v.to_string()).unwrap().town;
+        assert_eq!(t.event_happy(), -0.03);
+        t.step_event(0);
+        assert_eq!(t.event_happy(), 0.);
+    }
+
+    #[test]
+    fn t71_crime_clocks_and_abandonment_round_trip_independently() {
+        let v = json!({
+            "v":1,"z":1,"n":36,"seed":777,"day":31,"money":1500,
+            "ter":"*1296,2","tre":"*1296,0","rd":"*1296,0","zn":"000001*1290,0",
+            "bl":[[0,1,1,0,20],[1,2,2,0,20],[2,3,1,0,20],[3,1,1,0,20],
+                  [4,5,1,0,20],[6,33,1,0,20],[8,1,1,0,20]],
+            "cm":"1110*1292,1","cmd":":>??*1292,?","ab":"0011*4,10*1287,1"
+        });
+        let loaded = parse(&v.to_string()).unwrap();
+        let saved = serde_json::to_vec(&loaded).unwrap();
+        let restored: State = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.valid());
+        let r = &restored.town.recovery;
+        // Only occupied residential, shop and factory roots qualify.
+        // Ignore a power plant, empty zoning and all merged tower cells.
+        assert_eq!(r.crime.iter().copied().collect::<Vec<_>>(), [0, 1, 2, 8]);
+        assert_eq!(r.crime_days.len(), 4);
+        for (i, days) in [(0, 10), (1, 14), (2, 15), (8, 15)] {
+            assert_eq!(r.crime_days.get(&i), Some(&days));
+        }
+        // Tile 3 was cleared after abandonment. Tile 8 reached the
+        // threshold but has not yet failed its daily probability check.
+        assert_eq!(r.abandoned.iter().copied().collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn t71_legacy_and_uncompressed_channels_are_bounded() {
+        let mut v = city();
+        v["cm"] = json!("0001*5180,0");
+        let legacy = parse(&v.to_string()).unwrap();
+        let r = &legacy.town.recovery;
+        assert!(r.crime.contains(&3));
+        assert!(r.crime_days.is_empty() && r.abandoned.is_empty());
+        let v = json!({
+            "v":1,"z":0,"n":72,"seed":777,"day":31,"money":1500,
+            "ter":"2".repeat(5184),"tre":"0".repeat(5184),
+            "rd":"0".repeat(5184),"zn":"0".repeat(5184),
+            "bl":[[3,1,2,0,20],[4,2,1,0,20]],
+            "cm":format!("00011{}", "0".repeat(5179)),
+            "cmd":format!("000?{}", "0".repeat(5180)),
+            "ab":format!("0001{}", "0".repeat(5180))
+        });
+        let loaded = parse(&v.to_string()).unwrap();
+        assert_eq!(loaded.town.recovery.crime_days.get(&3), Some(&15));
+        assert!(loaded.town.recovery.abandoned.contains(&3));
+        assert!(loaded.town.recovery.crime.contains(&4));
+        assert!(!loaded.town.recovery.crime_days.contains_key(&4));
+        for (key, bad) in [("cmd", "*5184,@"), ("cmd", "*5183,0"), ("ab", "*5184,2")] {
+            let mut malformed = city();
+            malformed[key] = json!(bad);
+            assert!(parse(&malformed.to_string()).is_err());
+        }
+    }
+
+    #[test]
     fn web_disasters_and_household_clocks_round_trip_separately() {
         let mut v = city();
         v["bl"][2] = json!([3, 1, 2, 1, 30, 2, 2, 1]);
@@ -982,9 +1146,7 @@ mod tests {
 
     // The ignored fixture is exactly GV.save()'s slot text from a new QA
     // profile. Keep the web controls in lockstep with qa/save-probe.mjs.
-    #[test]
-    #[ignore = "Run node qa/save-probe.mjs against T793 first"]
-    fn lab_t793_raw_d7_to_d8() {
+    fn load_isolated_d7() -> crate::game::Game {
         use crate::{
             game::{Action, Game, Page},
             goals::Mode,
@@ -1004,6 +1166,13 @@ mod tests {
         g.refresh();
         assert_eq!(g.state.town.n, 72);
         assert_eq!(g.state.town.seed, 777);
+        g
+    }
+
+    #[test]
+    #[ignore = "Run node qa/save-probe.mjs against T793 first"]
+    fn lab_t793_raw_d7_to_d8() {
+        let mut g = load_isolated_d7();
         let policy = crate::council::policy_index("insurance")
             .unwrap()
             .to_string();
@@ -1057,6 +1226,157 @@ mod tests {
             assert_eq!(last["data"][0][0], t.cash);
             assert_eq!((t.cash, actual_work), (cash, work), "T793 day {day}");
         }
+    }
+
+    // T793 L107031/34 saves accumulated work even after reaching 100%.
+    // Compare raw milli-days, including the final implementation increment.
+    #[test]
+    #[ignore = "Generate the D7 fixture and daily closes with node qa/save-probe.mjs"]
+    fn lab_t793_continuation_through_day60() {
+        use std::fmt::Write as _;
+
+        // Only synthetic counters and station indices leave this test.
+        fn numeric(v: &serde_json::Value) -> String {
+            match v {
+                serde_json::Value::Array(stops) => stops
+                    .iter()
+                    .map(|i| i.as_u64().unwrap().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                serde_json::Value::Bool(value) => u8::from(*value).to_string(),
+                _ => v.as_i64().unwrap().to_string(),
+            }
+        }
+        const FIELDS: [&str; 18] = [
+            "day",
+            "cash",
+            "bus",
+            "insurance",
+            "work",
+            "started",
+            "activated",
+            "lastChange",
+            "next",
+            "review",
+            "verdict",
+            "ledger",
+            "days",
+            "first",
+            "last",
+            "close",
+            "pop",
+            "happy",
+        ];
+        let mut csv = String::new();
+        for field in FIELDS {
+            write!(csv, "lab_{field},rust_{field},").unwrap();
+        }
+        csv.push_str("matched_fields\n");
+        let mut g = load_isolated_d7();
+        let policy = crate::council::policy_index("insurance")
+            .unwrap()
+            .to_string();
+        let trace: Vec<serde_json::Value> = serde_json::from_slice(
+            &fs::read("target/reference/lab-t793-seed777-closes.json")
+                .expect("Generate daily closes with node qa/save-probe.mjs"),
+        )
+        .expect("T793 daily closes");
+        assert_eq!(trace.len(), 54);
+        let mut first = None;
+        let mut matches = 0;
+        for (i, lab) in trace.iter().enumerate() {
+            let day = i as u32 + 7;
+            if i != 0 {
+                g.tick(0.9);
+            }
+            assert_eq!(lab["day"], day);
+            assert!(!g.allow_disk && g.state.valid());
+            let s = &g.state;
+            if day == 7 {
+                assert_eq!(s.town.sequence.state, 1_831_566_595);
+            }
+            let life = serde_json::to_value(&s.life).unwrap();
+            let line = life["network"]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["mode"] == "Bus" && r["slot"] == 2)
+                .expect("Bus 2");
+            let council = serde_json::to_value(&s.council).unwrap();
+            let plan = &council["plans"][&policy];
+            let history = serde_json::to_value(&s.observatory).unwrap();
+            let daily = history["daily"].as_array().unwrap();
+            let close = &daily.last().unwrap()["data"];
+            let work = (lab["policy"][2].as_f64().unwrap() * 1000.).round() as u64;
+            let raw_work = plan["completed_work"]
+                .as_u64()
+                .unwrap_or_else(|| plan["work"].as_u64().unwrap());
+            let verdict = match lab["verdict"].as_str().unwrap() {
+                "" => 0,
+                "indeterminate" => 4,
+                other => panic!("unexpected insurance verdict {other}"),
+            };
+            let expected = json!({
+                "day":lab["day"], "cash":lab["money"], "bus":lab["bus"],
+                "insurance":lab["policy"][3], "work":work,
+                "started":lab["policy"][1], "activated":lab["activated"],
+                "lastChange":lab["lastChange"],
+                "next":lab["next"], "review":lab["review"], "verdict":verdict,
+                "ledger":lab["ledger"], "days":lab["days"], "first":lab["first"],
+                "last":lab["day"], "close":lab["history"][0], "pop":lab["history"][1],
+                "happy":(lab["history"][3].as_f64().unwrap()*100.).round() as i64
+            });
+            let actual = json!({
+                "day":s.town.day, "cash":s.town.cash, "bus":line["stops"],
+                "insurance":s.town.policy.insurance, "work":raw_work,
+                "started":plan["started"], "activated":plan["live"],
+                "lastChange":council["last_changes"][&policy].as_u64().unwrap_or(0),
+                "next":plan["next"], "review":plan["reviews"], "verdict":plan["verdict"],
+                "ledger":council["history"].as_array().unwrap().len(),
+                "days":daily.len(), "first":daily[0]["day"], "last":daily.last().unwrap()["day"],
+                "close":close[0][0], "pop":close[1][0], "happy":close[1][4]
+            });
+            let diff: Vec<_> = expected
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(k, v)| actual[*k] != **v)
+                .map(|(k, v)| format!("{k} Rust={} Lab={v}", actual[k]))
+                .collect();
+            for field in FIELDS {
+                write!(
+                    csv,
+                    "{},{},",
+                    numeric(&expected[field]),
+                    numeric(&actual[field])
+                )
+                .unwrap();
+            }
+            writeln!(csv, "{}", FIELDS.len() - diff.len()).unwrap();
+            if diff.is_empty() {
+                matches += 1;
+            } else if first.is_none() {
+                let details = format!("D{day} {}", diff.join(", "));
+                println!("First difference: {details}");
+                first = Some(details);
+            }
+            println!(
+                "D{day} {actual} mismatches=[{}] shock={} hazards={:?} rng={}",
+                diff.join(", "),
+                plan["shock"],
+                s.town.hazard_days,
+                s.town.sequence.state
+            );
+        }
+        let dir = Path::new("target/aligned");
+        fs::create_dir_all(dir).unwrap();
+        let out = dir.join("continuation.csv");
+        if let Ok(meta) = fs::symlink_metadata(&out) {
+            assert!(meta.is_file());
+        }
+        fs::write(out, csv).unwrap();
+        println!("T793 D7-60 matched={matches}/54 first={first:?}");
+        assert_eq!(matches, trace.len(), "{first:?}");
     }
 
     // Reproduce the observables measured by qa/save-probe.mjs without a

@@ -26,6 +26,12 @@ impl Town {
     pub(super) fn age_deaths(&mut self) {
         self.deaths.retain(|&i, d| {
             *d = d.saturating_add(1);
+            // L92644–45: the ten-day expiry clears illness too. The site
+            // re-enters today's ordinary sickness draw before mortality.
+            if *d >= 10 {
+                self.ailments.remove(&i);
+                self.sick_days.remove(&i);
+            }
             *d < 10 && self.cells[i].kind == Home && self.cells[i].level > 0
         });
     }

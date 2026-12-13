@@ -150,12 +150,15 @@ impl CensusClose {
     }
 }
 struct Day {
+    cycle: market::CycleInputs,
     accounts: market::Payroll,
     city_happy: f64,
     home_happy: HashMap<usize, f64>,
     pressure: [f64; 3],
     opening_rates: [f64; 3],
     tax_lots: Vec<(usize, usize, f64)>,
+    gross: f64,
+    operating: i64,
     stats: Stats,
     food: i32,
     goods: i32,
@@ -219,6 +222,7 @@ pub(crate) struct ClosingSurvey {
     accounts: market::Payroll,
     census: Stats,
     previous: MarketState,
+    redispatched: bool,
 }
 
 impl Town {
@@ -621,6 +625,7 @@ impl Town {
         if closing && !classic {
             close.state.night_mood =
                 night::feedback(self, &mut close.report, grid.night_coverage, tourists);
+            close.state.safety_last_night = close.report.night_safety;
         }
         let jobs = if classic { jobs } else { close.jobs };
         let (food, goods, steel, fuel, steel_used) = if classic {
@@ -681,11 +686,15 @@ impl Town {
         let rank = self
             .high_rank
             .max(RANKS.partition_point(|&r| r <= points) as i32);
+        // L93671–74. The event multiplies gross receipts before maintenance.
+        // Market revenue is in cents and already nets out the import bill.
+        let gross = close.revenue / 100. + f64::from(close.report.import_cost);
         let income = if classic {
             scale(pop + 2 * pop.min(jobs) + 2 * shops, self.tax) - (cost / 100) as i32
         } else {
             // L93700: carry fractions across days; round the displayed balance.
-            let cents = close.revenue - cost as f64 + self.market.remainder;
+            let cents = close.revenue + (self.event_income(gross) - gross) * 100. - cost as f64
+                + self.market.remainder;
             let (whole, balance) = cash_carry(cents);
             close.state.remainder = balance;
             whole.clamp(-1_000_000_000, 1_000_000_000)
@@ -702,14 +711,19 @@ impl Town {
         } else {
             pressure.map(market::bar)
         };
-        close.cycle(income);
+        if !closing {
+            close.cycle(income);
+        }
         Day {
+            cycle: close.cycle,
             accounts: close.accounts,
             city_happy,
             home_happy,
             pressure,
             opening_rates: close.opening_rates,
             tax_lots: close.tax_lots,
+            gross,
+            operating: grid.operating_cents,
             market: close.state,
             accelerated: close.accelerated,
             stats: Stats {
@@ -961,16 +975,68 @@ impl Town {
         survey.census.market.access_snapshot = access;
         survey.census.market.parking_snapshot = parking;
         let mut next = std::mem::replace(&mut self.market, survey.previous);
+        if survey.redispatched {
+            let view = &mut survey.census;
+            // The live census is recomputed only for the financial survey.
+            // T489 already published the morning totals in CensusClose.
+            let pay = &mut view.market;
+            pay.workers = (f64::from(view.pop) * 0.60).round() as i32;
+            pay.employed = survey.accounts.iter().map(|q| q.2).sum();
+            pay.vacancies = (f64::from(view.jobs) - pay.employed).max(0.);
+            view.market
+                .residents
+                .retain(|i, _| view.powered.contains(i));
+            view.market
+                .active_positions
+                .retain(|i, _| view.powered.contains(i));
+            for &(i, _, employed, _) in &survey.accounts {
+                if survey.openings.contains(&i) && employed > 0. {
+                    view.market.active_positions.insert(i, employed);
+                }
+            }
+        }
         next.balance(self, &survey.census, &survey.openings, &survey.accounts);
         self.market = next;
     }
 
     pub(crate) fn tick_before_survey(&mut self) -> Option<ClosingSurvey> {
-        self.repair_step();
+        // T493 advances work on the incoming day before dispatch.
+        self.repair_for_day(self.day.saturating_add(1));
+        if self.n != N {
+            self.step_event(self.close.as_ref().map_or(0, |last| last.pop));
+        }
+        #[cfg(test)]
+        self.trace_draws(0);
+        self.forecast();
+        #[cfg(test)]
+        self.trace_draws(10);
         self.roll_commute();
         self.age_deaths();
         let mut d = self.evaluate(true);
         let s = &d.stats;
+        // The morning inspection must still show zero tax for a suspended
+        // home. Keep its assessed value separately if it can reopen today.
+        let suspended: Vec<_> = s
+            .market
+            .residents
+            .iter()
+            .filter_map(|(&i, &people)| {
+                if !self.tax_suspended(i)
+                    || self.cells[i].kind != Home
+                    || self.towers.contains_key(&i)
+                {
+                    return None;
+                }
+                let wealth = self.market.plots.get(&i).map_or(1, |p| p.1 as usize);
+                let land = market::land_at(self, i, &s.coverage, &s.fumes);
+                Some((
+                    i,
+                    f64::from(people)
+                        * [0.60, 1., 1.50][wealth]
+                        * (1. + (land - 128.) / 128. * 0.15),
+                ))
+            })
+            .collect();
         self.cash = self.cash.saturating_add(s.income);
         if self.n == N {
             self.cash = self.cash.max(0);
@@ -1031,7 +1097,12 @@ impl Town {
             }
         }
         self.day = self.day.saturating_add(1);
+
+        #[cfg(test)]
+        self.trace_draws(11);
         self.weather_step(s);
+        #[cfg(test)]
+        self.trace_draws(1);
         // T137 L93168 follows the city aggregates and food purchases.
         // Only infected homes carry this deduction into today's upgrades.
         for i in &self.recovery.sick {
@@ -1040,6 +1111,8 @@ impl Town {
             }
         }
         let opened = self.growth(&d);
+        #[cfg(test)]
+        self.trace_draws(2);
         if self.n != N {
             let mut snapshot = BTreeMap::new();
             let survey_day = self.day == 2
@@ -1059,6 +1132,8 @@ impl Town {
         let s = &d.stats;
         self.redevelop(s);
         self.daily_risks(s, &opened);
+        #[cfg(test)]
+        self.trace_draws(9);
         if self.n != N {
             // L76413, L90805–16 and L93311–20. Wealth changes at birth,
             // on upgrade and by at most one band on the monthly review.
@@ -1120,27 +1195,57 @@ impl Town {
                     profile.1 = target.clamp(profile.1.saturating_sub(1), profile.1 + 1);
                 }
             }
+            // L103632–33, L103652. A new power incident invalidates dispatch
+            // immediately. Payroll is already fixed, but newly unpowered
+            // sites lose their taxes and the plant's operating bill changes.
+            let revised = self.lost_generation_today().then(|| self.supply());
+            let op_delta = revised
+                .as_ref()
+                .map_or(0, |g| d.operating - g.operating_cents);
+            // L76523–47: use the last dispatch, even if an incident
+            // occurred after payroll. Count this day exactly once.
+            if let Some(g) = &revised {
+                d.cycle.redispatch(g.power_service, g.reserve_margin);
+            }
             let previous = std::mem::replace(&mut self.market, d.market);
             // L93605–10 assesses existing and new sites *after* fires and
             // outbreaks. Keep the staffing and land values used this morning.
             let mut tax = market::Census::opening_tax(self, s, &opened, d.opening_rates);
+            for (i, base) in suspended {
+                if !self.tax_suspended(i) && !self.recovery.ruins.contains(&i) {
+                    tax[0] += base * d.opening_rates[0];
+                }
+            }
             for (i, sector, base) in d.tax_lots {
-                if self.tax_suspended(i) || self.recovery.ruins.contains(&i) {
+                if self.tax_suspended(i)
+                    || self.recovery.ruins.contains(&i)
+                    || revised.as_ref().is_some_and(|g| !g.powered.contains(&i))
+                {
                     tax[sector] -= base * d.opening_rates[sector];
                 }
             }
-            if tax.iter().any(|&q| q != 0.) {
+            if op_delta != 0 || tax.iter().any(|&q| q != 0.) {
                 let ledger = &mut d.stats;
                 let before = ledger.market.taxes.iter().sum::<f64>();
                 for (total, added) in ledger.market.taxes.iter_mut().zip(tax) {
                     *total += added;
                 }
                 let after = ledger.market.taxes.iter().sum::<f64>();
-                let (extra, balance) = cash_carry(self.market.remainder + (after - before) * 100.);
+                let delta = after - before;
+                let correction = |x: f64| self.event_income(x) - x;
+                let receipts = delta + (correction(d.gross + delta) - correction(d.gross));
+                let (extra, balance) =
+                    cash_carry(self.market.remainder + receipts * 100. + op_delta as f64);
                 self.market.remainder = balance;
                 self.cash = self.cash.saturating_add(extra);
                 ledger.income = ledger.income.saturating_add(extra);
             }
+            d.cycle.settle(
+                &mut self.market,
+                &mut d.stats.market,
+                d.stats.jobs,
+                d.stats.income,
+            );
             #[cfg(test)]
             if std::env::var_os("GLIMMER_H02_STAGES").is_some() {
                 let [r, c, f] = d.stats.market.taxes;
@@ -1193,12 +1298,42 @@ impl Town {
                     self.seed, self.day, d.stats.income, self.market.remainder, d.city_happy
                 );
             }
+            if revised.is_some() {
+                // Retain the settled employment ledger alongside the refreshed
+                // population and open positions visible on the city screen.
+                let refresh = self.evaluate(false);
+                let current = refresh.stats;
+                // After a generation loss T510 must use the firms that
+                // still operate. Preserve the earlier city payroll and
+                // trip ledger in the HUD and the T491 survey.
+                d.accounts = refresh.accounts;
+                d.stats.pop = current.pop;
+                d.stats.jobs = current.jobs;
+                d.stats.powered = current.powered;
+                d.stats.served = current.served;
+                // Successful developments retain opening-day power. They
+                // join normal priority shedding at the next dispatch.
+                for &i in &opened {
+                    if d.stats.powered.insert(i) {
+                        let (people, jobs) = market::Census::new_occupants(self, i);
+                        d.stats.pop += people;
+                        d.stats.jobs += jobs;
+                        if jobs > 0
+                            && let Some(row) = d.accounts.iter_mut().find(|r| r.0 == i)
+                        {
+                            row.2 = f64::from(jobs);
+                            row.3 = fixed(row.2 / f64::from(row.1), 1e4);
+                        }
+                    }
+                }
+            }
             self.close = Some(CensusClose::new(self.day, &d.stats));
             return Some(ClosingSurvey {
                 openings: opened,
                 accounts: d.accounts,
                 census: d.stats,
                 previous,
+                redispatched: revised.is_some(),
             });
         }
         None

@@ -25,6 +25,8 @@ struct Account {
     innovation: Option<Innovation>,
     supplier: Option<usize>,
     relationship: f64,
+    #[serde(default)]
+    knowledge: f64,
     trade_factor: f64,
 }
 
@@ -79,6 +81,7 @@ impl Account {
             innovation: None,
             supplier: None,
             relationship: 0.,
+            knowledge: 0.,
             trade_factor: 1.,
         }
     }
@@ -94,6 +97,7 @@ impl Account {
                 self.risk,
                 self.gap,
                 self.relationship,
+                self.knowledge,
             ]
             .into_iter()
             .all(|v| (0.0..=1.).contains(&v))
@@ -182,7 +186,8 @@ pub(super) struct Region {
     pub(super) trust: f64,
     pub(super) connected: f64,
     pub(super) talent: f64,
-    cluster: f64,
+    pub(super) cross: f64,
+    pub(super) cluster: f64,
 }
 impl Region {
     pub(super) fn workplace() -> Self {
@@ -194,16 +199,32 @@ impl Region {
             trust: 0.35,
             connected: 0.28,
             talent: 0.18,
+            cross: 0.,
             cluster: 0.,
         }
     }
-    fn with_jobs(mut self, firms: f64, positions: f64) -> Self {
+    pub(super) fn with_jobs(mut self, firms: f64, positions: f64) -> Self {
         let density = sat(firms / 8.);
         let activity = sat(positions / (self.residents * 0.75).max(8.));
         self.cluster = four(sat(density * 0.22
             + activity * 0.12
             + self.connected * 0.15
             + self.capability * 0.10));
+        self
+    }
+    // L107798 applies the last completed T509 survey after computing
+    // the local density, so extra connections do not feed back into it.
+    pub(super) fn with_migration(
+        mut self,
+        cross: f64,
+        bridge: f64,
+        skills: f64,
+        complement: f64,
+    ) -> Self {
+        self.cross = four(sat(self.cross + cross));
+        self.connected = four(sat(self.connected + bridge));
+        self.skills = four(sat(self.skills + skills));
+        self.cluster = four(sat(self.cluster + complement));
         self
     }
 }
@@ -263,6 +284,14 @@ impl Innovation {
             .into_iter()
             .all(|x| (0.0..=1.).contains(&x))
     }
+    // L107677. The supplier's last report changes stocks after the
+    // current review. This close's productivity is already fixed.
+    fn learn(&mut self, knowledge: f64) {
+        self.absorptive = sat(self.absorptive + knowledge * 0.010);
+        self.idea = sat(self.idea + knowledge * 0.005);
+        self.translated = (self.translated + knowledge * 0.004).min(self.idea);
+        self.adoption = (self.adoption + knowledge * 0.003).min(self.translated);
+    }
     fn factor(&self) -> f64 {
         (1. + (self.productivity - 1.) * 0.42
             + (self.adoption - 0.30) * 0.025
@@ -299,7 +328,7 @@ impl Innovation {
         );
         self.digital = lerp_value(
             self.digital,
-            0.30 + q.skills * 0.16 + if industrial { 0.03 } else { 0.08 },
+            0.30 + q.skills * 0.16 + q.cross * 0.10 + if industrial { 0.03 } else { 0.08 },
             0.11,
         );
         self.absorptive = lerp_value(
@@ -311,7 +340,7 @@ impl Innovation {
         self.finance = lerp_value(self.finance, 0.30 + market * 0.14 + logistics * 0.10, 0.09);
         self.report_finance = four(self.finance);
         let talent = q.skills * 0.36 + q.capability * 0.25 + q.time * 0.14 + q.talent * 0.25;
-        let spill = q.cluster * 0.62;
+        let spill = q.cluster * 0.62 + q.cross * 0.25;
         let frontier = 0.20 / 12.;
         let research = if industrial { 0.22 } else { 0.16 };
         let effort = research * 0.36 + talent * 0.18 + frontier * 0.10;
@@ -423,6 +452,7 @@ fn review_trade(a: &mut Account, t: &Town, i: usize, day: u32) {
     let knowledge = four(productivity * (1. - delays[supplier] * 0.08))
         * (0.35 + 0.65 * a.innovation.as_ref().map_or(0.4, |v| four(v.absorptive)))
         * (0.45 + 0.55 * a.relationship);
+    a.knowledge = knowledge;
     a.trade_factor = (1. + knowledge * 0.026 - m.partners.delay * 0.035).clamp(0.90, 1.08);
     a.relationship = lerp_value(a.relationship, 0.40 + reliability[supplier] * 0.35, 0.08);
 }
@@ -492,7 +522,8 @@ impl Firms {
             accounts,
             systemic_risk,
             t.day.saturating_add(1),
-            &t.market.household,
+            t.market.benchmark(),
+            &BTreeMap::new(),
         )
     }
     pub(super) fn close_after_survey(
@@ -501,30 +532,18 @@ impl Firms {
         accounts: &[(usize, i32, f64, f64)],
         systemic_risk: f64,
         day: u32,
-        survey: &households::Households,
+        benchmark: f64,
+        regions: &BTreeMap<u32, Region>,
     ) -> (f64, f64, f64) {
         if day <= self.last_day {
             return self.totals();
         }
-        let benchmark = 0.035 + [0., 0.006, 0.019, -0.002, -0.011, 0.002][t.market.cycle as usize];
+        // L107664, L107922. A forced T507 review does not advance the
+        // seven-day supplier clock. The T508 firm pass checks its own date.
         let trade = self.trade_day == 0 || day.saturating_sub(self.trade_day) >= 7;
-        let review = trade || day.is_multiple_of(7);
+        let review = trade || day.is_multiple_of(7) || t.lost_generation_today();
         let w = Town::mobility_width(t.n);
         let key = |i: usize| ((i / t.n / w) * 10000 + i % t.n / w) as u32;
-        let mut work_blocks = BTreeMap::<u32, (f64, f64)>::new();
-        if review {
-            for &(i, n, employed, _) in accounts {
-                if i < t.cells.len() && n > 0 && employed > 0. {
-                    let district = work_blocks.entry(key(i)).or_default();
-                    district.0 += 1.;
-                    district.1 += t
-                        .market
-                        .hiring
-                        .get(&i)
-                        .map_or(f64::from(n), |q| f64::from(q.1));
-                }
-            }
-        }
         let mut next = BTreeMap::new();
         for &(i, n, employed, util) in accounts {
             let Some(cell) = t.cells.get(i) else {
@@ -568,8 +587,10 @@ impl Firms {
                 };
                 let market = sample(sat(sample(market) * a.financial_multiplier()));
                 let block = key(i);
-                let (count, positions) = work_blocks.get(&block).copied().unwrap_or_default();
-                let region = survey.work_region(block).with_jobs(count, positions);
+                let region = regions
+                    .get(&block)
+                    .copied()
+                    .unwrap_or_else(Region::workplace);
                 let inn = a
                     .innovation
                     .get_or_insert_with(|| Innovation::new(i, t.n, sector(k), day, region));
@@ -581,6 +602,7 @@ impl Firms {
                     sample(sat(logistics)),
                     region,
                 );
+                inn.learn(a.knowledge);
             }
             if trade {
                 review_trade(&mut a, t, i, day);
@@ -625,6 +647,9 @@ mod tests {
     use super::*;
     #[test]
     fn t507_real_job_blocks_use_district_capability_in_firm_credit() {
+        // 87263 D23, block 60005 has zero active jobs but two enterprises.
+        let idle = Region::workplace().with_jobs(0., 0.);
+        assert_eq!((idle.cluster, four(idle.cluster * 0.62)), (0.0947, 0.0587));
         let work = Region::workplace().with_jobs(1., 7.);
         assert_eq!((work.capability, work.cluster), (0.5267, 0.2272));
         // L107519/L107523. A district with one commercial account:

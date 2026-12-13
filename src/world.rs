@@ -430,7 +430,7 @@ impl Scene<'_> {
                 && t.y >= -scaled(25, z)
                 && t.y <= p.h + scaled(48, z)
             {
-                ground.draw(self, p, t);
+                ground.draw(self, p, t, &mut sky);
             }
         }
         if ground.has_water && z >= 0.5 {
@@ -700,7 +700,7 @@ impl Scene<'_> {
             }
         }
         traffic_until(i32::MAX, p, &mut sky);
-        sky.finish(self, p);
+        sky.finish(self, p, &depth);
         if self.layer != 0
             || self
                 .tool

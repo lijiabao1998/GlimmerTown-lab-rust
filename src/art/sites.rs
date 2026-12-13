@@ -145,7 +145,7 @@ impl Plot<'_> {
         let left = (x - 2 * u, y - u - 9);
         let right = (x + 2 * v, y - v - 9);
         let top = (self.x - u + v, self.y - 17);
-        let deck = if self.snow { SNOW } else { mix(c, IVORY, 79) };
+        let deck = if self.snow { SNOW } else { mix(c, IVORY, 58) };
         self.p.poly(&[left, top, right, (x, y - 9)], deck);
         if !self.snow {
             // Rolled ribs run across the lid, perpendicular to the long side.
@@ -153,7 +153,7 @@ impl Plot<'_> {
             for k in (-7..8).step_by(3) {
                 let (a, b) = (self.x + axis * k, self.y - 9 + k / 2);
                 self.p
-                    .line(a - axis * 4, b + 2, a + axis * 4, b - 2, mix(c, IVORY, 54));
+                    .line(a - axis * 4, b + 2, a + axis * 4, b - 2, mix(c, IVORY, 35));
             }
         }
         self.p.line(left.0, left.1, top.0, top.1, INK);
@@ -164,14 +164,22 @@ impl Plot<'_> {
                 let tint = if i == 0 || i == width {
                     INK
                 } else if i % 3 == 1 {
-                    mix(base, INK, 49)
+                    mix(base, INK, 34)
                 } else {
                     base
                 };
                 self.p.rect(a, b - 8, 1, 8, tint);
                 self.p.pixel(a, b - 9, mix(base, IVORY, 98));
                 self.p.pixel(a, b, INK);
-                if i == 2 || i == width - 2 {
+                if width == 10 {
+                    // Twin doors, locking rods and yellow corner castings.
+                    if i == 5 {
+                        self.p.rect(a, b - 8, 1, 8, mix(base, INK, 115));
+                    } else if matches!(i, 2 | 8) {
+                        self.p.rect(a, b - 7, 1, 6, mix(base, IVORY, 64));
+                        self.p.pixel(a, b - 3, 0xddae53);
+                    }
+                } else if i == 2 || i == width - 2 {
                     self.p.pixel(a, b - 7, deck);
                 }
             }
@@ -213,8 +221,17 @@ impl Plot<'_> {
             y - 28,
             7,
             3,
-            if self.night { 0x788fa0 } else { 0x486679 },
+            if self.night { 0xffdd9e } else { 0x486679 },
         );
+        self.p.rect(x - 6, y - 16, 2, 4, 0x6b7271);
+        self.p.rect(x + 3, y - 16, 3, 4, 0x9fa8a3);
+        for side in [-1, 1] {
+            let wheel = x + 6 * side;
+            self.p.rect(wheel - 2, y - 5, 5, 4, 0xb0b7b6);
+            self.p.pixel(wheel, y, 0x777875);
+            self.p
+                .pixel(wheel, y - 20, if self.night { LIGHT } else { IVORY });
+        }
     }
 
     fn delivery_truck(&mut self, c: u32) {
@@ -329,38 +346,52 @@ impl Plot<'_> {
                 },
             );
         }
-        for j in [-7, 6] {
-            p.line(x + j, z - 25, x + 34 * d, z - 15, INK);
-            p.line(x + j, z - 25, x - 25 * d, z + 14, INK);
+        // Lattice kingpost and two stays. The taller luffing crane raises
+        // the end of its boom above the other cranes along the berth.
+        let tip = if height >= 84 { 23 } else { -17 };
+        let peak = z - if height >= 84 { 48 } else { 31 };
+        let tip_x = x + d * tip;
+        for i in -2..=2 {
+            let color = match i {
+                -2 | 2 => INK,
+                -1 => 0xe05842,
+                _ => 0x942524,
+            };
+            p.line(x + 7 * d + i, z - 5, tip_x + i, peak, color);
+            p.line(x - 8 * d + i, z + 3, tip_x + i, peak + 8, color);
         }
-        for i in -24..35 {
+        for k in 0..3 {
+            let top = peak + 5 + 7 * k;
+            let a = tip_x - d * tip * (top - peak) / (z - peak);
+            p.line(a - 4, top, a + 5, top + 6, 0x912e24);
+            p.line(a - 4, top + 5, a + 4, top, INK);
+        }
+        for offset in [0, 5] {
+            p.line(tip_x, peak + offset, x + 31 * d, z - 15, INK);
+            p.line(tip_x, peak + offset, x - 21 * d, z + 10, INK);
+        }
+        for i in -22i32..33 {
             let a = x + d * i;
-            let b = z - i / 2;
-            p.line(a, b - 3, a, b + 2, INK);
-            p.line(
+            let b = z - i.div_euclid(2);
+            p.rect(a, b - 3, 1, 8, INK);
+            p.rect(
                 a,
                 b - 2,
-                a,
-                b + 1,
-                if i % 9 == 0 { IVORY } else { 0xad392e },
+                1,
+                6,
+                if i % 11 == 0 { 0x982c26 } else { 0xbc3323 },
             );
-            p.pixel(a, b - 2, 0xe57049);
-            if i % 7 == 0 {
-                p.line(a, b - 3, a, b - 5, 0x7d312b);
+            p.pixel(a, b - 2, 0xf88158);
+            p.pixel(a, b - 4, 0x692922);
+            if i % 6 == 0 {
+                p.line(a, b - 3, a, b - 5, INK);
             }
         }
-        // A projecting maintenance beam supports the cable sheaves.
-        for i in 0..=14 {
-            let a = x + d * i;
-            let b = z - 25 - i / 2;
-            p.rect(a, b - 3, 1, 6, INK);
-            p.rect(a, b - 2, 1, 4, 0xb33927);
-            p.pixel(a, b - 2, 0xea7854);
+        p.rect(tip_x - 2, peak - 2, 5, 5, INK);
+        p.rect(tip_x - 1, peak - 1, 3, 3, 0xcc4730);
+        if self.night && self.t % 32 < 8 {
+            p.pixel(tip_x, peak - 2, 0xff8c5c);
         }
-        p.line(x + 13 * d, z - 31, x + 34 * d, z - 16, INK);
-        p.rect(x - 5, z - 30, 11, 9, INK);
-        p.rect(x - 4, z - 29, 9, 7, 0xb33625);
-        p.rect(x - 3, z - 28, 5, 3, 0xcc5933);
         let (a, b) = (x - 15 * d, z + 10);
         p.poly(
             &[
@@ -419,23 +450,25 @@ impl Plot<'_> {
                 y - 2,
                 1,
                 4,
-                if j % 4 == 0 {
-                    0x737c81
-                } else if self.night {
-                    0x95a2af
+                if j == 0 {
+                    0xd5d5c9
+                } else if self.night && j == -5 {
+                    LIGHT
                 } else if j < 0 {
-                    0xb9d1d8
+                    0xf3efe3
                 } else {
-                    0x445566
+                    0xc6c8c0
                 },
             );
             p.pixel(a + j, y + 2, if j < 0 { 0xfdf9ec } else { 0xbdbcb8 });
         }
         let hook = x + 26 * d;
-        let reach = z + 3 + (self.t % 40).abs_diff(20) as i32 / 3;
+        let reach = z + 10 + (self.t % 72).abs_diff(36) as i32 / 2;
         p.line(hook, z - 12, hook, reach, INK);
         p.line(hook + 3, z - 13, hook + 3, reach, INK);
-        p.rect(hook - 2, reach, 8, 2, 0xd9972f);
+        p.rect(hook - 3, reach, 10, 4, INK);
+        p.rect(hook - 2, reach + 1, 8, 2, 0xd9972f);
+        p.rect(hook + 2, reach + 1, 2, 2, 0x5b462b);
     }
 
     fn ship(&mut self, n: i32) {
@@ -476,13 +509,13 @@ impl Plot<'_> {
         for j in -half..=half {
             let mut prev = None;
             for k in -12..=12 {
-                let z = 20 + ((144 - k * k) as f32).sqrt() as i32 * 2 / 3;
+                let z = 20 + ((144 - k * k) as f32).sqrt() as i32 / 3;
                 let (x, y) = self.point(direction * j, k, z);
                 let c = if self.snow {
                     SNOW
                 } else if j == half || j == -half {
                     INK
-                } else if j.rem_euclid(17) == 0 {
+                } else if j.rem_euclid(17) == 0 && k.abs() <= 7 {
                     0x839296
                 } else if j.rem_euclid(17) < 10 && (-5..=5).contains(&k) {
                     0xc5d4d7
@@ -542,10 +575,119 @@ impl Plot<'_> {
             y - h,
             7,
             2,
-            if self.night { 0xb0b7bb } else { 0xe39b49 },
+            if self.night { 0xffd698 } else { 0xe2dfd0 },
         );
         self.p.pixel(x, y - h, INK);
+        self.p.rect(x - 2, y - 4, 5, 5, 0x474b4f);
+        self.p.rect(x - 1, y - 4, 3, 4, 0x929798);
+        if self.night {
+            for k in [-3, 2] {
+                self.p.rect(x + k, y - h + 1, 2, 1, LIGHT);
+            }
+        }
     }
+    fn yard_forklift(&mut self) {
+        let (x, y) = (self.x, self.y);
+        let s = if self.turn & 1 == 0 { 1 } else { -1 };
+        // Rubber tyres straddle the axle below the pivot and operator.
+        for i in [-5, 5] {
+            self.p.ellipse(x + i, y - i * s / 2, 3, 4, INK);
+            self.p.ellipse(x + i, y - i * s / 2, 1, 2, 0xa39d8b);
+        }
+        for i in -7i32..=7 {
+            let (a, b) = (x + s * i, y - i.div_euclid(2));
+            self.p.rect(a, b - 9, 1, 8, INK);
+            self.p
+                .rect(a, b - 8, 1, 6, if i < 0 { 0xdf9125 } else { 0xf0bc3d });
+            self.p.pixel(a, b - 8, 0xffdf83);
+        }
+        self.p.rect(x - 4, y - 15, 8, 9, INK);
+        self.p.rect(x - 3, y - 14, 6, 6, 0x46647a);
+        self.p.rect(x - 4, y - 16, 8, 2, 0xf5cd65);
+        self.p.rect(x + 8 * s - 1, y - 19, 3, 16, INK);
+        self.p.line(x - 2 * s, y - 7, x + 8 * s, y - 18, 0xffdb73);
+        self.p.line(x + 8 * s, y - 7, x + 14 * s, y - 10, INK);
+        self.p
+            .pixel(x - 4, y - 14, if self.night { LIGHT } else { IVORY });
+    }
+
+    fn transfer_yard(&mut self, r: i32) {
+        // Grade-separated hoist rails across two freight sidings. Unlike
+        // the road depot, the shed runs perpendicular to the loading bays.
+        for track in [-29, -9] {
+            for k in (-r + 5..r - 3).step_by(4) {
+                let (a, b) = self.point(k, track - 6, 0);
+                let (c, d) = self.point(k, track + 6, 0);
+                self.p.line(a, b, c, d, 0x4d4542);
+            }
+            for v in [track - 4, track + 4] {
+                let (a, b) = self.point(-r + 3, v, 0);
+                let (c, d) = self.point(r - 3, v, 0);
+                self.p.line(a, b, c, d, INK);
+                self.p.line(a, b - 1, c, d - 1, 0xb9b8a9);
+            }
+            for k in [-42, -19, 4] {
+                let c = [0x497293, 0x984230, 0x727c7e][((k + track).rem_euclid(3)) as usize];
+                let mut wagon = self.at(k, track, 0);
+                for i in [-8, 8] {
+                    let (x, y) = wagon.point(i, 4, 1);
+                    wagon.p.ellipse(x, y, 2, 2, INK);
+                }
+                wagon.at(0, 0, 3).container(c);
+            }
+        }
+        let mut shed = self.at(r - 15, 0, 0);
+        shed.turn = (shed.turn + 1) % 4;
+        shed.house(r - 6, 12, 20, White, Flat);
+        for u in [-42i32, -19, 4] {
+            for v in [14, 27, 40] {
+                let c = [0xa44430, 0x3d716b, 0x7494a7, 0xb5613f][((u + v).rem_euclid(4)) as usize];
+                self.at(u, v, 0).container(c);
+            }
+        }
+        for u in [-43, -4] {
+            for offset in [-13, 13] {
+                for v in [-45, 19] {
+                    let (x, y) = self.point(u + offset, v, 0);
+                    self.p.rect(x - 3, y - 37, 7, 38, INK);
+                    self.p.rect(x - 2, y - 36, 5, 33, 0xbcbcb7);
+                    self.p.rect(x - 2, y - 35, 2, 31, IVORY);
+                    self.p.rect(x - 4, y - 4, 9, 5, INK);
+                    self.p.rect(x - 3, y - 6, 7, 3, 0xad402c);
+                }
+                for v in -48..=22 {
+                    let (x, y) = self.point(u + offset, v, 38);
+                    self.p.rect(x, y - 3, 1, 8, INK);
+                    self.p.rect(x, y - 2, 1, 6, 0xa6a396);
+                    self.p.rect(x, y - 2, 1, 2, IVORY);
+                }
+            }
+            let v = if u < -20 { -23 } else { 2 };
+            for j in -13..=13 {
+                let (x, y) = self.point(u + j, v, 36);
+                self.p.rect(x, y - 2, 1, 6, INK);
+                self.p.rect(x, y - 1, 1, 4, 0xc3beba);
+                if j.abs() == 8 {
+                    self.p.line(x, y + 3, x, y + 19, INK);
+                    self.p.rect(x - 2, y + 19, 5, 2, 0xe3ab52);
+                }
+            }
+            let (x, y) = self.point(u - 7, v, 31);
+            self.p.rect(x - 5, y - 4, 11, 8, INK);
+            self.p.rect(x - 4, y - 3, 9, 6, 0xe2e1d9);
+            self.p.rect(
+                x - 3,
+                y - 2,
+                7,
+                3,
+                if self.night { LIGHT } else { 0x39627b },
+            );
+        }
+        self.at(23, r - 16, 0).house(11, 10, 24, White, Flat);
+        self.at(-r + 8, 39, 0).yard_mast(43);
+        self.at(-9, 52, 0).yard_mast(40);
+    }
+
     pub(super) fn freight(&mut self, n: i32, id: &str) {
         let port = matches!(
             id,
@@ -572,6 +714,10 @@ impl Plot<'_> {
                 self.p.line(x, y, x + 4, y - 2, 0xe9bc52);
             }
         }
+        if id == "intermodalHub" && n >= 4 {
+            self.transfer_yard(r);
+            return;
+        }
         if id == "shipyard" {
             self.diamond(r - 9, 0x597f8c);
             self.ship(n);
@@ -588,17 +734,21 @@ impl Plot<'_> {
                     let offset = if idx % 3 == 0 { 5 } else { 0 };
                     let mut truck = self.at(i, -r + 39 + offset, 0);
                     truck.turn = (truck.turn + 1) % 4;
-                    truck.delivery_truck([0xf6f0df, 0xb83e30, 0xbec7cb, 0x3d679c][idx % 4]);
+                    truck.delivery_truck([0xf3efe1, 0x466580, 0xd7d7c9, 0x3d679c][idx % 4]);
                 }
             }
         }
         let mut stacks = Vec::new();
         let columns = n;
-        let rows = if port { n + 1 } else { n - 1 };
+        let rows = if port { n } else { n - 1 };
         for i in 0..columns {
             for j in 0..rows {
                 let a = 22 * i - (columns - 1) * 11;
-                let b = 14 * j - (rows - 1) * 7 + if port { 8 } else { 15 };
+                let b = if port {
+                    15 * j - (rows - 1) * 7 + 4
+                } else {
+                    14 * j - (rows - 1) * 7 + 10
+                };
                 if a.abs() + 11 > r || b.abs() + 6 > r {
                     continue;
                 }
@@ -616,14 +766,22 @@ impl Plot<'_> {
                 .wrapping_add((i * 113 + j * 19 + 3) as u32)
                 .wrapping_mul(0x97dc153b);
             let height = if port {
-                2 + u32::from(hash % 3 == 2) + u32::from(n >= 4 && j == rows - 2)
+                if j == rows - 1 || (i + j) % 4 == 0 {
+                    1
+                } else {
+                    2
+                }
             } else {
                 2 + u32::from(hash % 3 == 1)
             };
             for k in 0..height {
-                let c = if port && n >= 4 && k + 1 == height && j >= rows - 2 {
-                    [0x48848a, 0x376f63, 0xd5d6d3, 0xe0ddcb, 0xb06134][(i + 2 * j) as usize % 5]
-                } else if !port && k + 1 == height && (i + j) % 3 != 0 {
+                let c = if port && n >= 4 && k + 1 == height {
+                    match j {
+                        0 | 1 => [0xa95436, 0x426b8d, 0x456387, 0x87888a, 0xb86945][i as usize % 5],
+                        2 => [0x428474, 0x4d7496, 0x9d9a89, 0x417060, 0xbd6d40][i as usize % 5],
+                        _ => [0x37716d, 0x527da0, 0xe2e2de, 0xe1dfd5, 0xb56638][i as usize % 5],
+                    }
+                } else if !port && k + 1 == height {
                     [0xab4531, 0x376d63, 0xad5241, 0xd6a543, 0x486e90][((j + 2 * i) as usize) % 5]
                 } else {
                     colors[((hash >> 8) as usize + 5 * k as usize) % colors.len()]
@@ -632,34 +790,44 @@ impl Plot<'_> {
             }
         }
         if port {
-            if n > 2 {
-                self.at(-r + 15, 4, 0).yard_mast(43);
-                self.at(r - 10, -r / 2, 0).yard_mast(38);
+            if n >= 4 {
+                self.at(-r + 12, -13, 0).yard_mast(45);
             }
             let count = n.min(3);
             // Leave space for the jib when viewed end-on at the smallest quay.
             let berth = if n == 1 { -2 } else { -r / 3 - 6 };
             for j in 0..count {
                 let stride = (r / 3).min(25);
-                let inset = if n >= 4 { 7 } else { 0 };
-                self.at((2 * j + 1 - count) * stride - inset, berth - inset, 0)
-                    .gantry(if n == 1 {
-                        47
-                    } else {
-                        54 + n * 5 + if j == 0 { 15 } else { 0 }
-                    });
+                let (du, dv, high) = if n >= 4 {
+                    [(-3, -2, 84), (2, -12, 77), (-5, -13, 78)][j as usize]
+                } else {
+                    (
+                        0,
+                        0,
+                        if n == 1 {
+                            47
+                        } else {
+                            54 + n * 5 + if j == 0 { 15 } else { 0 }
+                        },
+                    )
+                };
+                self.at((2 * j + 1 - count) * stride + du, berth + dv, 0)
+                    .gantry(high);
             }
             if n >= 3 {
-                self.at(r - 14, -r + 16, 0).house(10, 10, 29, White, Flat);
+                self.at(r - 22, -r + 16, 0).house(7, 7, 24, White, Flat);
                 self.at(-r + 21, r / 3, 0).delivery_truck(0xb44432);
             }
         }
         if n > 1 {
             for i in [-1, 1] {
-                self.at(i * r / 2, r / 2, if port { 10 } else { 3 })
-                    .yard_loader();
-                if port && n >= 4 {
-                    self.at(i * r / 2, r / 6, 6).yard_loader();
+                if port {
+                    self.at(i * r / 2 + 5, r / 2, 4).yard_loader();
+                    if n >= 4 {
+                        self.at(i * r / 2 + 8, r / 6, 4).yard_loader();
+                    }
+                } else {
+                    self.at(i * r / 3, r / 2 + 4, 0).yard_forklift();
                 }
             }
             for j in (-r + 16..r - 13).step_by(34) {
@@ -716,8 +884,8 @@ impl Plot<'_> {
                         }
                     }
                 }
-                self.at(r - 19, r - 15, 0).house(15, 11, 12, White, Flat);
-            } else {
+                self.at(r - 19, r - 15, 0).house(15, 11, 12, White, Hip);
+            } else if n < 4 {
                 self.at(r - 13, r - 14, 0).house(10, 11, 17, White, Flat);
             }
             if n > 2 {
@@ -731,8 +899,11 @@ impl Plot<'_> {
                         self.p.rect(x - 2, y - 7, 4, 3, 0x789bb0);
                     }
                 }
-                self.at(r - 13, 8, 0).house(9, 13, 11, Steel, Flat);
                 if port {
+                    self.at(r - 8, -r / 3, 0).yard_mast(49);
+                    self.at(5, 5, 0).yard_mast(43);
+                    self.at(-r + 8, 36, 0).yard_mast(45);
+                    self.at(26, 56, 0).yard_mast(42);
                     let mut office = self.at(-r / 5, r - 16, 0);
                     office.house(14, 10, 24, White, Flat);
                     // A red band and small illuminated clerestory windows draw
@@ -772,7 +943,10 @@ impl Plot<'_> {
                         }
                     }
                 } else {
-                    self.at(-r / 3, r - 10, 0).house(13, 7, 14, White, Flat);
+                    self.at(r - 13, -r + 15, 0).house(10, 10, 16, White, Flat);
+                    self.at(-r + 9, 1, 0).yard_mast(42);
+                    self.at(r - 7, 12, 0).yard_mast(40);
+                    self.at(r / 4, r - 16, 0).delivery_truck(0xedece8);
                 }
                 for u in (-r + 3..r - 3).step_by(5) {
                     let (x, y) = self.point(u, r - 2, 0);
@@ -792,110 +966,224 @@ impl Plot<'_> {
         }
     }
 
-    fn concourse(&mut self, n: i32) {
-        let r = n * 16 - 3;
-        self.diamond(r, 0x979592);
-        for j in [-17, -10, -2, 5] {
-            let (a, b) = self.point(-r, j, 0);
-            let (c, d) = self.point(r, j, 0);
-            self.p.line(a, b, c, d, INK);
-        }
-        let len = 3 * r / 5;
-        let radius = (2 * r / 5).min(31);
-        self.at(-r / 8, -r / 2, 0)
-            .house(len, radius, 21, White, Flat);
-        // A barrel-vaulted departure hall. Every longitudinal rib is
-        // projected independently so the tracks still align after a turn.
-
-        let side = if self.turn & 1 == 0 { 1 } else { -1 };
-        let (x, y) = self.point(-r / 8, -r / 2, 21);
-        for j in -len..=len {
-            let (a, b) = (x + side * j, y + j / 2);
-            for k in -radius..=radius {
-                let z = (((radius * radius - k * k) as f32).sqrt() * 0.99) as i32;
-                let c = if j % 11 == 0 || k % 9 == 0 {
-                    0xb7ccd2
-                } else if k < 0 {
-                    0xe2ecec
-                } else {
-                    0xaec3d1
-                };
-                if j == len {
-                    for i in -20..z {
-                        let bar = k % 6 == 0 || i % 6 == 0;
-                        let lit = self.night && k.rem_euclid(5) < 2;
-                        self.p.pixel(
-                            a - k * side,
-                            b + k / 2 - i,
-                            if bar {
-                                0xe3eee9
-                            } else if lit {
-                                LIGHT
-                            } else {
-                                0x85a9bf
-                            },
-                        );
-                    }
-                }
-                self.p.pixel(a - k * side, b + k / 2 - z, c);
-                self.p.pixel(a - k * side, b + k / 2 - z + 1, c);
+    fn railway_platforms(&mut self, r: i32) {
+        // The platforms are open along their length, with a separate
+        // shelter at the platform ends and a break between carriages.
+        for track in [-58, -38, -18] {
+            for k in [-4, 4] {
+                let (a, b) = self.point(-r, track + k, 0);
+                let (c, d) = self.point(r, track + k, 0);
+                self.p.line(a, b, c, d, INK);
+                self.p.line(a, b - 1, c, d - 1, 0xcbcac2);
             }
-        }
-        let hall = -r / 2 + radius + 8;
-        self.at(-r / 8, hall, 0).house(len - 4, 12, 20, White, Flat);
-        // Tall glazed doors face the passenger platforms.
-        if matches!(self.turn, 0 | 3) {
-            for j in (-len + 6)..len - 5 {
-                let (a, b) = self.point(j - r / 8, hall + 12, 0);
-                let bar = j.rem_euclid(5) == 0;
-                let pane = if self.night && j.rem_euclid(7) < 2 {
-                    LIGHT
-                } else if self.night {
-                    0xa8d0e8
-                } else {
-                    0x8aafc6
-                };
+            for j in -r + 3..r - 3 {
+                let (x, y) = self.point(j, track, 0);
+                let q = (j + r).rem_euclid(35);
+                if q == 0 {
+                    self.p.rect(x, y - 5, 1, 5, INK);
+                    continue;
+                }
+                let nose = (r - 4 - j).clamp(0, 5);
+                self.p.rect(x, y - 7 - nose, 1, nose + 8, INK);
+                self.p.rect(x, y - 6 - nose, 1, nose + 6, 0xe3e6df);
+                self.p.rect(x, y - 6 - nose, 1, 2, 0xf8f9f5);
+                self.p.pixel(x, y - 3, 0x44649a);
+                if q % 5 != 0 && nose == 5 {
+                    self.p
+                        .rect(x, y - 9, 1, 3, if self.night { 0xffe6a0 } else { 0x436179 });
+                } else if nose < 5 {
+                    self.p.rect(x, y - 6 - nose, 1, 3, 0x46586e);
+                }
+            }
+            for j in (30..r - 6).step_by(20) {
+                let (x, y) = self.point(j, track + 8, 0);
+                self.p.rect(x - 1, y - 17, 3, 18, INK);
+                self.p.rect(x, y - 17, 1, 16, 0xb5bdbe);
                 self.p
-                    .rect(a, b - 17, 1, 15, if bar { 0xe6e4dd } else { pane });
-                self.p.pixel(a, b - 10, 0x536f85);
-                if j.rem_euclid(9) < 4 {
-                    self.p.rect(a, b - 17, 1, 2, 0x3a4e60);
-                }
+                    .pixel(x, y - 15, if self.night { LIGHT } else { 0x6a8da7 });
+            }
+            for j in 25..r - 7 {
+                let (x, y) = self.point(j, track + 8, 17);
+                self.p.rect(x, y - 2, 1, 6, INK);
+                self.p.rect(x, y - 1, 1, 4, 0xd8dddc);
+                self.p.pixel(x, y - 1, IVORY);
             }
         }
-        for track in [17, 31, 45] {
-            if track >= r - 10 {
+    }
+
+    fn railway_forecourt(&mut self, r: i32) {
+        for i in -r + 7..r - 5 {
+            let (x, y) = self.point(i, 52, 0);
+            self.p.rect(x, y - 7, 1, 15, 0x4f545a);
+            if i.rem_euclid(9) < 5 {
+                self.p.pixel(x, y, 0xd5d0b8);
+            }
+            self.p.pixel(x, y + 6, 0xbdb8ad);
+            self.p.pixel(x, y - 7, 0xdedcd3);
+        }
+        for i in 0..9 {
+            let a = -r + 14 + i * 10;
+            let (x, y) = self.point(a - 5, 57, 0);
+            let (u, v) = self.point(a - 5, r - 4, 0);
+            self.p.line(x, y, u, v, 0xd7d3b8);
+            if i == 2 || i == 7 {
                 continue;
             }
-            for j in -r + 8..r - 9 {
-                let (a, b) = self.point(j, track, 0);
-                self.p.line(a, b - 9, a, b - 1, 0xe2e3d9);
-                self.p.pixel(a, b - 3, 0x4268a3);
-                if j % 5 != 0 {
-                    self.p.line(
-                        a,
-                        b - 7,
-                        a,
-                        b - 5,
-                        if self.night && j % 3 == 0 {
-                            LIGHT
+            let c = [0xdccfa9, 0xa33a31, 0x457096, 0x2f445a, 0xe4e1d8][(i as usize + 2) % 5];
+            for j in -6i32..=6 {
+                let (x, y) = self.point(a, 65 + j, 0);
+                self.p.rect(x - 1, y - 4, 3, 6, INK);
+                self.p.rect(x, y - 4, 2, 4, c);
+                if j.abs() < 4 {
+                    self.p.rect(
+                        x,
+                        y - 6,
+                        2,
+                        3,
+                        if j.abs() == 3 {
+                            0x85a2ac
                         } else {
-                            0x385168
+                            mix(c, IVORY, 55)
                         },
                     );
                 }
             }
         }
-        self.at(-r + 14, r / 2, 0)
-            .house(10, r / 2 - 5, 13, White, Flat);
-        for j in (-r + 9..r - 4).step_by(13) {
-            self.at(j, r - 7, 0).tree(5);
+        // Passengers, clipped trees and road signs on the pedestrian island.
+        for j in (-r + 8..=20).step_by(11) {
+            if (-35..-15).contains(&j) {
+                continue;
+            }
+            self.at(j, 38, 0).tree(4);
+        }
+        for j in [-36, -30, -25, -22, -15, 16, 23, 47] {
+            let (x, y) = self.point(j, 39 + (j % 3), 0);
+            self.p.rect(x - 1, y - 4, 3, 5, INK);
+            self.p.rect(
+                x - 1,
+                y - 5,
+                3,
+                3,
+                if j % 2 == 0 { 0xbd4939 } else { 0x475a88 },
+            );
+            self.p.rect(x, y - 7, 2, 2, 0xefbd92);
+        }
+        for j in [-46, 13, 52] {
+            self.at(j, 44, 0).yard_mast(20);
+        }
+        for j in [29, 54] {
+            for i in -11i32..=11 {
+                let (x, y) = self.point(j + i, 58, 0);
+                self.p.rect(x, y - 11, 1, 12, INK);
+                self.p.rect(x, y - 10, 1, 9, 0xe3e4dd);
+                self.p.rect(x, y - 10, 1, 2, IVORY);
+                if i.rem_euclid(5) > 0 {
+                    self.p
+                        .rect(x, y - 8, 1, 4, if self.night { LIGHT } else { 0x31485c });
+                }
+                self.p.pixel(x, y - 3, 0x367b95);
+            }
+            for k in [-8, 8] {
+                let (x, y) = self.point(j + k, 58, 0);
+                self.p.ellipse(x, y, 2, 2, INK);
+            }
+        }
+    }
+
+    fn concourse(&mut self, n: i32) {
+        let r = n * 16 - 3;
+        self.diamond(r, 0x90928f);
+        let front = matches!(self.turn, 0 | 3);
+        if front {
+            self.railway_platforms(r);
+        } else {
+            self.railway_forecourt(r);
+        }
+        let (ax, ay) = (-21, -17);
+        let len = 43i32;
+        let radius = 31i32;
+        self.at(ax, ay, 0).house(len, radius, 22, White, Flat);
+        let side = if self.turn & 1 == 0 { 1 } else { -1 };
+        let (x, y) = self.point(ax, ay, 22);
+        // Join the projected ribs vertically so the curved glass has no
+        // holes at steep tangents. The end screen has a coarser square grid.
+        for j in -len..=len {
+            let (a, b) = (x + side * j, y + j.div_euclid(2));
+            let mut prev = None;
+            for k in -radius..=radius {
+                let z = (((radius * radius - k * k) as f32).sqrt() * 0.93) as i32;
+                let u = a - k * side;
+                let v = b + k.div_euclid(2);
+                if j == len {
+                    for i in -21i32..=z {
+                        let c = if k.rem_euclid(8) == 0 || i % 8 == 0 || k.abs() == radius {
+                            0xe1ede9
+                        } else if self.night && i < 0 && k.rem_euclid(13) < 5 {
+                            LIGHT
+                        } else {
+                            0x83a9be
+                        };
+                        self.p.pixel(u, v - i, c);
+                    }
+                }
+                let c = if j == len || j == -len {
+                    0xeff7f3
+                } else if (j + len) % 10 == 0 {
+                    0x8ea4af
+                } else if self.snow && k.abs() < 18 {
+                    SNOW
+                } else if k < -14 {
+                    0xafc4d0
+                } else if k < -5 {
+                    0xc1d4dd
+                } else if k < 8 {
+                    0xd6e4ec
+                } else {
+                    0xe2ebf0
+                };
+                let row = v - z;
+                if let Some(last) = prev {
+                    self.p.line(u, row.min(last), u, row.max(last) + 1, c);
+                }
+                prev = Some(row);
+            }
+        }
+        if front {
+            self.at(ax, 24, 0).house(len, 12, 24, White, Flat);
+            for j in -len + 1..len {
+                let (x, y) = self.point(j + ax, 36, 0);
+                let strip = (j + len) % 6;
+                let c = if strip == 0 {
+                    0xf1efea
+                } else if self.night && (j + len) % 17 < 7 {
+                    LIGHT
+                } else {
+                    0x88aabd
+                };
+                self.p.rect(x, y - 21, 1, 20, c);
+                self.p.pixel(x, y - 11, 0xd7e3e2);
+                if (-14..14).contains(&j) {
+                    self.p.rect(x, y - 17, 1, 4, 0x2f4961);
+                    if strip % 3 != 0 {
+                        self.p.pixel(x, y - 16, IVORY);
+                    }
+                }
+                if (j + len) % 24 < 11 {
+                    for k in -4..=3 {
+                        let (u, v) = self.point(j + ax, 24 + k, 25);
+                        self.p.pixel(u, v, 0xafc8d2);
+                    }
+                }
+            }
+            self.railway_forecourt(r);
+        } else {
+            self.railway_platforms(r);
         }
     }
 
     pub(super) fn station(&mut self, n: i32, id: &str) {
         let r = n * 16 - 2;
-        if id == "hsrStation" && n >= 2 {
+        if id == "hsrStation" && n >= 5 {
             self.concourse(n);
             return;
         }

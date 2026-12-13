@@ -11,6 +11,16 @@ type Glyph = [&'static [u8; 10]; 10];
 
 /// Draw inside [cx-11, cx+11) by [cy-11, cy+11) on a dark button.
 pub fn icon(p: &mut Canvas, cx: i32, cy: i32, a: Action) {
+    scaled(p, cx, cy, a, 20);
+}
+
+/// Compact ribbon artwork uses the same designs at 14 px, without
+/// shrinking the pointer target. Distribute partial pixels across cells.
+pub fn small(p: &mut Canvas, cx: i32, cy: i32, a: Action) {
+    scaled(p, cx, cy, a, 14);
+}
+
+fn scaled(p: &mut Canvas, cx: i32, cy: i32, a: Action, extent: i32) {
     let g = glyph(a);
     let flip = matches!(a, Action::Redo | Action::List(1..));
     for shadow in [true, false] {
@@ -19,16 +29,21 @@ pub fn icon(p: &mut Canvas, cx: i32, cy: i32, a: Action) {
                 if ink == b'.' {
                     continue;
                 }
-                let x = cx - 10 + (if flip { 9 - i } else { i }) as i32 * 2;
-                let y = cy - 10 + j as i32 * 2;
+                let col = (if flip { 9 - i } else { i }) as i32;
+                let row = j as i32;
+                let pos = |v: i32| (v * extent + 5) / 10;
+                let x = cx - extent / 2 + pos(col);
+                let y = cy - extent / 2 + pos(row);
+                let w = pos(col + 1) - pos(col);
+                let h = pos(row + 1) - pos(row);
                 if shadow {
-                    p.rect(x + 1, y + 1, 2, 2, 0x0a1123);
+                    p.rect(x + 1, y + 1, w, h, 0x0a1123);
                 } else {
                     p.rect(
                         x,
                         y,
-                        2,
-                        2,
+                        w,
+                        h,
                         match ink {
                             b'W' => 0xfff7e3,
                             b'w' => 0xf1c897,
@@ -109,7 +124,10 @@ fn glyph(a: Action) -> Glyph {
         Open(Page::Mayor) | ToggleMayor => BOT,
         Open(Page::New) | Demo => NEW,
         Open(Page::Layers) | Layer(_) => LAYERS,
-        Ledger(2) | Open(Page::Logistics) => TRAM,
+        Ledger(2) => TRAM,
+        Open(Page::Logistics) => FREIGHT,
+        Open(Page::Observation) => SCOPE,
+        Open(Page::Economy) => CASE,
         Ledger(0) | Open(Page::Ledger) | Follow(_) => PEOPLE,
         Ledger(1) | Alerts => BELL,
         Ledger(_) | Quality => TOOLS,
@@ -120,7 +138,8 @@ fn glyph(a: Action) -> Glyph {
         Open(Page::Goals) | Open(Page::Campaign) | PlayGoal => FLAG,
         Open(Page::Council) | Rule => COUNCIL,
         Open(Page::Catalog) | Filter(0 | 3) => BOOK,
-        Open(Page::Inspect) | Select(None) => MAG,
+        Open(Page::Inspect) => MAG,
+        Select(None) => HAND,
         Select(Some(k)) => tool(k),
         Favorite(_) | Filter(2) => STAR,
         Speed | Step | Continue | Start(_) | Open(Page::City) => PLAY,
@@ -139,6 +158,58 @@ fn glyph(a: Action) -> Glyph {
         _ => MORE,
     }
 }
+
+const HAND: Glyph = [
+    b"....Y.....",
+    b"..Y.YO.Y..",
+    b"..YOYOYO.Y",
+    b"Y.YOYOYOYO",
+    b"YOYYYYYYYO",
+    b".OYYYYYYYw",
+    b"..OYYYYYYO",
+    b"...OYYYYOo",
+    b"...oOOOOo.",
+    b"....oooo..",
+];
+
+const FREIGHT: Glyph = [
+    b"..........",
+    b".BBBBB....",
+    b".BCCCBSS..",
+    b".BCCCBsCS.",
+    b".BBBBBsCCS",
+    b".BBBBBsSSY",
+    b".SSSSSSSSS",
+    b"..sWs..sWs",
+    b"...s....s.",
+    b"..........",
+];
+
+const SCOPE: Glyph = [
+    b".......SS.",
+    b".....BBSCs",
+    b"...CCBBSCs",
+    b"..BBCBS...",
+    b".sBBS.....",
+    b".s..WW....",
+    b"...s..S...",
+    b"..s....S..",
+    b".s......S.",
+    b"..........",
+];
+
+const CASE: Glyph = [
+    b"..........",
+    b"...SSSS...",
+    b"...s..s...",
+    b".RRRRRRRR.",
+    b"RPPPPPPPPR",
+    b"RrrrYYrrrR",
+    b"rRRROORRRr",
+    b"rRRRRRRRRr",
+    b".rrrrrrrr.",
+    b"..........",
+];
 
 const CHART: Glyph = [
     b"...BB.....",
@@ -698,18 +769,30 @@ mod tests {
             Open(Page::Settings),
             Open(Page::Goals),
             Open(Page::Council),
+            Open(Page::Logistics),
+            Open(Page::Observation),
+            Open(Page::Economy),
+            Select(None),
         ];
-        let mut seen = std::collections::HashSet::new();
-        for action in common {
-            let mut p = Canvas::new(32, 32);
-            icon(&mut p, 16, 16, action);
-            for (i, &color) in p.rgb.iter().enumerate() {
-                if color != 0 {
-                    assert!((5..27).contains(&(i % 32)) && (5..27).contains(&(i / 32)));
+        for compact in [false, true] {
+            let mut seen = std::collections::HashSet::new();
+            for action in common {
+                let mut p = Canvas::new(32, 32);
+                let bounds = if compact {
+                    small(&mut p, 16, 16, action);
+                    9..24
+                } else {
+                    icon(&mut p, 16, 16, action);
+                    5..27
+                };
+                for (i, &color) in p.rgb.iter().enumerate() {
+                    if color != 0 {
+                        assert!(bounds.contains(&(i % 32)) && bounds.contains(&(i / 32)));
+                    }
                 }
+                assert!(p.rgb.iter().any(|&c| c != 0));
+                assert!(seen.insert(p.rgb), "{action:?}");
             }
-            assert!(p.rgb.iter().any(|&c| c != 0));
-            assert!(seen.insert(p.rgb), "{action:?}");
         }
     }
 }

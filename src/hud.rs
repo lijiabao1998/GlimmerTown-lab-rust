@@ -29,12 +29,16 @@ pub fn map_area(x: i32, y: i32, narrow: bool) -> bool {
         (76..681).contains(&y) && !(x >= 1112 && y < 246) && !(x >= 1220 && y >= 563)
     }
 }
-pub fn minimap_pick(x: i32, y: i32, n: usize, narrow: bool) -> Option<usize> {
-    let (l, t, s) = if narrow {
+fn minimap_bounds(narrow: bool) -> (i32, i32, i32) {
+    if narrow {
         (304, 72, 78)
     } else {
         (1124, 86, 144)
-    };
+    }
+}
+
+pub fn minimap_pick(x: i32, y: i32, n: usize, narrow: bool) -> Option<usize> {
+    let (l, t, s) = minimap_bounds(narrow);
     ((l..l + s).contains(&x) && (t..t + s).contains(&y))
         .then(|| ((x - l) as usize * n / s as usize) + ((y - t) as usize * n / s as usize) * n)
 }
@@ -757,7 +761,10 @@ pub fn widgets(g: &Game) -> Vec<Button> {
 fn draw_buttons(p: &mut Canvas, f: &mut Type, g: &Game) {
     let mut tip = None;
     for b in widgets(g) {
-        if g.page == Page::City && g.narrow && mobile::city_button(p, f, g, &b) {
+        if g.page == Page::City
+            && (g.narrow || matches!(b.action, Speed | Zoom(_)))
+            && mobile::city_button(p, f, g, &b)
+        {
             continue;
         }
         let hot = g.pointer.is_some_and(|(x, y)| b.contains(x, y));
@@ -775,24 +782,96 @@ fn draw_buttons(p: &mut Canvas, f: &mut Type, g: &Game) {
         } else {
             TILE
         };
-        p.panel(b.x, b.y, b.w, b.h, edge);
-        let r = if b.active { 2 } else { 1 };
-        p.panel(b.x + r, b.y + r, b.w - 2 * r, b.h - 2 * r, bg);
-        if matches!(b.action, Zoom(_)) {
-            crate::icons::icon(p, b.x + b.w / 2, b.y + b.h / 2, b.action);
-            continue;
-        }
-        let icon_only = g.page == Page::City && !g.narrow && b.w == 39;
-        if icon_only {
-            crate::icons::icon(p, b.x + b.w / 2, b.y + b.h / 2, b.action);
-            if hot {
-                tip = Some((b.x, b.label));
+        if g.page == Page::City {
+            let x = b.x + b.w / 2;
+            let y = b.y + b.h / 2;
+            let is_tool = matches!(b.action, Select(_));
+            let is_command = b.y < 75;
+            let inset = if is_tool {
+                3
+            } else if is_command {
+                1
+            } else {
+                2
+            };
+            let border = if b.active && is_tool { 2 } else { 1 };
+            let bg = if hot || b.active {
+                bg
+            } else if is_command {
+                0x232c48
+            } else {
+                0x161f36
+            };
+            for (r, ink) in [(inset, edge), (inset + border, bg)] {
+                p.panel(b.x + r, b.y + r, b.w - 2 * r, b.h - 2 * r, ink);
+            }
+            if is_command {
+                crate::icons::small(p, x, y, b.action);
+                if b.action == Sound && g.prefs.sound == 0 {
+                    p.line(x - 7, y + 6, x + 6, y - 7, RED);
+                    p.line(x - 6, y + 6, x + 7, y - 7, RED);
+                }
+                if b.action == Ledger(1) && !g.state.town.incidents.is_empty() {
+                    p.ellipse(b.x + b.w - 5, b.y + 5, 8, 8, 0xd94e4e);
+                    center(
+                        p,
+                        f,
+                        b.x + b.w - 5,
+                        b.y - 1,
+                        10,
+                        PAPER,
+                        &g.state.town.incidents.len().min(99).to_string(),
+                    );
+                }
+                if hot {
+                    tip = Some((b.x, b.label));
+                }
+            } else if is_tool {
+                crate::icons::icon(p, x, y - 13, b.action);
+                let mut lines = b.label.lines();
+                let title = lines.next().unwrap_or_default();
+                let price = lines.next().unwrap_or_default();
+                center(
+                    p,
+                    f,
+                    x,
+                    y + if price.is_empty() { 2 } else { -1 },
+                    12,
+                    if b.active { GOLD } else { PAPER },
+                    title,
+                );
+                center(p, f, x, y + 13, 10, SOFT, price);
+            } else {
+                let offset = if matches!(b.action, Category(_)) {
+                    0
+                } else {
+                    17
+                };
+                let font = 12;
+                if offset > 0 {
+                    crate::icons::small(
+                        p,
+                        x - (text_width(&b.label, font) + offset) / 2 + 6,
+                        y,
+                        b.action,
+                    );
+                }
+                center(
+                    p,
+                    f,
+                    x + offset / 2,
+                    y - 7,
+                    font,
+                    if b.active { GOLD } else { PAPER },
+                    &b.label,
+                );
             }
             continue;
         }
-        let with_icon = g.page == Page::City
-            && ((!g.narrow && (b.y >= 686 || b.action == Speed)) || (g.narrow && b.y >= 779))
-            || g.page == Page::More;
+        p.panel(b.x, b.y, b.w, b.h, edge);
+        let r = if b.active { 2 } else { 1 };
+        p.panel(b.x + r, b.y + r, b.w - 2 * r, b.h - 2 * r, bg);
+        let with_icon = g.page == Page::More;
         if with_icon {
             crate::icons::icon(p, b.x + 15, b.y + b.h / 2, b.action);
         }
@@ -844,21 +923,18 @@ fn draw_buttons(p: &mut Canvas, f: &mut Type, g: &Game) {
     }
 }
 fn minimap(p: &mut Canvas, g: &Game) {
-    let (x, y, w) = if g.narrow {
-        (304, 72, 78)
-    } else {
-        (1124, 86, 144)
-    };
-    panel(p, x - 4, y - 4, w + 8, w + 8);
+    let (x, y, w) = minimap_bounds(g.narrow);
+    p.panel(x - 3, y - 3, w + 6, w + 6, 0x111b26);
+    p.panel(x - 2, y - 2, w + 4, w + 4, 0x24362e);
     let t = &g.state.town;
     for b in 0..w {
         for a in 0..w {
             let i = (a as usize * t.n / w as usize) + (b as usize * t.n / w as usize) * t.n;
             let color = match t.cells[i].kind {
-                Water => 0x3269a7,
-                Tree => 0x386839,
+                Water => 0x3778b8,
+                Tree => 0x346933,
                 Grass if t.cells[i].level == 1 => 0xd5c38e,
-                Grass => 0x79ae5b,
+                Grass => 0x72b05b,
                 Hill => 0x719541,
                 Home => 0x8de790,
                 Shop | Office => 0x91e3ff,
@@ -869,20 +945,30 @@ fn minimap(p: &mut Canvas, g: &Game) {
             p.pixel(x + a, y + b, color);
         }
     }
-    let mut corners = vec![];
-    for (a, b) in [(0, 0), (1280, 0), (1280, 800), (0, 800)] {
-        if let Some(i) = g.view.pick(a, b) {
-            corners.push((
-                x + ((i % t.n) * w as usize / t.n) as i32,
-                y + ((i / t.n) * w as usize / t.n) as i32,
-            ));
-        }
-    }
-    if corners.len() == 4 {
-        for i in 0..4 {
-            let (a, b) = corners[i];
-            let (c, d) = corners[(i + 1) % 4];
-            p.line(a, b, c, d, PAPER);
+    // View::pick takes coordinates in the desktop projection. The phone
+    // crops a narrower rectangle about exactly the same centre as Game::point.
+    // Clip each side independently so a pan near the coast doesn't hide
+    // the whole outline when a single corner leaves the town.
+    let l = 640 - p.w / 2;
+    let top = 400 - p.h / 2;
+    let right = l + p.w - 1;
+    let bottom = top + p.h - 1;
+    for (a, b, dx, dy) in [
+        (l, top, right - l, 0),
+        (right, top, 0, bottom - top),
+        (l, bottom, right - l, 0),
+        (l, top, 0, bottom - top),
+    ] {
+        let sample = |k: i32| {
+            g.view.pick(a + dx * k / 128, b + dy * k / 128).map(|i| {
+                let coord = |v: usize| (((2 * v + 1) * w as usize) / (2 * t.n)) as i32;
+                (x + coord(i % t.n), y + coord(i / t.n))
+            })
+        };
+        if let Some((x1, y1)) = (0..=128).find_map(sample)
+            && let Some((x2, y2)) = (0..=128).rev().find_map(sample)
+        {
+            p.line(x1, y1, x2, y2, 0xe5f3dc);
         }
     }
     if let Some(i) = g.state.pin {
@@ -907,81 +993,75 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
     let t = &g.state.town;
     let s = &g.stats;
     let small = g.narrow;
-    let calendar = format!(
-        "{}  {}年 {}天",
-        ["春", "夏", "秋", "冬"][goals::season(t.day)],
-        1 + (t.day - 1) / 360,
-        1 + (t.day - 1) % 360
-    );
+    let day = t.day.saturating_sub(1);
+    let calendar = format!("第{}年 第{}天", day / 360 + 1, day % 360 + 1);
     let cash = if t.sandbox {
         "沙盒".into()
-    } else if (1000..=999999).contains(&t.cash) {
-        format!("${},{:03}", t.cash / 1000, t.cash % 1000)
-    } else if t.cash > 999999 {
-        format!("${:.1}M", t.cash as f32 / 1e6)
     } else {
-        format!("${}", t.cash)
+        mobile::amount(t.cash)
     };
     p.rect(0, 0, p.w, if small { 66 } else { 75 }, NAVY);
     if small {
         mobile::status(p, f, g, &cash, &calendar);
         panel(p, 3, 773, 384, 65);
     } else {
-        for (x, w, label, c) in [
-            (8, 102, cash, GOLD),
-            (115, 113, format!("人口 {}", s.pop), PAPER),
-            (233, 109, format!("工作 {}", s.jobs), PAPER),
-            (347, 92, format!("幸福 {}%", s.happy), GREEN),
-            (444, 69, format!("★ {}", goals::stars(s)), GOLD),
-            (518, 158, calendar, PAPER),
+        let stars = goals::stars(s);
+        let mut x = 8;
+        for (id, label, c, minimum) in [
+            (0, cash, if t.cash < 0 { RED } else { GOLD }, 74),
+            (1, mobile::amount(s.pop), PAPER, 48),
+            (4, mobile::amount(s.jobs), PAPER, 48),
+            (2, format!("{}%", s.happy), PAPER, 67),
+            (
+                3,
+                if stars == 0 {
+                    "–".to_owned()
+                } else {
+                    stars.to_string()
+                },
+                PAPER,
+                47,
+            ),
         ] {
-            p.panel(x, 6, w, 28, LINE);
-            p.panel(x + 1, 7, w - 2, 26, 0x171f37);
-            let yy = 19;
-            let h = x + 13;
-            match x {
-                8 => {
-                    p.ellipse(h, yy + 1, 5, 6, 0xcb8338);
-                    p.rect(h - 2, yy - 6, 5, 2, GOLD);
-                    p.rect(h - 1, yy, 3, 4, 0xffdc73);
-                }
-                115 | 233 => {
-                    let ink = if x == 115 { 0xb49bda } else { 0xd4a287 };
-                    if x == 115 {
-                        p.ellipse(h, yy - 3, 3, 3, ink);
-                        p.panel(h - 5, yy, 11, 6, ink);
-                    } else {
-                        p.rect(h - 2, yy - 5, 5, 3, ink);
-                        p.rect(h - 6, yy - 3, 13, 9, ink);
-                        p.rect(h - 6, yy + 1, 13, 1, 0x785441);
-                    }
-                }
-                347 => {
-                    p.ellipse(h, yy, 6, 6, GOLD);
-                    for j in [-2, 2] {
-                        p.rect(h + j, yy - 2, 1, 2, NAVY);
-                    }
-                    p.rect(h - 2, yy + 2, 5, 1, NAVY);
-                }
-                518 => {
-                    p.rect(h, yy, 2, 7, 0x91c967);
-                    p.ellipse(h - 2, yy - 2, 4, 2, 0xa1d973);
-                    p.ellipse(h + 4, yy - 3, 4, 2, 0xd2ed86);
-                }
-                _ => {}
+            let size = if label.len() > 6 { 12 } else { 14 };
+            let tw = text_width(&label, size);
+            let w = i32::max(minimum, tw + 31);
+            p.panel(x, 6, w, 26, 0x313e60);
+            p.panel(x + 1, 7, w - 2, 24, 0x181f36);
+            let left = x + (w - tw - 18) / 2;
+            if id == 4 {
+                let h = left + 5;
+                p.rect(h - 3, 14, 6, 4, 0xb28c82);
+                p.rect(h - 2, 15, 4, 2, NAVY);
+                p.rect(h - 6, 17, 12, 9, 0x955858);
+                p.rect(h - 6, 17, 12, 4, 0xb97565);
+                p.rect(h - 1, 20, 2, 3, GOLD);
+            } else {
+                mobile::counter_icon(p, left + 5, 19, id, s.happy);
             }
-            let left = if x == 444 { 0 } else { 15 };
-            let text = if x == 444 && goals::stars(s) == 0 {
-                "★ –"
-            } else {
-                &label
-            };
-            let size = if text_width(text, 14) > w - 8 - left {
-                12
-            } else {
-                14
-            };
-            center(p, f, x + (w + left) / 2, 12, size, c, text);
+            f.draw(p, left + 18, 18 - size / 2, size as u16, c, &label);
+            x += w + 6;
+        }
+        let width = (text_width(&calendar, 12) + 52).max(131);
+        p.panel(x, 6, width, 26, 0x313e60);
+        p.panel(x + 1, 7, width - 2, 24, 0x181f36);
+        mobile::season_icon(
+            p,
+            x + 16,
+            19,
+            goals::season(t.day),
+            t.weather,
+            g.state.hour as i32,
+        );
+        f.draw(p, x + 44, 12, 12, PAPER, &calendar);
+        x += width + 6;
+        p.panel(x, 5, 34, 28, 0x313e60);
+        p.panel(x + 1, 6, 32, 26, 0x171f37);
+        for (i, c) in [0x58c470, 0x559be6, 0xe9b74e].into_iter().enumerate() {
+            let l = x + 7 + i as i32 * 7;
+            let fill = (s.demand[i].clamp(0, 100) * 24 + 50) / 100;
+            p.rect(l, 7, 5, 24, 0x0b1120);
+            p.rect(l, 31 - fill, 5, fill, c);
         }
         let status = format!(
             "{:02}:{:02}    電 {:+}    水 {:+}    日收支 {:+}",
@@ -993,9 +1073,9 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
         );
         f.draw(
             p,
-            640,
-            45,
-            15,
+            563,
+            47,
+            12,
             if s.power < 0 || s.water < 0 {
                 RED
             } else {
@@ -1003,16 +1083,10 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
             },
             &status,
         );
-        for (i, c) in [GREEN, 0x7dbbff, GOLD].into_iter().enumerate() {
-            let x = 1218 + i as i32 * 17;
-            p.rect(x, 42, 10, 26, LINE);
-            let h = (s.demand[i].clamp(0, 100) * 26 / 100).max(1);
-            p.rect(x, 68 - h, 10, h, c);
-        }
-        panel(p, 7, 680, 1266, 44);
+
         let n = g.catalog().len().saturating_sub(g.page_no * 11).min(11) as i32;
         if n > 0 {
-            panel(p, 640 - n * 57 - 4, 722, n * 114 + 8, 72);
+            panel(p, 640 - n * 57 - 4, 722, n * 114 + 8, 68);
         }
         if let Some(i) = g.hover {
             let cell = t.cells[i];
@@ -1038,8 +1112,7 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
             LAYERS[g.layer as usize],
             s.rank
         );
-        panel(p, 913, 631, 284, 36);
-        f.draw(p, 928, 639, 16, SOFT, &v);
+        f.draw(p, 1024, 47, 12, SOFT, &v);
     }
     minimap(p, g);
     if !g.preview.is_empty() {
@@ -1077,11 +1150,23 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
         && g.tool.is_none()
         && !g.state.name.is_empty()
     {
-        let greeting = format!("歡迎來到「{}」", shorten(&g.state.name, 12));
-        let width = text_width(&greeting, 13) + 28;
-        let top = if small { 700 } else { 651 };
-        p.panel((p.w - width) / 2, top, width, 27, 0x192436);
-        center(p, f, p.w / 2, top + 6, 13, GOLD, &greeting);
+        let greeting = format!("歡迎來到「{}」！", shorten(&g.state.name, 12));
+        let size = if small { 11 } else { 13 };
+        let width = text_width(&greeting, size) + 44;
+        let top = if small { 700 } else { 656 };
+        let left = (p.w - width) / 2;
+        p.panel(left, top, width, 28, 0x876a3b);
+        p.panel(left + 1, top + 1, width - 2, 26, 0x141e32);
+        crate::icons::small(p, left + 17, top + 14, Category(4));
+        center(
+            p,
+            f,
+            p.w / 2 + 9,
+            top + 13 - size / 2,
+            size,
+            GOLD,
+            &greeting,
+        );
     }
     if g.prefs.hints && g.seconds >= g.expires && g.preview.is_empty() {
         let hint = match g.tool {
@@ -1108,14 +1193,15 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
         let x = if small { 7 } else { (p.w - width) / 2 };
         p.panel(x, top, width, 32, LINE);
         p.panel(x + 1, top + 1, width - 2, 30, 0x171f37);
+        crate::icons::small(p, x + 16, top + 16, Select(None));
         center(
             p,
             f,
-            x + width / 2,
+            x + width / 2 + 8,
             top + 8,
             if small { 13 } else { 14 },
             GOLD,
-            &shorten(&hint, if small { 20 } else { 30 }),
+            &shorten(&hint, if small { 18 } else { 30 }),
         );
     }
 }
@@ -1132,7 +1218,7 @@ fn guide(g: &Game) -> String {
             || matches!(k,Project(j) if catalog::get(j).class==catalog::Class::Power);
     }
     if roads < 3 {
-        "先選支路，在草地拖曳鋪路"
+        "先選「支路」，在草地上拖出幾條路"
     } else if zones < 4 {
         "沿路劃設住宅、商業和工業區"
     } else if !plant {

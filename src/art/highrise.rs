@@ -44,7 +44,14 @@ pub fn tower(
         s.awning(r - 3, r - 3);
     }
     if n == 3 && homes {
-        let mut wings = [(-20, -20, 252), (-20, 20, 189), (20, -20, 132)];
+        // Leave a narrow planting strip between the flanking wings
+        // and the edge of the shared podium.
+        let offset = (r - 7) / 2;
+        let mut wings = [
+            (-offset, -offset, 252),
+            (-offset, offset, 189),
+            (offset, -offset, 132),
+        ];
         wings.sort_by_key(|&(u, v, _)| s.point(u, v, 0).1);
         // Each bridge starts at a wall and ends at the adjacent wall.
         // Its near end gets clipped by the next shaft, even after a turn.
@@ -59,12 +66,18 @@ pub fn tower(
                 for k in start..span {
                     let x = from + (to - from).signum() * k;
                     let y = fy + (ty - fy) * k / span;
-                    s.p.rect(x, y - 3, 1, 7, 0x794c3f);
+                    // Slender inset glazing between continuous floor plates.
+                    s.p.rect(x, y - 3, 1, 7, 0x72483d);
                     s.p.rect(x, y - 2, 1, 5, IVORY);
-                    if k % 5 != 0 {
-                        let glass = if night && k % 10 < 5 { LIGHT } else { 0x587986 };
+                    let glass = if night && (k / 4) % 3 == 1 {
+                        LIGHT
+                    } else {
+                        0x684940
+                    };
+                    if k % 4 != 0 {
                         s.p.rect(x, y - 1, 1, 3, glass);
                     }
+                    s.p.pixel(x, y + 1, 0x6e4537);
                 }
             }
             let mut wing = s.at(u, v, plinth);
@@ -144,19 +157,33 @@ impl Plot<'_> {
             _ => (0x9db8bc, 0x506f7b, 0x486a73),
         };
         let homes = homes || r <= 5;
-        // A mechanical storey behind the parapet sets the top windows back.
-        let room_height = if homes && r > 6 && h > 48 { h - 4 } else { h };
-        let floors = (room_height / if homes && r > 6 { 11 } else { 7 }).max(1);
-        let bays = (2 * r / if homes && r > 6 { 7 } else { 6 }).max(1);
+        // Start residential floors at the roof parapet. Keep a fixed
+        // storey pitch and absorb leftover height in the entrance lobby.
+        let residential = homes && r > 6;
+        let pitch = if residential { 11 } else { 7 };
+        let room_height = if residential && h > 48 { h - 4 } else { h };
+        let floors = (room_height / pitch).max(1);
+        let lobby = if residential {
+            (room_height - floors * pitch).max(0)
+        } else {
+            0
+        };
+        let bay = if residential { 7 } else { 6 };
+        let bays = (2 * r / bay).max(1);
+        let margin = (2 * r - (bays - 1) * bay) / 2;
         let p = &mut self.p;
         for (sign, c) in [(-1, facade.0), (1, facade.1)] {
             let end = x + sign * 2 * r;
             p.poly(&[(x, front), (end, y), (end, roof), (x, front - h)], c);
             p.line(end, y, end, roof, INK);
             p.line(x, front, end, y, INK);
+            if lobby >= 4 {
+                p.line(x, front - lobby, end, y - lobby, mix(c, INK, 99));
+                p.line(x, front - lobby - 1, end, y - lobby - 1, mix(c, IVORY, 88));
+            }
             for f in 0..floors {
-                let z = room_height * f / floors;
-                let fh = room_height * (f + 1) / floors - z;
+                let z = lobby + (room_height - lobby) * f / floors;
+                let fh = lobby + (room_height - lobby) * (f + 1) / floors - z;
                 if !homes {
                     p.line(x, front - z, end, y - z, 0x31465f);
                     p.line(
@@ -168,13 +195,16 @@ impl Plot<'_> {
                     );
                 }
                 for k in 0..bays {
-                    let u = (2 * k + 1) * r / bays;
+                    let u = margin + k * bay;
                     let a = x + u * sign;
                     let b = front - z - u / 2 - 2;
-                    let hash = self
-                        .seed
-                        .wrapping_add((f * 97 + k * 13 + sign * 3) as u32)
-                        .wrapping_mul(0x85ebca6b);
+                    // Hash each dwelling separately. A linear sequence makes
+                    // bright diagonal stripes across neighbouring floors.
+                    let mut hash = self.seed
+                        ^ (f as u32).wrapping_mul(0x9e3779b9)
+                        ^ ((k * 2 + i32::from(sign > 0)) as u32).wrapping_mul(0x85ebca6b);
+                    hash = (hash ^ (hash >> 16)).wrapping_mul(0x7feb352d);
+                    hash = (hash ^ (hash >> 15)).wrapping_mul(0x846ca68b);
                     // Light individual rooms, including a narrow frame and
                     // the glow of the reveals on the walls of broad towers.
                     let chance = if r <= 5 {
@@ -190,17 +220,23 @@ impl Plot<'_> {
                         let height = if r > 6 { 5 } else { (fh - 2).clamp(4, 5) };
                         let glass = if sign < 0 { 0x273952 } else { 0x313448 };
                         if lit {
-                            // Warm reveals and a partly drawn blind. Use the
-                            // graded room light even on the brightest pane.
-                            let span = if r > 6 { 5 } else { 4 };
-                            let reveal = mix(c, 0xd4995e, 156);
-                            p.rect(a - 2, top - 1, span, height + 2, reveal);
+                            // The reveal catches spill light. Recess the panes
+                            // behind a transom or a partially closed blind.
+                            let reveal = mix(c, 0xffd59f, if sign > 0 { 113 } else { 168 });
+                            p.rect(
+                                a - 2,
+                                top - 1,
+                                if residential { 5 } else { 4 },
+                                height + 2,
+                                reveal,
+                            );
                             p.rect(a - 1, top, 3, height, LIGHT);
+                            let frame = mix(reveal, 0xd79659, 94);
+                            p.rect(a, top + 1, 1, height - 2, frame);
                             if hash & 4 == 0 {
-                                p.rect(a - 1, top, 3, 1, mix(reveal, IVORY, 92));
-                            }
-                            if hash & 8 != 0 {
-                                p.pixel(a, top + height / 2, 0xe7b780);
+                                p.rect(a - 1, top + 2, 3, 1, frame);
+                            } else if hash & 8 != 0 {
+                                p.rect(a - 1, top, 3, 1, frame);
                             }
                         } else {
                             p.rect(a - 1, top, 3, height, 0x202b44);

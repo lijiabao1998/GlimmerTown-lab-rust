@@ -8,6 +8,9 @@ use crate::sim::Kind::{self, Factory, Home, Power, Road, Shop, Tower};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
 
+#[path = "quarter.rs"]
+mod quarter;
+
 const DAYS: usize = 20;
 const CASES: [Plan; 2] = [
     Plan {
@@ -26,6 +29,7 @@ const CASES: [Plan; 2] = [
     },
 ];
 
+#[derive(Clone, Copy)]
 struct Plan {
     seed: u32,
     x: usize,
@@ -137,7 +141,7 @@ fn observe(g: &Game) -> Metrics {
         (
             "total_trips",
             1,
-            g.state.life.od_count(city, &g.stats).into(),
+            g.state.life.reported_trips(city, &g.stats),
         ),
         ("developed_r", 0, developed(Home)),
         ("developed_c", 0, developed(Shop)),

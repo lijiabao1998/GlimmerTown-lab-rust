@@ -30,7 +30,30 @@ fn center(i: usize, n: usize) -> usize {
     (i / n / w * w + w / 2).min(n - 1) * n + (i % n / w * w + w / 2).min(n - 1)
 }
 
+// L107280, 107425, 107797. Each wrapper clamps before the next
+// multiplier. Rounding the published access before payroll changes wages.
+fn surveyed_access(raw: f64, factors: [f64; 3]) -> f64 {
+    factors.into_iter().fold(raw, |v, m| (v * m).clamp(0., 1.))
+}
+
 impl Life {
+    /// Apply the completed social survey to tomorrow's payroll. Never
+    /// feed the adjusted figure back into the daily T491 smoothing.
+    pub(crate) fn apply_work_access(&mut self, t: &mut Town) {
+        let mut access = std::mem::take(&mut t.access_jobs);
+        for (i, factors) in t.survey_labor() {
+            // L103324: a closed workplace can have no T491 observation.
+            // Restore the neutral input before applying its district survey.
+            let raw = self
+                .network
+                .raw_access
+                .entry(i)
+                .or_insert_with(|| access.get(&i).copied().unwrap_or(1.));
+            access.insert(i, surveyed_access(*raw, factors));
+        }
+        t.access_jobs = access;
+    }
+
     // L103311, T502: T505 reads the byte field after the final car split.
     pub(crate) fn district_parking(&self) -> BTreeMap<usize, u8> {
         self.network.parking_costs[1]
@@ -501,6 +524,30 @@ mod tests {
     use super::*;
     use crate::sim::{Cell, Kind};
 
+    #[test]
+    fn quarterly_workplace_surveys_change_payroll_without_rounding_the_inputs() {
+        // quarter-detail.json. These factors are from finance.survey
+        // and the preceding T491 record for each individual employer.
+        for (raw, factors, expected, pay) in [
+            (
+                0.904,
+                [1.020925, 0.9, 1.0009975136],
+                0.8314531393150444,
+                3.33,
+            ),
+            (
+                0.319,
+                [1.021565, 0.9, 1.001726417],
+                0.29379765460612595,
+                1.18,
+            ),
+        ] {
+            let v = surveyed_access(raw, factors);
+            assert!((v - expected).abs() < 1e-12);
+            assert_eq!((v * 400.).round() / 100., pay);
+        }
+        assert_eq!(surveyed_access(1., [1.1, 0.9, 1.]), 0.9);
+    }
     #[test]
     fn district_87263_closes_parking_on_cars_before_next_day_dispatch() {
         // qa/district-probe.mjs: isolate the D19–20 census from city growth.

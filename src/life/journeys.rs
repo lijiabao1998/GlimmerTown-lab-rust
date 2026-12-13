@@ -15,6 +15,7 @@ pub(super) struct Report {
     #[cfg(test)]
     pairs: Vec<(usize, usize, usize, [f32; 6])>,
     counts: [[f32; 6]; 5],
+    trips: f64,
     // Latent demand, including trips for which no destination was available.
     latent: f32,
     board: [f32; 4],
@@ -50,6 +51,11 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
     let mut blocks = BTreeMap::<usize, Block>::new();
     let n = t.n;
     let b = width(n);
+    // A blackout can leave a populated census with no powered firms.
+    // L103263: each existing commercial zone still supplies max(8, 2.15*jobs)
+    // shopping places. Empty test/legacy stats instead use tile estimates.
+    let census =
+        !s.market.active_positions.is_empty() || (s.jobs == 0 && !s.market.residents.is_empty());
     // L92909 takes the mobility census before L93392 fire damage. Read
     // those heads and jobs even when their tile was lost before presentation.
     let add = |blocks: &mut BTreeMap<usize, Block>, i: usize, people: f32, jobs: f32| {
@@ -184,7 +190,7 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
         }
         // Census has already applied power, water, and input constraints.
         // Use active positions before employment and before the daily dispatch.
-        if !s.market.active_positions.is_empty() {
+        if census {
             jobs[0] = s
                 .market
                 .active_positions
@@ -218,7 +224,7 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
         if s.market.residents.is_empty() {
             block.people *= s.pop.max(0) as f32 / pop.max(1.);
         }
-        if s.market.active_positions.is_empty() {
+        if !census {
             block.supply[0] *= s.jobs.max(0) as f32 / jobs.max(1.);
         }
         if block.people > 0. || block.supply.iter().any(|&v| v > 0.) {
@@ -288,6 +294,14 @@ struct Choice {
 }
 
 impl Report {
+    // L103306–46 accumulates the ranked OD rows before mode splitting.
+    // Rounding the sum or changing the order can flip a half-tenth.
+    fn record_trips(&mut self, take: f32) {
+        self.trips += (f64::from(take) * 1000.).round() / 1000.;
+    }
+    fn shown_trips(&self) -> f64 {
+        crate::sim::fixed(self.trips, 10.)
+    }
     pub(super) fn read(l: &Life, t: &Town, s: &Stats) -> Self {
         let graph = Graph::new(t, s);
         let blocks = parcels(t, s, &graph);
@@ -463,6 +477,7 @@ impl Report {
             .collect();
         ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
         for (p, choice, take) in ranked {
+            report.record_trips(take);
             let mut costs = choice.costs;
             costs[2] += report.parking_cost[choice.to];
             let assigned = services.allocate(choice.rides, costs[0], costs[2], take);
@@ -561,11 +576,11 @@ impl Life {
             );
         }
     }
-    pub(crate) fn od_count(&self, t: &Town, s: &Stats) -> f32 {
-        let r = Report::read(self, t, s);
-        // T491 merges OD quantities at three decimals before reporting
-        // tenths. Do not let the f32 mode split change a 10.050 tie.
-        (r.counts.iter().flatten().sum::<f32>() * 1000.).round() / 1000.
+    pub(crate) fn od_count(&self, t: &Town, s: &Stats) -> f64 {
+        Report::read(self, t, s).trips
+    }
+    pub(crate) fn reported_trips(&self, t: &Town, s: &Stats) -> f64 {
+        Report::read(self, t, s).shown_trips()
     }
 }
 // L106503–510. Transfers from the other modes conserve the trip total.
@@ -629,7 +644,7 @@ impl Report {
                 );
             }
         }
-        let total = self.counts.iter().flatten().sum::<f32>();
+        let total = self.shown_trips();
         let missing = self.counts.iter().map(|r| r[5]).sum::<f32>();
         let ay = y + 85 + pitch * 5;
         u.text(
@@ -862,6 +877,64 @@ mod tests {
         assert_eq!(l.od_count(&t, &s), 0.);
         t.place(a + 6, Kind::Road).unwrap();
         assert_eq!(l.od_count(&t, &s), trips);
+    }
+    #[test]
+    fn quarter_22_ranked_od_rows_preserve_individual_thousandths() {
+        for (trips, expected) in [
+            ([0.716, 0.332, 0.328, 0.274], 1.7),
+            ([0.730, 0.344, 0.316, 0.260], 1.6),
+        ] {
+            let mut r = Report::default();
+            for take in trips {
+                r.record_trips(take);
+            }
+            assert_eq!(r.shown_trips(), expected);
+        }
+    }
+    #[test]
+    fn quarter_22_d37_blackout_keeps_shopping_without_creating_work() {
+        // Lab quarter-detail, D37. Three commercial plots in block 50003
+        // and thirteen in 50004 all lost power. The three occupied homes
+        // still generate shopping trips from 50002 at D36 purchasing power.
+        let mut t = Town::generate(72, 22, 3);
+        t.cells.fill(Cell {
+            kind: Kind::Grass,
+            level: 0,
+        });
+        t.day = 37;
+        t.weather = 0;
+        for x in 18..=40 {
+            t.place(42 * 72 + x, Kind::Road).unwrap();
+        }
+        for i in [
+            2911, 2912, 2913, 2914, 2915, 2983, 2984, 2985, 2986, 3128, 3129, 3131, 3199, 3200,
+            3202, 3203,
+        ] {
+            t.cells[i] = Cell {
+                kind: Kind::Shop,
+                level: 1,
+            };
+        }
+        t.rebuild_sites();
+        let mut s = t.stats();
+        s.market.residents = BTreeMap::from([(2901, 6), (2902, 6), (2903, 6)]);
+        s.market.active_positions.clear();
+        s.powered.clear();
+        s.pop = 18;
+        s.jobs = 0;
+        let mut life = Life::default();
+        life.network.buying_power = [0.687, 0.444];
+        let report = Report::read(&life, &t, &s);
+        let rows: Vec<_> = report
+            .pairs
+            .iter()
+            .map(|(p, o, d, a)| (*p, *o, *d, a[0]))
+            .collect();
+        assert_eq!(rows, [(1, 3188, 3204, 0.772), (1, 3188, 3196, 0.296)]);
+        assert_eq!(life.od_count(&t, &s), 1.068);
+        assert_eq!(report.counts[0], [0.; 6]);
+        t.place(42 * 72 + 24, Kind::Clear).unwrap();
+        assert_eq!(life.od_count(&t, &s), 0.);
     }
     #[test]
     fn district_41021_d3_tied_origins_follow_first_building_not_block_corner() {

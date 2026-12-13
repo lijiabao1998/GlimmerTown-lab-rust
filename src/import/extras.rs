@@ -17,9 +17,19 @@ pub(super) struct Notice {
     d: u32,
     m: String,
 }
+// T299 L105875/106128. The inactive wire value is a number, never
+// a native city-event object. Read only the slot and remaining days.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Event {
+    Number(i64),
+    Active { i: i64, d: Option<i64> },
+}
+
 #[derive(Deserialize)]
 pub(super) struct Mayor {
     a: Option<String>,
+    pub(super) pl: Option<super::transit::Table<i64, 128>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +166,10 @@ fn conditions(src: &Lab, t: &mut Town) -> Result<(), String> {
     let dead = read(&src.dt, 1)?;
     let death_age = read(&src.dtd, 9)?;
     let crime = read(&src.cm, 1)?;
+    // T412 L105834/38, L106085/86. The clock uses ASCII 48..63,
+    // saturating at 15 days. Only the separate flag proves abandonment.
+    let crime_days = read(&src.cmd, 15)?;
+    let abandoned = read(&src.ab, 1)?;
     let ruins = read(&src.rn, 1)?;
     let craters = read(&src.ctr, 1)?;
     let flood = read(&src.fl, 1)?;
@@ -181,12 +195,21 @@ fn conditions(src: &Lab, t: &mut Town) -> Result<(), String> {
         }
         if crime.get(i) == Some(&1) {
             t.recovery.crime.insert(i);
+            if let Some(&days) = crime_days.get(i).filter(|&&v| v > 0) {
+                t.recovery.crime_days.insert(i, u16::from(days));
+            }
+        }
+        // Police can clear crime after abandonment (L95373, L102473).
+        // Loading that building must not reopen its case or restart taxation.
+        if abandoned.get(i) == Some(&1) {
+            t.recovery.abandoned.insert(i);
         }
         if c.kind == Kind::Home {
             if dead.get(i) == Some(&1) {
                 t.deaths
                     .insert(i, death_age.get(i).copied().unwrap_or_default());
-            } else if sick.get(i) == Some(&1) {
+            }
+            if sick.get(i) == Some(&1) {
                 t.ailments.insert(i);
                 if let Some(&days) = sick_days.get(i).filter(|&&v| v > 0) {
                     t.sick_days.insert(i, days);
@@ -239,6 +262,13 @@ fn conditions(src: &Lab, t: &mut Town) -> Result<(), String> {
 
 pub(super) fn restore(src: &Lab, s: &mut State) -> Result<(), String> {
     let t = &mut s.town;
+    t.event = match src.cev {
+        None | Some(Event::Number(0)) => Default::default(),
+        Some(Event::Number(_)) => return Err("Lab 城市活動格式錯誤".into()),
+        Some(Event::Active { i, d }) => {
+            crate::sim::city_event::CityEvent::from_lab(i, d.unwrap_or(1))
+        }
+    };
     t.fuel = stock(src.fuel364)?;
     t.steel = stock(src.steel364)?;
     conditions(src, t)?;

@@ -52,6 +52,7 @@ impl Inputs {
             * goods
             * (1. - unemployment * 0.22))
             .clamp(0., 1.25);
+        r.night_activity = Some((activity * 1e3).round() / 1e3);
         let change = ((safety - 0.55) * 0.016 + (activity - 0.45) * 0.005).clamp(-0.012, 0.014);
         (change * 1e4).round() / 1e4
     }

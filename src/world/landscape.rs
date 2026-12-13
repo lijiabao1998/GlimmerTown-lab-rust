@@ -8,6 +8,8 @@ pub(super) struct Ground {
     pub(super) has_water: bool,
     details: Rc<[Detail]>,
     z: f32,
+    water_night: f32,
+    frozen: bool,
     snow: bool,
 }
 pub(super) fn spatial(x: usize, y: usize, salt: u32) -> f64 {
@@ -19,6 +21,13 @@ pub(super) fn spatial(x: usize, y: usize, salt: u32) -> f64 {
     let b = (a ^ (a >> 13)).wrapping_mul(3266489917);
     f64::from(b ^ (b >> 16)) / 4294967296.
 }
+#[test]
+fn night_water_preserves_transparency_and_daylight() {
+    assert_eq!(night_water(0xffffff, 1.), 0xb8b8c6);
+    assert_eq!(night_water(KEY, 1.), KEY);
+    assert_eq!(night_water(0x3671b6, 0.), 0x3671b6);
+}
+
 fn high(c: Cell) -> bool {
     c.kind == Hill || c.kind == Tree && c.level == 1
 }
@@ -140,6 +149,19 @@ fn texture(c: u32, seed: u32, water: bool, grass: bool, z: f32) -> Stamp {
     tile
 }
 
+// T667. A second, local multiply belongs to the water below the
+// object pass. Apply to the small atlas once, never to the entire frame.
+fn night_water(c: u32, depth: f32) -> u32 {
+    if depth <= 0. || c == KEY {
+        return c;
+    }
+    let channel = |shift: u32, dark: f32| {
+        let n = ((c >> shift) & 255) as f32;
+        ((n * (1. - depth * (1. - dark / 255.))).round() as u32) << shift
+    };
+    channel(16, 184.) | channel(8, 184.) | channel(0, 198.)
+}
+
 impl Ground {
     pub(super) fn new(s: &Scene, sky: &light::Sky) -> Self {
         let z = s.view.zoom;
@@ -169,17 +191,30 @@ impl Ground {
                 ));
             }
         }
+        let frozen = sky.season == 3;
+        let water_night = if frozen || z < 0.5 {
+            0.
+        } else {
+            sky.night_depth()
+        };
         for d in 0..=6 {
-            atlas.push(texture(
-                mix(0x3671b6, 0x173971, (d * 18).min(92)),
-                d * 23,
-                true,
-                false,
-                z,
-            ));
+            let tint = if frozen {
+                0xb6d3dd
+            } else {
+                mix(0x3671b6, 0x040e24, (d * 18).min(92))
+            };
+            let mut tile = texture(tint, d * 23, true, false, z);
+            if water_night > 0. {
+                for c in &mut tile.pixels.rgb {
+                    *c = night_water(*c, water_night);
+                }
+            }
+            atlas.push(tile);
         }
         Self {
             atlas,
+            water_night,
+            frozen,
             has_water: false,
             details: terrain::details(s.town.n, s.town.seed),
             z,
@@ -244,7 +279,7 @@ impl Ground {
         result
     }
 
-    pub(super) fn draw(&mut self, s: &Scene, p: &mut Canvas, t: Tile) {
+    pub(super) fn draw(&mut self, s: &Scene, p: &mut Canvas, t: Tile, sky: &mut light::Sky) {
         let (x, y, z) = (t.x, t.y, self.z);
         let c = s.town.cells[t.i];
         let k = c.kind;
@@ -291,36 +326,48 @@ impl Ground {
             return;
         }
         self.atlas[ix].paste(p, x, y, z);
-        if water {
+        if water && !self.frozen {
             let wave = ((s.time % 64 + seed % 64) % 64) as i32;
             let u = x + scaled(wave / 4 - 8, z);
             let v = y + scaled((seed % 15) as i32 - 7, z);
             let width = scaled((32 - (32 - wave).abs()) / 8 + 1, z);
-            p.rect(u - width / 2, v, width, scaled(1, z).max(1), 0x86b7d3);
+            p.rect(
+                u - width / 2,
+                v,
+                width,
+                scaled(1, z).max(1),
+                night_water(0x86b7d3, self.water_night),
+            );
             if wave < 7 {
                 p.rect(
                     u + scaled(5, z),
                     v + scaled(2, z),
                     scaled(3, z),
                     1,
-                    0xc2dfe1,
+                    night_water(0xc2dfe1, self.water_night),
                 );
             }
-            if ix >= 14 && seed % 61 == 1 {
+            // T163: offshore decorations use world coordinates and do
+            // not consume the city's random stream.
+            let world = |salt| spatial(t.i % s.town.n, t.i / s.town.n, salt);
+            if z >= 0.75 && k == Water && ix > 12 && (0.06..0.075).contains(&world(921)) {
+                let u = x + ((world(924) - 0.5) * 20. * f64::from(z)).round() as i32;
+                let v = y + ((world(925) - 0.5) * 8. * f64::from(z)).round() as i32;
+                let a = scaled(1, z).max(1);
+                let b = scaled(2, z).max(1);
                 p.rect(
-                    x,
-                    y - scaled(6, z),
-                    scaled(3, z).max(1),
-                    scaled(6, z).max(1),
-                    0xcc4346,
+                    u - b - 1,
+                    v + scaled(4, z),
+                    2 * b + 2,
+                    a,
+                    night_water(0x5583aa, self.water_night),
                 );
-                p.rect(
-                    x,
-                    y - scaled(5, z),
-                    scaled(2, z).max(1),
-                    scaled(2, z).max(1),
-                    0xfffaf4,
-                );
+                p.rect(u - a, v - scaled(7, z), 2 * a, scaled(5, z), 0x333940);
+                p.rect(u - b, v - scaled(4, z), 2 * b, scaled(7, z), 0xc84538);
+                p.rect(u - b, v - scaled(2, z), 2 * b, b, 0xf1e6cc);
+                if self.water_night > 0. {
+                    sky.buoy(u, v, z);
+                }
             }
         } else if zone(k) && c.level == 0 {
             diamond(p, x, y, r, tint(k), 139);
@@ -344,7 +391,10 @@ impl Ground {
                             ay - scaled(d, z) * b,
                             bx,
                             by - scaled(d, z) * b,
-                            [0xf5edd1, 0x94c9d5, 0x6695c4][d as usize],
+                            night_water(
+                                [0xf5edd1, 0x94c9d5, 0x6695c4][d as usize],
+                                self.water_night,
+                            ),
                         );
                     }
                 } else if sand && wet(s, i) {
