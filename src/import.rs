@@ -1,0 +1,665 @@
+//! Import a local, player-supplied GlimmerTown Lab v1 city (T793 / 14.79).
+//! Format references in the released index.html: 104002–104037 (sharing),
+//! 105783–105909 (encoding), 106017–106078 (terrain and building roots).
+//!
+//! This is a layout migration. Tree species, decorative/visual variants, named
+//! landmarks with obsolete footprints, non-zone upgrades, individual conditions,
+//! travel schedules, one-way direction, metro lines, custom paths, fiscal and
+//! policy ledgers, statistics, weather, disasters, achievements, scenario goals,
+//! mayor settings, profile, camera and histories are not migrated. Rust rebuilds
+//! residents, resource fields and service coverage. No browser storage is read.
+use crate::{
+    archive::State,
+    catalog,
+    sim::{Cell, Kind, Town},
+    terrain,
+};
+use serde::{Deserialize, de::IgnoredAny};
+use std::{fs, io::Read, path::Path};
+
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Called only from the manual import button. Build a separate candidate, never
+/// write a slot or make a partially restored city visible to the player.
+pub fn read(path: &Path) -> Result<State, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "請先將 Lab 匯出檔放在 saves/lab.json")?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err("請提供 64 MiB 以內的一般檔案".into());
+    }
+    let file = fs::File::open(path).map_err(|_| "無法開啟 Lab 匯出檔")?;
+    let mut raw = String::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| "無法讀取，請使用 UTF-8 文字檔")?;
+    if raw.len() as u64 > MAX_BYTES {
+        return Err("Lab 匯出檔超過 64 MiB".into());
+    }
+    parse(&raw)
+}
+
+// Read only fields consumed by this migration. Unknown ledgers are discarded
+// by serde rather than materialized as an unbounded tree of JSON values.
+#[derive(Deserialize)]
+struct Lab {
+    v: u8,
+    #[serde(default)]
+    z: u8,
+    n: Option<usize>,
+    seed: i64, // Web generation can retry a seed using signed 32-bit arithmetic.
+    money: i32,
+    day: u32,
+    df: Option<u8>,
+    rk: Option<u8>,
+    ln: Option<[i32; 2]>,
+    gds: Option<f64>,
+    ter: String,
+    tre: String,
+    rd: String,
+    zn: String,
+    bl: Vec<Lot>,
+    el: Option<String>,
+    rcl: Option<String>,
+    of: Option<String>,
+    rc: Option<String>,
+    bs: Option<String>,
+    tl: Option<String>,
+    ow: Option<String>,
+    bln: Option<String>,
+    wp: Option<String>,
+    rl: Option<String>,
+    tr: Option<String>,
+    dk: Option<String>,
+    le: Option<String>,
+    hvl471: Option<String>,
+    ugc471: Option<String>,
+    wmn472: Option<String>,
+    smn472: Option<String>,
+    lvl475: Option<String>,
+    udl475: Option<String>,
+    fly475: Option<String>,
+    ix475: Option<String>,
+}
+
+// [tile index, web building code, level, artwork, age, fire/size?, density?, wealth?]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lot {
+    tile: usize,
+    code: u16,
+    level: u8,
+    _artwork: IgnoredAny,
+    age: Option<u32>,
+    #[serde(default)]
+    _fire_or_size: Option<IgnoredAny>,
+    #[serde(default)]
+    _density: Option<IgnoredAny>,
+    #[serde(default)]
+    _wealth: Option<IgnoredAny>,
+}
+
+fn parse(raw: &str) -> Result<State, String> {
+    let text = raw.trim_start_matches('\u{feff}').trim();
+    let decoded;
+    let json = if text.starts_with('{') {
+        text.as_bytes()
+    } else {
+        decoded =
+            share_bytes(text.strip_prefix("GVX1:").unwrap_or(text)).ok_or("Lab 分享碼格式錯誤")?;
+        &decoded
+    };
+    let city: Lab = serde_json::from_slice(json).map_err(|e| {
+        format!(
+            "Lab JSON 格式錯誤（第 {} 行，第 {} 欄）",
+            e.line(),
+            e.column()
+        )
+    })?;
+    city.restore()
+}
+
+// Standard padded Base64 emitted by btoa. Reject noncanonical tail bits and
+// embedded padding, without constructing a second copy of the encoded input.
+fn share_bytes(text: &str) -> Option<Vec<u8>> {
+    fn digit(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    if text.is_empty() || !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for (i, block) in text.as_bytes().as_chunks::<4>().0.iter().enumerate() {
+        let last = (i + 1) * 4 == text.len();
+        let a = digit(block[0])?;
+        let b = digit(block[1])?;
+        out.push(a << 2 | b >> 4);
+        if last && block[2] == b'=' && block[3] == b'=' && b & 15 == 0 {
+            break;
+        }
+        let c = digit(block[2])?;
+        out.push(b << 4 | c >> 2);
+        if last && block[3] == b'=' && c & 3 == 0 {
+            break;
+        }
+        out.push(c << 6 | digit(block[3])?);
+    }
+    Some(out)
+}
+
+// A channel consists of single ASCII values, using ':' through '=' for trees
+// 10 through 13. A z=1 run is asterisk + count + comma + one encoded byte.
+// Check each count before extending the output, including the final run.
+fn channel(s: &str, len: usize, packed: bool, max: u8) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = s.bytes().peekable();
+    let mut out = Vec::with_capacity(len);
+    while let Some(mut c) = bytes.next() {
+        let mut count = 1;
+        if packed && c == b'*' {
+            count = 0;
+            while let Some(d) = bytes.next_if(u8::is_ascii_digit) {
+                count = count * 10 + usize::from(d - b'0');
+                if count == 0 || count > len {
+                    return Err("Lab 壓縮長度超出地圖範圍");
+                }
+            }
+            if count == 0 || bytes.next() != Some(b',') {
+                return Err("Lab 壓縮格式錯誤");
+            }
+            c = bytes.next().ok_or("Lab 壓縮資料缺少地格")?;
+        }
+        if !(b'0'..=b'0' + max).contains(&c) || count > len - out.len() {
+            return Err("Lab 地格值或長度錯誤");
+        }
+        out.resize(out.len() + count, c - b'0');
+    }
+    if out.len() != len {
+        return Err("Lab 地圖資料不完整");
+    }
+    Ok(out)
+}
+
+fn project(id: &str) -> Result<Kind, String> {
+    catalog::find(id)
+        .map(Kind::Project)
+        .ok_or_else(|| format!("Rust 目錄缺少建設項目 {id}"))
+}
+
+impl Lab {
+    fn restore(&self) -> Result<State, String> {
+        use Kind::*;
+        let n = self.n.unwrap_or(72);
+        let difficulty = self.df.unwrap_or(1);
+        if self.v != 1 || self.z > 1 {
+            return Err("僅支援 Lab v1 一般或壓縮存檔".into());
+        }
+        // Larger than the legacy 20×20 mode. Include the original 36×36
+        // evaluation maps as well as the seven sizes on the T793 menu.
+        if !(36..=1000).contains(&n) || self.bl.len() > n * n {
+            return Err("地圖尺寸或建築數量不合法".into());
+        }
+        let goods = self.gds.unwrap_or_default();
+        if difficulty > 3
+            || self.rk.unwrap_or_default() > 25
+            || !(1..=10_000_000).contains(&self.day)
+            || !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&self.seed)
+            || self.money.unsigned_abs() > 1_000_000_000
+            || !(0.0..=100_000_000.0).contains(&goods)
+        {
+            return Err("Lab 日期、種子、資金或城市參數超出範圍".into());
+        }
+        let len = n * n;
+        let packed = self.z == 1;
+        let optional = |s: &Option<String>, max| match s {
+            Some(s) => channel(s, len, packed, max),
+            None => Ok(vec![0; len]),
+        };
+        let ground = channel(&self.ter, len, packed, 2)?;
+        let trees = channel(&self.tre, len, packed, 13)?;
+        let roads = channel(&self.rd, len, packed, 4)?;
+        let zones = channel(&self.zn, len, packed, 3)?;
+        let elevation = optional(&self.el, 1)?;
+        let classes = optional(&self.rcl, 5)?;
+        let offices = optional(&self.of, 1)?;
+        let seed = self.seed as u32;
+        let mut town = Town::generate(n, seed, difficulty);
+        // The web save already contains the final seed. Never keep a new seed
+        // chosen by the terrain generator's dry/wet map retry loop.
+        town.seed = seed;
+        town.day = self.day;
+        town.sandbox = true; // Placement rebuilds indexes, without charging twice.
+        for (i, cell) in town.cells.iter_mut().enumerate() {
+            let (kind, level) = match ground[i] {
+                0 => (Water, 0),
+                1 => (Grass, 1),
+                _ if trees[i] != 0 => (Tree, elevation[i]),
+                _ if elevation[i] != 0 => (Hill, 0),
+                _ => (Grass, 0),
+            };
+            *cell = Cell { kind, level };
+        }
+        town.resources = terrain::resources(n, seed, &town.cells);
+        let streets = [
+            Road,
+            project("alley")?,
+            Road,
+            project("coll")?,
+            project("art")?,
+            project("hwy")?,
+        ];
+        for (i, &rd) in roads.iter().enumerate() {
+            if rd == 0 {
+                continue;
+            }
+            let class = match classes[i] {
+                0 if rd >= 3 => 5,
+                v => v,
+            };
+            town.place(i, streets[class as usize])?;
+        }
+        let skipped_layers = self.place_layers(&mut town)?;
+
+        // Resolve catalog IDs once. Per-tile lookup must stay constant-time.
+        let mut projects = [None; 294];
+        for &(code, id) in PROJECTS {
+            projects[code] = Some(project(id)?);
+        }
+        let mut taken = vec![false; len];
+        let mut skipped = 0;
+        let mut towers = 0;
+        for &Lot {
+            tile: i,
+            code,
+            level,
+            age,
+            ..
+        } in &self.bl
+        {
+            if i >= len || level == 0 || level > 15 || (code <= 3 && level > 3) {
+                return Err("Lab 建築座標或等級不合法".into());
+            }
+            let kind = match code {
+                1 | 33 | 105 => Home,
+                2 if offices[i] != 0 => Office,
+                2 | 34 | 106 => Shop,
+                3 => Factory,
+                4 => Park,
+                5 => Power,
+                10 => Tower,
+                // These historical one-tile shapes have larger footprints now.
+                187..=189 => {
+                    skipped += 1;
+                    continue;
+                }
+                _ => projects
+                    .get(code as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or("無法辨識的 Lab 建築編號")?,
+            };
+            let size = match (code, kind) {
+                (33 | 34, _) => 2,
+                (105 | 106, _) => 3,
+                (_, Project(id)) => catalog::get(id).size,
+                _ => 1,
+            };
+            if i % n + size > n || i / n + size > n {
+                return Err("Lab 建築超出地圖邊界".into());
+            }
+            let zone = matches!(kind, Home | Shop | Factory | Office);
+            let merged = zone && size > 1;
+            let before = skipped;
+            for y in 0..size {
+                for x in 0..size {
+                    let j = i + y * n + x;
+                    if taken[j] || roads[j] != 0 {
+                        return Err("Lab 建築占地重疊".into());
+                    }
+                    taken[j] = true;
+                    if merged || j == i {
+                        if town.place(j, kind).is_err() {
+                            skipped += 1;
+                        } else if zone {
+                            town.cells[j].level = if merged { 3 } else { level };
+                            town.restore_zone_age(j, age.unwrap_or_default());
+                        }
+                    }
+                }
+            }
+            if merged {
+                if skipped != before || !town.restore_tower(i, kind, size) {
+                    return Err("高樓占地不完整或受阻，請檢查原版存檔".into());
+                }
+                town.restore_zone_age(i, age.unwrap_or_default());
+                towers += 1;
+            }
+        }
+        for (i, &z) in zones.iter().enumerate() {
+            if taken[i] || z == 0 {
+                continue;
+            }
+            let kind = match z {
+                1 => Home,
+                2 if offices[i] != 0 => Office,
+                2 => Shop,
+                _ => Factory,
+            };
+            if town.place(i, kind).is_err() {
+                skipped += 1;
+            }
+        }
+        town.sandbox = difficulty == 3;
+        town.cash = self.money;
+        town.goods = goods.round() as i32;
+        town.restore_rank(i32::from(self.rk.unwrap_or_default()) + 1);
+        if let Some([days, amount]) = self.ln {
+            if matches!((days, amount), (1..=20, 120) | (1..=40, 150)) {
+                town.restore_loan(days, amount);
+            } else {
+                town.events.push("Lab 的特殊貸款未匯入".into());
+            }
+        }
+        town.events.push(format!(
+            "Lab 配置匯入：還原高樓 {towers} 棟，略過建設 {skipped} 項、附屬設施 {skipped_layers} 項"
+        ));
+        town.events
+            .push("居民和服務重新計算，路線、政策、歷史與目標未匯入".into());
+        if !town.validate() {
+            return Err("匯入後的城市未通過驗證".into());
+        }
+        Ok(State::new(town))
+    }
+
+    fn place_layers(&self, town: &mut Town) -> Result<usize, String> {
+        let mut skipped = 0;
+        let mut count = 0;
+        for (data, id, max) in [
+            (&self.rl, "rail", 1),
+            (&self.tr, "tram", 1),
+            (&self.wp, "wpipe", 1),
+            (&self.dk, "dock", 1),
+            (&self.le, "levee", 1),
+            (&self.hvl471, "hvline", 1),
+            (&self.ugc471, "ugcable", 1),
+            (&self.wmn472, "waterMain", 1),
+            (&self.smn472, "sewerMain", 1),
+            (&self.lvl475, "lvline", 1),
+            (&self.udl475, "udline", 1),
+            (&self.fly475, "flyover", 1),
+            (&self.ix475, "interchange", 3),
+            (&self.rc, "rdec", 1),
+            (&self.bs, "bus", 1),
+            (&self.tl, "light", 1),
+            (&self.ow, "oneway", 4),
+            (&self.bln, "busLane", 1),
+        ] {
+            let Some(s) = data else { continue };
+            let kind = project(id)?;
+            for (i, v) in channel(s, town.cells.len(), self.z == 1, max)?
+                .into_iter()
+                .enumerate()
+            {
+                if v == 0 {
+                    continue;
+                }
+                count += 1;
+                if count > 2_000_000 {
+                    return Err("Lab 附屬設施數量過大".into());
+                }
+                if town.place(i, kind).is_err() {
+                    skipped += 1;
+                }
+            }
+        }
+        Ok(skipped)
+    }
+}
+
+// The serialized building numbers are stable identifiers, not catalog offsets.
+// Only the current Rust catalog's own tool names are stored here.
+#[rustfmt::skip]
+const PROJECTS: &[(usize, &str)] = &[
+    (6, "fire"), (7, "school"), (8, "dump"), (9, "stad"), (11, "police"), (12, "hospital"),
+    (13, "clinic"), (14, "library"), (15, "post"), (16, "cemetery"), (17, "station"),
+    (18, "port"), (19, "airport"), (20, "parking"), (21, "tramStation"), (22, "farm"),
+    (23, "ranch"), (24, "landmark"), (25, "solar"), (26, "wind"), (27, "sewage"),
+    (28, "ambulance"), (29, "recycling"), (30, "fireStation2"), (31, "prison"),
+    (32, "university"), (35, "museum"), (36, "theater"), (37, "aquarium"), (38, "zoo"),
+    (39, "amuse"), (40, "cinema"), (41, "grandlib"), (42, "civichall"), (43, "court"),
+    (44, "convention"), (45, "institute"), (46, "wstation"), (47, "botanical"), (48, "megahosp"),
+    (49, "oilwell"), (50, "mine"), (51, "megaproject"), (52, "policeBox"), (53, "bigFarm"),
+    (54, "bigCemetery"), (55, "grandStation"), (56, "sportsComplex"), (57, "foodPlant"),
+    (58, "nuclear"), (59, "hydro"), (60, "geo"), (61, "fireHQ"), (62, "wasteIncinerator"),
+    (63, "greenhouse"), (64, "warehouse"), (65, "grandMall"), (66, "faithCenter"),
+    (67, "clockTower"), (68, "observatory"), (69, "lighthouse"), (70, "windmill"),
+    (71, "fountain"), (72, "monument"), (73, "skytower"), (74, "pavilion"), (75, "archway"),
+    (76, "ferriswheel"), (77, "watertowerlm"), (78, "ancienttree"), (79, "harborlm"),
+    (80, "carousel"), (81, "guesthouse"), (82, "hotel"), (83, "resort"), (84, "kindergarten"),
+    (85, "seniorCenter"), (86, "bank"), (87, "market"), (88, "compost"), (89, "tvtower"),
+    (90, "marina"), (91, "tradepost"), (92, "dogpark"), (93, "icerink"), (94, "skatepark"),
+    (95, "firewatch"), (96, "pool"), (97, "fishpier"), (98, "hostel"), (99, "chapel"),
+    (100, "brewery"), (101, "waterpark"), (102, "vetclinic"), (103, "skyrest"), (104, "cgarden"),
+    (107, "crematorium"), (108, "highschool"), (109, "techpark"), (110, "freight"),
+    (111, "upcycle"), (112, "centralpark"), (113, "unicampus"), (114, "megaport"),
+    (115, "civiccenter"), (116, "datacenter"), (117, "gaswell"), (118, "fertplant"),
+    (119, "kitchen"), (120, "fishfarm"), (121, "refinery"), (122, "steelMill"), (123, "shipyard"),
+    (124, "basketballCourt"), (125, "tennisCourt"), (126, "playground"), (127, "socialHousing"),
+    (128, "substation"), (129, "desalination"), (130, "pumpStation"), (131, "disasterCenter"),
+    (132, "shelterPark"), (133, "disasterRadar"), (134, "grandPark"), (135, "grandMedical"),
+    (136, "cultureComplex"), (137, "adminCampus"), (138, "researchCampus"), (139, "hsrStation"),
+    (140, "ccgt"), (141, "peaker"), (142, "biomass"), (143, "solarFarm"), (144, "offshoreWind"),
+    (145, "smr"), (146, "bess"), (147, "pumpedStorage"), (148, "hvSubstation"),
+    (149, "gridControl"), (150, "microgrid"), (151, "riverIntake"), (152, "groundwater"),
+    (153, "waterTreatment"), (154, "serviceReservoir"), (155, "boosterStation"),
+    (156, "advancedSewage"), (157, "sewerLift"), (158, "reclaimedWater"), (159, "detentionBasin"),
+    (160, "constructedWetland"), (161, "distSubstation"), (162, "switchingStation"),
+    (163, "valveStation"), (164, "utilityPortal"), (165, "containerLogistics"),
+    (166, "intermodalHub"), (167, "distributionCenter"), (168, "coldStorage"), (169, "grainSilo"),
+    (170, "fuelDepot"), (171, "gasDepot"), (172, "steelYard"), (173, "bulkTerminal"),
+    (174, "containerPort"), (175, "busDepot"), (176, "tramDepot"), (177, "railYard"),
+    (178, "metroDepot"), (179, "skyLantern"), (180, "balloonBase"), (181, "dolphinarium"),
+    (182, "glampsite"), (183, "aquaShow"), (184, "festivalMarket"), (185, "whaleWatch"),
+    (186, "glowGarden"), (190, "bigBen"), (191, "westminster"), (192, "battersea"),
+    (193, "albertHall"), (194, "georgeInn"), (195, "chippy"), (196, "tearoom"),
+    (197, "cornerPub"), (198, "bookshop"), (199, "cathedral"), (200, "keep"),
+    (201, "westminsterAbbey"), (202, "londonEye"), (203, "buckingham"), (204, "trafalgar"),
+    (205, "britishMuseum"), (206, "nhm"), (207, "stPancras"), (208, "greenwich"), (209, "shard"),
+    (210, "gherkin"), (211, "radcliffe"), (212, "kingsChapel"), (213, "royalPavilion"),
+    (214, "stonehenge"), (215, "romanBaths"), (216, "royalCrescent"), (217, "windsor"),
+    (218, "edinburgh"), (219, "britishTerrace"), (220, "foxFinchPub"), (221, "edwardianLibrary"),
+    (238, "coOpStores"), (239, "stoneBakehouse"), (240, "coveredMarket"), (241, "boardSchool"),
+    (242, "cottageSurgery"), (243, "highStreetPost"), (244, "municipalBaths"),
+    (245, "villageHall"), (246, "georgianRow"), (247, "georgianCorner"), (248, "georgianEnd"),
+    (249, "georgianArea"), (250, "victorianGabledSemi"), (251, "victorianBayVilla"),
+    (252, "victorianGardenVilla"), (253, "victorianGothicVilla"), (254, "stoneCottagePair"),
+    (255, "brickCatslideCottage"), (256, "courtyardCottages"), (257, "thatchedLongCottage"),
+    (258, "workersNarrowRow"), (259, "workersYardTerrace"), (260, "workersCourt"),
+    (261, "workersCornerShop"), (262, "historicTownHall"), (263, "magistratesCourt"),
+    (264, "boroughPolice"), (265, "edwardianFireStation"), (266, "technicalInstitute"),
+    (267, "grammarSchool"), (268, "flintParishChurch"), (269, "nonconformistChapel"),
+    (270, "cricketPavilion"), (271, "bowlsClub"), (272, "ironBandstand"),
+    (273, "seasideConcertHall"), (274, "stationHotel009"), (275, "refreshmentCafe009"),
+    (276, "stationNewsstand009"), (277, "regionalNaturalHistory010"), (278, "riversideArcade012"),
+    (279, "flowerStall012"), (280, "produceStall012"), (281, "edwardianTheatre013"),
+    (282, "collegiateQuad014"), (283, "collegeLibrary014"), (284, "collegeResidentialCourt014"),
+    (285, "heritageCountryManor014"), (286, "manorConservatory014"), (287, "manorStableCourt014"),
+    (288, "victorianBathsComplex014"), (289, "bathsSwimmingHall014"), (290, "publicWashhouse014"),
+    (291, "centralBrigadeHQ014"), (292, "fireApplianceGarage014"),
+    (293, "firefightersResidentialCourt014"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn city() -> serde_json::Value {
+        json!({
+            "v":1,"gameVer":"14.79","n":72,"z":1,"df":1,"seed":-1,"day":87,
+            "money":3210,"rk":4,"ln":[12,120],"gds":17,
+            "ter":"*22,20*5161,2", "tre":":*5183,0", "el":"1*5183,0",
+            "rd":"*20,011213*5159,0", "rcl":"*20,012345*5159,0",
+            "zn":"00012*7,02*5171,0", "of":"*4,01*5179,0",
+            "bs":"*21,01*5162,0",
+            "bl":[[1,5,1,0,0],[2,10,1,0,0],[3,1,2,1,30,0,2,1],
+                  [4,2,1,0,3],[5,7,1,0,3],[6,19,1,0,4]],
+            "nm":"測試城市","egoal":{"goal":{"type":"pop"}}
+        })
+    }
+
+    #[test]
+    fn imports_web_layout_without_charging_or_changing_seed() {
+        let mut town = parse(&city().to_string()).unwrap().town;
+        assert!(!town.sandbox);
+        assert_eq!((town.n, town.seed, town.day), (72, u32::MAX, 87));
+        assert_eq!((town.cash, town.debt, town.goods), (3210, 1440, 17));
+        assert_eq!(
+            town.cells[0],
+            Cell {
+                kind: Kind::Tree,
+                level: 1
+            }
+        );
+        assert_eq!(town.cells[1].kind, Kind::Power);
+        assert_eq!(town.cells[2].kind, Kind::Tower);
+        assert_eq!(
+            town.cells[3],
+            Cell {
+                kind: Kind::Home,
+                level: 2
+            }
+        );
+        assert_eq!(town.cells[4].kind, Kind::Office);
+        assert_eq!(town.cells[5].kind, project("school").unwrap());
+        assert_eq!(town.anchor(6 + 3 * 72 + 3), 6);
+        assert_eq!(
+            town.cells[12],
+            Cell {
+                kind: Kind::Shop,
+                level: 0
+            }
+        );
+        assert_eq!(town.cells[20].kind, project("alley").unwrap());
+        assert_eq!(town.cells[21].kind, Kind::Road);
+        assert!(town.layers(21).contains(&catalog::find("bus").unwrap()));
+        assert_eq!(town.cells[24].kind, project("hwy").unwrap());
+        town.place(22, Kind::Clear).unwrap();
+        assert_eq!(town.cells[22].kind, Kind::Water);
+        assert!(town.validate());
+    }
+
+    #[test]
+    fn reads_inflated_v1_and_reconstructs_merged_housing() {
+        let mut input = json!({
+            "v":1, "seed":77, "money":-20, "day":83,
+            "ter":"2".repeat(5184), "tre":"0".repeat(5184),
+            "rd":"0".repeat(5184), "zn":"0".repeat(5184),
+            "bl":[[0,33,1,0,11]]
+        });
+        let town = parse(&input.to_string()).unwrap().town;
+        assert_eq!(town.cash, -20);
+        assert_eq!(town.towers.get(&0), Some(&2));
+        assert_eq!(town.anchor(73), 0);
+        for i in [0, 1, 72, 73] {
+            assert_eq!(
+                town.cells[i],
+                Cell {
+                    kind: Kind::Home,
+                    level: 3
+                }
+            );
+        }
+        input["bl"] = json!([[0, 33, 1, 0, 11], [73, 10, 1, 0, 0]]);
+        assert!(parse(&input.to_string()).is_err());
+    }
+
+    #[test]
+    fn imported_towers_fit_the_corner_and_demolish_from_the_last_tile() {
+        let mut input = json!({
+            "v":1, "seed":4, "money":2000, "day":73,
+            "ter":"2".repeat(5184), "tre":"0".repeat(5184),
+            "rd":"0".repeat(5184), "zn":"0".repeat(5184)
+        });
+        for (code, kind, size) in [
+            (33, Kind::Home, 2usize),
+            (34, Kind::Shop, 2),
+            (105, Kind::Home, 3),
+            (106, Kind::Shop, 3),
+        ] {
+            let root = (72 - size) * 73;
+            input["bl"] = json!([[root, code, 1, 0, 17, size]]);
+            let mut town = parse(&input.to_string()).unwrap().town;
+            assert_eq!(town.towers.get(&root), Some(&size));
+            assert_eq!(town.anchor(5183), root);
+            assert_eq!(town.cells[5183], Cell { kind, level: 3 });
+            town.place(5183, Kind::Clear).unwrap();
+            assert!(town.towers.is_empty());
+            assert!(town.cells.iter().all(|cell| cell.kind == Kind::Grass));
+            assert!(town.validate());
+            input["bl"] = json!([[root + 1, code, 1, 0, 17, size]]);
+            assert!(parse(&input.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_share_code_with_and_without_editor_prefix() {
+        const CODE: &str = "eyJ2IjoxLCJ6IjoxLCJuIjo3Miwic2VlZCI6NDIsIm1vbmV5IjozMzMzLCJkYXkiOjIsImRmIjozLCJ0ZXIiOiIqNTE4NCwyIiwidHJlIjoiKjUxODQsMCIsInJkIjoiKjUxODQsMCIsInpuIjoiKjUxODQsMCIsImJsIjpbXX0=";
+        for text in [CODE.to_owned(), format!("\u{feff}GVX1:{CODE}\r\n")] {
+            let town = parse(&text).unwrap().town;
+            assert_eq!((town.day, town.cash, town.sandbox), (2, 3333, true));
+        }
+        for invalid in ["", "GVX1:", "?", "Zg=", "Zg==Zm9v", "=AAA", "Zm9="] {
+            assert!(share_bytes(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_exports_do_not_expand_or_create_partial_cities() {
+        for text in [
+            "*999999999999999,2",
+            "*0,0",
+            "*4",
+            "*4,",
+            "*3,0",
+            "*4,01",
+            "0009",
+        ] {
+            assert!(channel(text, 4, true, 2).is_err());
+        }
+        assert!(channel("*4,1", 4, false, 2).is_err());
+        assert_eq!(channel("01111", 5, true, 1).unwrap(), [0, 1, 1, 1, 1]);
+        assert_eq!(channel("0*4,1", 5, true, 1).unwrap(), [0, 1, 1, 1, 1]);
+        for (field, value) in [
+            ("n", json!(1001)),
+            ("z", json!(2)),
+            ("v", json!(2)),
+            ("day", json!(0)),
+            ("df", json!(4)),
+            ("bl", json!([[5184, 1, 1, 0, 0]])),
+            ("bl", json!([[71, 19, 1, 0, 0]])),
+            ("bl", json!([[3, 1, 4, 1, 0]])),
+            ("bl", json!([[3, 1, 1, 0, 0], [3, 2, 1, 0, 0]])),
+            ("bl", json!([[0, 65535, 1, 0, 0]])),
+            ("wp", json!("*5184,2")),
+            ("tre", json!("*5184,>")),
+        ] {
+            let mut value_to_import = city();
+            value_to_import[field] = value;
+            assert!(parse(&value_to_import.to_string()).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn mapped_project_ids_are_unique_and_available() {
+        let mut seen = std::collections::BTreeSet::new();
+        for &(code, id) in PROJECTS {
+            assert!(code < 294 && seen.insert(code));
+            assert!(catalog::find(id).is_some(), "{id}");
+        }
+    }
+}

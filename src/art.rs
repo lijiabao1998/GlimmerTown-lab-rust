@@ -1,11 +1,24 @@
-//! Original, procedurally drawn town sprites. A plot is 48 by 24 pixels.
-//! Every face uses the same 2:1 slope as the roads. Its origin is ground level.
+//! Procedural 2:1 town sprites. One tile spans 64 x 32 screen pixels.
+//! Local coordinates run from -16 to 16 on each map axis per tile.
+//! Only the camera rotates. Roof ridges, entrances and wings remain in town space.
+use crate::{
+    canvas::{Canvas, mix},
+    catalog::{self, Class},
+    sim::Kind,
+};
+mod civic;
+mod facades;
+mod gardens;
+mod highrise;
+pub use highrise::tower;
+mod sites;
+mod zones;
+use facades::{Finish::*, Roof::*};
 
-use crate::{canvas::Canvas, sim::Kind};
-
-const INK: u32 = 0x273f55;
+const INK: u32 = 0x263141;
 const LIGHT: u32 = 0xffdc83;
-const IVORY: u32 = 0xffefca;
+const IVORY: u32 = 0xffefcb;
+const SNOW: u32 = 0xe4eff1;
 
 #[allow(clippy::too_many_arguments)]
 pub fn building(
@@ -18,31 +31,60 @@ pub fn building(
     t: u32,
     night: bool,
 ) {
-    let mut plot = Plot {
+    // The tool ribbon has room for a single building, not a full campus.
+    let mut s = Plot {
         p,
         x,
         y,
         seed,
         t,
         night,
+        turn: 0,
+        season: 1,
+        snow: false,
     };
-    let floors = i32::from(level.min(3));
     match kind {
-        Kind::Tree => {
-            if seed & 3 == 0 {
-                plot.tree(-7, -1, 5);
-                plot.tree(5, 2, 7);
-            } else {
-                plot.tree(0, 1, 6 + (seed % 3) as i32);
-            }
-        }
-        Kind::Park => plot.park(),
-        Kind::Tower => plot.tower(),
-        Kind::Power => plot.works(2, true),
-        Kind::Home if floors > 0 => plot.home(floors),
-        Kind::Shop if floors > 0 => plot.shop(floors),
-        Kind::Factory if floors > 0 => plot.works(floors, false),
-        _ => {}
+        Kind::Project(i) => s.project(i, 1),
+        _ => s.render(kind, level),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    p: &mut Canvas,
+    x: i32,
+    y: i32,
+    kind: Kind,
+    level: u8,
+    seed: u32,
+    t: u32,
+    night: bool,
+    day: u32,
+    rotation: u8,
+    building: bool,
+    snow: bool,
+) {
+    let mut s = Plot {
+        p,
+        x,
+        y,
+        seed,
+        t,
+        night,
+        turn: rotation & 3,
+        season: ((day.saturating_sub(1) % 360) / 100) as u8,
+        snow,
+    };
+    let size = match kind {
+        Kind::Project(i) => catalog::get(i).size.clamp(1, 6) as i32,
+        _ => 1,
+    };
+    if building {
+        s.site(size);
+    } else if let Kind::Project(i) = kind {
+        s.project(i, size);
+    } else {
+        s.render(kind, level);
     }
 }
 
@@ -53,306 +95,170 @@ struct Plot<'a> {
     seed: u32,
     t: u32,
     night: bool,
+    turn: u8,
+    season: u8,
+    snow: bool,
 }
 
 impl Plot<'_> {
-    fn lamp(&self, index: i32) -> u32 {
-        if self.night {
-            if (self.seed ^ index as u32) & 3 == 1 {
-                0x426077
-            } else {
-                LIGHT
-            }
-        } else {
-            0x77c2d0
-        }
-    }
-
-    fn tree(&mut self, dx: i32, dy: i32, r: i32) {
-        let (x, y) = (self.x + dx, self.y + dy);
-        let p = &mut self.p;
-        p.ellipse(x + 1, y, r - 1, 2, 0x4d8161);
-        p.rect(x - 1, y - 9, 3, 10, 0x62483d);
-        p.line(x - 1, y - 6, x - 1, y - 1, 0xc68854);
-        let style = self.seed.wrapping_add(dx as u32);
-        if style & 3 == 1 {
-            // A layered fir, with a sunlit left edge on each tier.
-            for k in 0..3 {
-                let w = r - k;
-                let bottom = y - 4 - k * 4;
-                let top = bottom - w - 4;
-                p.poly(
-                    &[
-                        (x - w, bottom - 1),
-                        (x, top),
-                        (x + w, bottom - 1),
-                        (x, bottom + 1),
-                    ],
-                    0x24595b,
-                );
-                p.poly(&[(x - w, bottom - 2), (x, top), (x + 1, bottom)], 0x4c956b);
-                p.line(x - w + 1, bottom - 3, x, top, 0x8dbc72);
-            }
-            return;
-        }
-        let (shade, mid, sun, rim) = match style % 5 {
-            0 => (0x724a48, 0xc96845, 0xe99055, 0xffcc69),
-            2 => (0x2e6056, 0x418671, 0x6eb974, 0x9bdc80),
-            _ => (0x365e4b, 0x619950, 0x96c45b, 0xc3e87d),
+    fn point(&self, a: i32, b: i32, h: i32) -> (i32, i32) {
+        let (u, v) = match self.turn {
+            0 => (a, b),
+            1 => (-b, a),
+            2 => (-a, -b),
+            _ => (b, -a),
         };
-        let top = y - r - 5;
-        p.ellipse(x, top, r, r + 1, shade);
-        p.ellipse(x - 1, top - 2, r - 1, r, mid);
-        p.ellipse(x - 3, top, r - 2, r - 2, mid);
-        p.ellipse(x - 2, top - 4, r - 2, r - 3, sun);
-        p.ellipse(x + 2, top - 2, 2, 2, sun);
-        p.line(x - 3, top - 5, x - 1, top - 6, rim);
-        p.pixel(x - 4, top - 2, rim);
-        p.pixel(x + 3, top + 1, mid);
+        (self.x + u - v, self.y + (u + v).div_euclid(2) - h)
     }
 
-    fn park(&mut self) {
-        self.tree(-9, -1, 5);
-        self.tree(8, -3, 5);
-        let (x, y) = (self.x, self.y + 4);
-        let p = &mut self.p;
-        // A stone drinking fountain with two animated jets.
-        p.ellipse(x, y, 7, 3, 0x56787c);
-        p.ellipse(x, y - 2, 7, 3, IVORY);
-        p.ellipse(x, y - 2, 5, 2, 0x4ab7c9);
-        p.rect(x - 1, y - 6, 3, 5, 0xb8c8bb);
-        p.line(x, y - 6, x, y - 9, 0x98edf2);
-        for dir in [-1, 1] {
-            let offset = (self.t / 2 % 3) as i32;
-            p.line(x, y - 8, x + 2 * dir, y - 7, 0xe2fffc);
-            p.pixel(x + 3 * dir, y - 6 + offset, IVORY);
+    fn at(&mut self, a: i32, b: i32, h: i32) -> Plot<'_> {
+        let (x, y) = self.point(a, b, h);
+        Plot {
+            p: &mut *self.p,
+            x,
+            y,
+            ..*self
         }
-        p.rect(x + 10, y - 9, 1, 10, INK);
-        p.rect(x + 9, y - 10, 3, 4, INK);
-        p.rect(x + 9, y - 9, 3, 2, if self.night { LIGHT } else { IVORY });
     }
 
-    // Return the roof's central y coordinate. The left wall catches sunlight.
-    fn block(&mut self, w: i32, h: i32, lit: u32, shade: u32, roof: u32) -> i32 {
+    fn diamond(&mut self, r: i32, color: u32) {
         let (x, y) = (self.x, self.y);
-        let p = &mut self.p;
-        let d = w / 2;
-        let z = y - h;
-        for (side, color) in [(-1, lit), (1, shade)] {
-            let end = x + side * w;
-            p.poly(&[(end, y), (x, y + d), (x, z + d), (end, z)], color);
-            p.line(end, y, x, y + d, INK);
-            p.line(end, z, end, y, INK);
-            p.line(end, z + 1, x, z + d + 1, 0x6f6965);
-        }
-        p.line(x, y + d - 1, x, z + d + 1, IVORY);
-        p.poly(&[(x - w, z), (x, z - d), (x + w, z), (x, z + d)], roof);
-        for side in [-1, 1] {
-            p.line(x, z - d, x + side * w, z, INK);
-            p.line(x + side * w, z, x, z + d, IVORY);
-        }
-        z
+        self.p.poly(
+            &[(x - 2 * r, y), (x, y - r), (x + 2 * r, y), (x, y + r)],
+            color,
+        );
     }
 
-    fn windows(&mut self, w: i32, floors: i32, first: i32) {
-        for f in first..floors {
-            for side in [-1, 1] {
-                for column in [4, w - 4] {
-                    let x = self.x + side * column;
-                    let y = self.y + (w - column) / 2 - 7 - 8 * f;
-                    let glass = self.lamp(f * 7 + column / 2 + side);
-                    let p = &mut self.p;
-                    if f == 0 && side == -1 && column == 4 {
-                        p.rect(x - 2, y, 4, 7, 0x594845);
-                        p.rect(x - 1, y + 1, 2, 2, glass);
-                        p.pixel(x, y + 4, IVORY);
-                    } else {
-                        p.rect(x - 2, y, 4, 5, INK);
-                        p.rect(x - 1, y + 1, 2, 3, glass);
-                        p.line(x - 2, y + 5, x + 1, y + 5, IVORY);
-                    }
+    fn light(&self) -> u32 {
+        if self.night { LIGHT } else { IVORY }
+    }
+
+    fn render(&mut self, k: Kind, l: u8) {
+        let n = i32::from(l.min(6));
+        let variant = self.seed.rotate_left(13).wrapping_mul(0x52dce729);
+        match k {
+            Kind::Tree => self.tree(11 + ((variant >> 9) % 5) as i32),
+            Kind::Park => self.garden(1, "park"),
+            Kind::Power => self.industrial(1, "plant"),
+            Kind::Tower => self.water_tower(),
+            Kind::Home if n > 0 => self.residence(n, variant),
+            Kind::Shop if n > 0 => self.commercial(n, variant),
+            Kind::Factory if n > 0 => self.workshop(n, variant),
+            Kind::Office if n > 0 => {
+                let wall = match variant % 3 {
+                    0 => Glass,
+                    1 => Steel,
+                    _ => Blue,
+                };
+                let h = n * 16 + 6 + if n == 3 { (variant % 6) as i32 * 8 } else { 0 };
+                self.house(12, 12, h, wall, Flat);
+                if variant & 1 == 1 {
+                    self.at(-3, 0, h).house(7, 9, 18, wall, Flat);
+                } else {
+                    self.at(-4, -4, h).mast(11);
                 }
             }
+            _ => {}
         }
     }
+}
 
-    fn home(&mut self, floors: i32) {
-        let (x, y) = (self.x, self.y);
-        let w = if floors == 1 { 12 } else { 14 };
-        let z = self.block(w, 8 * floors + 2, 0xffddaa, 0xc48d71, 0x984b3d);
-        self.windows(w, floors, 0);
-        let (eave, tile, ridge) = match self.seed % 3 {
-            0 => (0x315471, 0x48809a, 0x8fc9ce),
-            1 => (0x93453c, 0xcb5944, 0xffb066),
-            _ => (0xad513a, 0xe97c46, 0xffc27a),
-        };
-        let p = &mut self.p;
-        let a = w / 2 + 1;
-        let b = a / 2;
-        let rise = 8;
-        let left = (x - a, z + b - rise);
-        let right = (x + a, z - b - rise);
-        let foot = (x, z + a);
-        let far = (x + 2 * a, z);
-        p.poly(&[(x - 2 * a, z), left, foot], IVORY);
-        p.poly(&[left, right, far, foot], tile);
-        for i in [2, 5, 8] {
-            p.line(
-                left.0 + i / 2,
-                left.1 + i,
-                right.0 + i / 2,
-                right.1 + i,
-                eave,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_weather_night_and_construction_are_visible() {
+        let sample = |kind, turn, night, building, snow| {
+            let mut p = Canvas::new(148, 190);
+            draw(
+                &mut p, 74, 150, kind, 2, 711, 0, night, 156, turn, building, snow,
             );
-        }
-        p.line(x - 2 * a, z, left.0, left.1, eave);
-        p.line(left.0, left.1, right.0, right.1, ridge);
-        p.line(left.0, left.1, foot.0, foot.1, ridge);
-        p.line(foot.0, foot.1, far.0, far.1, eave);
-        p.rect(x - a - 1, z + b - 3, 3, 3, eave);
-        p.rect(x + 3, z - 14, 3, 7, 0x895850);
-        p.rect(x + 2, z - 15, 5, 2, IVORY);
-        p.ellipse(x + 10, y + 4, 4, 2, 0x438062);
-        p.ellipse(x + 9, y + 3, 3, 2, 0x9cca62);
-    }
-
-    fn shop(&mut self, floors: i32) {
-        let (x, y) = (self.x, self.y);
-        let z = self.block(14, 8 * floors + 3, 0xffe9bb, 0xb3ad9f, 0x649499);
-        self.windows(14, floors, 1);
-        let stripe = if self.seed & 1 == 0 {
-            0xe65a4c
-        } else {
-            0x29898c
+            p.rgb
         };
-        let glass = self.lamp(0);
-        let p = &mut self.p;
-        for side in [-1, 1] {
-            // Keep the windows and fabric aligned to the same shopfront.
-            for k in 1..14 {
-                let u = x + k * side;
-                let v = y + 7 - k / 2;
-                p.line(u, v - 6, u, v - 1, if k % 4 == 1 { INK } else { glass });
-            }
-            for k in 0..=15 {
-                let u = x + side * k;
-                let v = y - 1 - k / 2;
-                let fabric = if k / 3 % 2 == 0 { stripe } else { IVORY };
-                p.line(u, v, u, v + 3, fabric);
-                p.pixel(u, v + 4, 0x8a5053);
-            }
-        }
-        // Rooftop sign and a single star.
-        p.rect(x - 4, z - 6, 1, 6, INK);
-        p.rect(x + 3, z - 6, 1, 6, INK);
-        p.rect(x - 7, z - 10, 14, 9, INK);
-        p.rect(x - 6, z - 9, 12, 7, stripe);
-        p.line(x - 3, z - 6, x + 2, z - 6, LIGHT);
-        p.line(x, z - 8, x - 1, z - 4, LIGHT);
-        p.pixel(x - 2, z - 4, LIGHT);
-        p.pixel(x + 1, z - 4, LIGHT);
+        let reference = sample(Kind::Home, 0, false, false, false);
+        assert_ne!(reference, sample(Kind::Home, 0, true, false, false));
+        assert_ne!(reference, sample(Kind::Home, 0, false, true, false));
+        assert_ne!(reference, sample(Kind::Home, 0, false, false, true));
+        assert_ne!(reference, sample(Kind::Home, 1, false, false, false));
+        assert!(sample(Kind::Office, 1, true, false, false).contains(&LIGHT));
     }
 
-    fn stack(&mut self, dx: i32, base: i32, height: i32) {
-        let x = self.x + dx;
-        let top = base - height;
-        let p = &mut self.p;
-        p.rect(x - 3, top, 6, height, INK);
-        for i in 0..height {
-            let stripe = i % 8 < 3;
-            p.rect(x - 2, top + i, 3, 1, if stripe { IVORY } else { 0xd56346 });
-            p.pixel(x + 1, top + i, if stripe { 0xaaaca3 } else { 0x914847 });
-        }
-        p.rect(x - 4, top - 1, 8, 2, 0x435169);
-        for i in 0..3 {
-            let age = ((self.t.wrapping_add(self.seed) % 21 + i * 7) % 21) as i32;
-            let color = match age {
-                0..=6 => 0xe3d9c3,
-                7..=13 => 0xc2c8c3,
-                _ => 0xaabdc1,
-            };
-            p.ellipse(x + age * age / 40, top - 3 - age / 2, 2 + age / 8, 2, color);
-        }
-    }
-
-    fn works(&mut self, floors: i32, power: bool) {
-        let (x, y) = (self.x, self.y);
-        let z = self.block(16, 8 + 3 * floors, 0xcd8560, 0x955753, 0x6a8991);
-        let window = self.lamp(3);
-        for side in [-1, 1] {
-            for k in 2..15 {
-                let u = x + k * side;
-                let v = y + 8 - k / 2;
-                self.p
-                    .line(u, v - 8, u, v - 4, if k % 3 == 2 { INK } else { window });
-                self.p.pixel(u, v - 9, IVORY);
-            }
-        }
-        if power {
-            self.stack(-6, z, 24);
-            self.stack(5, z + 1, 19);
-            // High-contrast enamel lightning insignia.
-            self.p.ellipse(x, z + 10, 6, 6, INK);
-            for i in -1..=1 {
-                self.p.line(x + 1 + i, z + 6, x - 2 + i, z + 10, LIGHT);
-                self.p.line(x - 2, z + 10, x + 2, z + 10, LIGHT);
-                self.p.line(x + 2 + i, z + 10, x - 1 + i, z + 14, LIGHT);
-            }
-        } else {
-            self.stack(5, z - 1, 8 + floors * 3);
-            // Sawtooth skylights.
-            for k in 0..floors {
-                let u = x - 11 + 4 * k;
-                let v = z + 2 * k;
-                self.p.poly(
-                    &[
-                        (u, v),
-                        (u, v - 5),
-                        (u + 8, v - 9),
-                        (u + 12, v - 2),
-                        (u + 4, v + 2),
-                    ],
-                    0x3f5d72,
+    #[test]
+    fn commercial_growth_changes_the_skyline() {
+        let mut p = Canvas::new(88, 220);
+        let mut highest = [i32::MAX; 3];
+        for level in 1..=3 {
+            for seed in 11..43 {
+                p.rgb.fill(0);
+                draw(
+                    &mut p,
+                    44,
+                    190,
+                    Kind::Shop,
+                    level,
+                    seed,
+                    0,
+                    false,
+                    150,
+                    0,
+                    false,
+                    false,
                 );
-                self.p.line(u, v - 5, u + 8, v - 9, IVORY);
+                let top = p
+                    .rgb
+                    .chunks_exact(p.w as usize)
+                    .position(|row| row.iter().any(|&c| c != 0))
+                    .unwrap() as i32;
+                let slot = &mut highest[level as usize - 1];
+                *slot = (*slot).min(top);
             }
         }
+        assert!(highest[2] < highest[1] && highest[1] < highest[0]);
     }
 
-    fn tower(&mut self) {
-        let (x, y) = (self.x, self.y);
-        let p = &mut self.p;
-        for side in [-1, 1] {
-            let end = x + 7 * side;
-            p.line(end, y, x, y - 9, INK);
-            p.line(end, y - 12, x, y + 3, INK);
-            p.rect(end - 1, y - 16, 3, 17, 0x456577);
-            p.rect(end - 1, y - 16, 1, 16, IVORY);
-            p.rect(end - 2, y, 5, 2, INK);
+    #[test]
+    fn seasons_and_wind_change_foliage_and_the_rotor() {
+        let render = |kind, t, day| {
+            let mut p = Canvas::new(156, 180);
+            draw(&mut p, 78, 130, kind, 0, 17, t, false, day, 0, false, false);
+            p.rgb
+        };
+        let wind = Kind::Project(catalog::find("wind").unwrap());
+        assert!(render(wind, 0, 90) != render(wind, 9, 90));
+        assert!(render(Kind::Tree, 0, 90) != render(Kind::Tree, 0, 234));
+        assert!(render(Kind::Tree, 0, 320) == render(Kind::Tree, 5, 320));
+    }
+
+    #[test]
+    fn every_non_road_project_renders_in_every_orientation() {
+        let mut p = Canvas::new(420, 330);
+        for (id, e) in catalog::ITEMS.iter().enumerate() {
+            if e.cat == "road" && e.size == 1 {
+                continue;
+            }
+            for turn in 0..4 {
+                p.rgb.fill(0);
+                draw(
+                    &mut p,
+                    210,
+                    220,
+                    Kind::Project(id as u16),
+                    0,
+                    1234,
+                    233,
+                    turn % 2 == 0,
+                    15 + u32::from(turn) * 100,
+                    turn,
+                    false,
+                    turn == 3,
+                );
+                assert!(
+                    p.rgb.iter().any(|c| *c != 0),
+                    "missing {} at angle {turn}",
+                    e.id
+                );
+            }
         }
-        p.rect(x - 1, y - 15, 3, 19, 0x527889);
-        p.line(x - 1, y - 15, x - 1, y + 3, IVORY);
-        p.ellipse(x, y - 15, 10, 5, INK);
-        for k in -10..=10 {
-            let u = x + k;
-            let v = y - 12 - k * k / 30;
-            let steel = match k {
-                -10 | 10 => INK,
-                -9..=-6 => 0x72b6c8,
-                -5..=-3 => 0x9ce2e5,
-                -2..=4 => 0x45a0b6,
-                _ => 0x32687e,
-            };
-            p.line(u, v - 12, u, v, steel);
-            p.line(u, v - 7, u, v - 6, IVORY);
-        }
-        p.ellipse(x, y - 27, 11, 4, INK);
-        p.poly(
-            &[(x - 11, y - 27), (x, y - 35), (x + 11, y - 27), (x, y - 24)],
-            0x994741,
-        );
-        p.poly(&[(x - 11, y - 27), (x, y - 35), (x - 2, y - 24)], 0xf18c55);
-        p.line(x - 11, y - 27, x, y - 35, IVORY);
-        p.rect(x - 1, y - 36, 3, 2, if self.night { LIGHT } else { INK });
     }
 }

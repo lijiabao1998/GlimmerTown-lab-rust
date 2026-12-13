@@ -1,65 +1,63 @@
-# 微光小鎮 · GlimmerTown Lab Rust
+# 微光小鎮 Lab · Rust / Bevy
 
-一款原生桌面等距城市遊戲。從河畔小鎮開始，或在空地鋪設第一條路。目標是讓 **100 位居民**入住、開出 **4 家商店**，並保持**每日盈餘為正**。達標後可以繼續遊玩。
+在河灣旁鋪第一條路，接通水電，再決定新市鎮如何長大。可以自己選地施工，也可以交由自動市長經營，打開觀測台看每一天的變化。
 
-![日間的河畔小鎮與建設工具](docs/day.png)
+![Rust 版港區日景，使用與 Lab 展示城相同的地塊資料](docs/alignment/mid_day.png)
+
+此分支以 [GlimmerTown-lab v14.79（T793）](https://github.com/lijiabao1998/GlimmerTown-lab/commit/e817114c31e9b979f016041bb7d8f77a619430ef) 為基準，從 Rust 0.1 的河畔示範鎮擴充為原生桌面版。遊戲以 Rust 執行模擬、輸入、等距繪製和音訊，Bevy 負責視窗、事件和 GPU 呈現。啟動遊戲不需要瀏覽器或原版資料。
+
+**目前仍有差異。** 地形有固定種子回歸測試，建築、圖示和聲音重新製作。城市經濟、住戶旅次、政策效果及災害使用近似模型。網頁存檔只遷移可識別的子集。直式介面可在 Windows 窄視窗操作，尚未發行 Android 或 iOS 應用程式。詳見[功能驗收表](docs/results.md)、[測試及實拍對照](docs/verification.md)與[原版行為基準](docs/source-matrix.md)。
 
 ## 啟動
 
-需要 Rust stable、適合所在平台的連結器、可供 Bevy 使用的圖形驅動，以及繁體中文字型。這個版本在 Windows x86-64 上使用 Rust 1.100.0 和 Bevy 0.20.1 測試。
-
 ```sh
+git clone -b alignment/lab-v14-79 https://github.com/lijiabao1998/GlimmerTown-lab-rust.git
+cd GlimmerTown-lab-rust
 cargo run --locked
 ```
 
-Windows 可在專案根目錄雙擊 `Play.cmd`。它會進入專案目錄，優先開啟已建置的 `target\debug\glimmer-town-lab-rust.exe`。若沒有該檔案，會執行上面的 Cargo 指令。修改程式碼後需重新建置。
+Windows 可雙擊 **Play.cmd**。有本機建置時直接執行 `target\debug\glimmer-town-lab-rust.exe`，首次下載或切換分支後請先執行 `cargo build --locked`。直式預覽可用 `Play.cmd --portrait`，或將視窗調成直向。舊版示範地圖保留在主選單的「河畔示範鎮」。
 
-- Windows 預設可使用 MSVC 工具鏈和 C++ Build Tools。若使用 Rust GNU，請備好 LLVM 版的 `dlltool.exe`，並將所在目錄置於本次終端的 PATH 前端。專案已為 `x86_64-pc-windows-gnu` 指定 Rust 內建的 LLD。可用 `cargo +stable-gnu run --locked` 啟動。
-- 程式在本機讀取微軟正黑體等系統字型。找不到合適字型時，將環境變數 `GLIMMER_FONT` 指向含繁中字形的本機 TTF、TTC 或 OTF 檔再啟動。字型檔不隨遊戲散布。
-- 存檔是工作目錄中的 `town-v1.json`。按 F5 覆寫單一存檔，F9 載入。關閉前請手動存檔。重啟後預設進入示範鎮，按 F9 可繼續上次的城市。
+- 實測環境為 Windows x86-64、Rust 1.100、Bevy 0.20.1 和 Vulkan。需要可用的圖形驅動、平台連結器及支援繁體中文的本機字型。Windows MSVC 需要 C++ Build Tools 與 Windows SDK。Windows GNU 需要 LLVM dlltool 在 PATH，專案已指定 Rust 內建 LLD，可用 `cargo +stable-gnu run --locked`。
+- Linux 建置需備好 ALSA 開發檔及 Bevy X11 的系統依賴。未在 Linux、macOS 或行動裝置上驗證。字型自動偵測失敗時，可將 `GLIMMER_FONT` 設為本機含繁中字形的 TTF、TTC 或 OTF 檔。找不到音訊裝置時會靜音。
+- `qa/` 的 JavaScript 只用於核對當地持有的 Lab 版本、擷取對照及計算畫面差異。Rust 遊戲和日常測試不會執行它。
 
 ## 第一座城市
 
-1. 按兩次 N 開始空城，或直接擴建現有十字街。按 2 拖出一段連通道路。
-2. 在這段路旁分別蓋電廠和水塔。每座電廠供應 24 電，每座水塔供應 20 水。只有上下左右相鄰的道路會連通。設施或分區同時貼著多個路網時，使用道路格數最多的那一個。
-3. 沿路選取住宅、商業和工業用地。每格分別預留 1 電 1 水、2 電 1 水、3 電 2 水。空城先有居民，才會有首店需求。缺路或水電時，地塊會出現紅色警示。總餘量為正也要留意各路網是否獨立供應。
-4. 每午夜依供應和需求結算成長，最高三級。每級住宅可容納 4 人，商店提供 4 個職位，工廠提供 7 個職位。連通的公園和商店能提高幸福感。建得太快會消耗金庫，注意每日淨收支。
-5. 按 M 可觀察簡易自動市長。它每天最多建設一格，依水電、道路空間及需求做決定。再次按 M 即可自己接手。
+1. 選「開拓新城市」，用標準難度、72 × 72、種子 777 開局。其他邊長可選 108、144、216、432、648 或 1000。大地圖會增加存檔和復原所需的記憶體。
+2. 按 **3** 在草地拖曳支路。道路旁建電廠和水塔，沿路接配水管。分區工具可拖曳框選。住宅不要緊鄰工廠。點上方圖層按鈕檢查服務連通。
+3. 選「市長」可設定預備金和建設週期，或只讓市長做一次決策。選「市民」能看履歷與跟隨通勤。用「交通」規劃公車、軌道和地鐵，從「市政」推進科技、政策、專精與委託。
+4. 主選單提供八關戰役、三種挑戰、場景編輯器。可在「目標」開臨時沙盒副本，再從同一處返回。沙盒可手動測試災害。物流研究室採用自己的測試城，操作不會變更玩家城市。
 
 | 操作 | 功能 |
 | --- | --- |
-| 左鍵、左鍵拖曳 | 點選工具、查看或施工。快速拉路會補齊中間的四向路段 |
-| 右鍵或中鍵拖曳、方向鍵 | 平移 |
-| 滾輪、R、Home | 1–4 倍縮放、旋轉 90 度、重置鏡頭 |
-| 1 至 9 | 查看、道路、住宅、商業、工業、電廠、水塔、公園、拆除 |
-| 空白鍵、右上角速度鍵 | 暫停與恢復、1 倍、3 倍、8 倍。正常速度每 16 秒過一天 |
-| Z、Y | 回到施工前的城市和時間、重做。保留最近 64 筆操作，還原後關閉市長 |
-| F5、F9、N | 存檔、讀檔、兩次確認重開空城 |
-| H 或右上角問號、Esc | 開啟手冊、關閉手冊或回到查看工具 |
+| 左鍵、拖曳、右鍵或中鍵拖曳 | 點按操作，拉道路或區域，平移鏡頭。檢視時也可左鍵平移 |
+| 滾輪、方向鍵、R | 以游標為中心縮放、平移、四向旋轉 |
+| 1、2 至 6、7 至 9、0 | 檢視、五級道路、住商工、公園 |
+| -、=、B、W、G | 拆除、路飾、公車站、水塔、配水管 |
+| J、H、C、L、O、M | 警局、醫院、診所、圖書館、郵局、墓園 |
+| F、F1、Esc | 搜尋建造目錄、說明、返回或取消選取 |
+| Ctrl+Z、Ctrl+Y、Ctrl+Shift+Z | 撤銷、重做。拆除高等級分區要在三秒內再次確認 |
+| 空白鍵 | 1、2、3、5 倍與暫停。1 倍每 0.9 秒一天，光照獨立循環 |
+| 觸控 | 點按、長按後拖曳施工、快速滑動平移、雙指縮放。直式由「更多」及「建造」開啟功能 |
 
-![轉向後的點燈夜景](docs/night.png)
+## 保存與遷移
 
-## 實作範圍
+- F5 儲存、F9 讀取目前槽位。一般及沙盒各有三槽。自動存檔預設開啟，城市有異動時每 25 秒、失焦或離開時嘗試儲存。全部槽位皆有檔案時，新城等待手動指定。覆寫前保留先前有效版本為 `.bak`。存檔和偏好只在工作目錄 `saves/` 內。
+- 舊版 `town-v1.json` 可從「存讀」載入。持有 Lab 的使用者可將自有 v1 存檔或分享碼放在 `saves/lab.json`，使用「匯入 Lab 城市配置」。原版居民、路線、歷史帳目、政策及目標等未完整還原。匯入後先暫停，不會自動覆寫現有存檔。
+- Rust 分享碼採 `GVR2:`，從 `saves/export.txt` 匯出，匯入請放在 `saves/import.txt`。場景編輯器使用 `saves/scenario.json`。請先備份要保留的匯出檔。網頁版無法直接回讀 Rust 格式。
 
-本作獨立以 Rust 和 Bevy 重寫。參照 [GlimmerTown-lab 的 main 快照](https://github.com/lijiabao1998/GlimmerTown-lab/tree/a32ba07b11da456292e8be3317768c922aea9fc3)、[v14.79 T793 部署提交](https://github.com/lijiabao1998/GlimmerTown-lab/tree/e817114c31e9b979f016041bb7d8f77a619430ef)與[原版首店試驗](https://github.com/lijiabao1998/GlimmerTown-lab/blob/e817114c31e9b979f016041bb7d8f77a619430ef/probeComBoot793.cjs)。核對時，兩個提交的遊戲與 [Pages 線上版](https://lijiabao1998.github.io/GlimmerTown-lab/) 的 Git blob SHA-1 均為 `e4129584f8794b9a68b33fd480197c500dcdd369`。
-
-這是第一版可玩切片。地圖固定為 20×20，示範鎮與空城共用同一地形。數值、交易、需求、供應、交通動畫和自動市長都採簡化規則。原版的完整市民生涯、通勤尋路、季節與災害、進階經濟、全套建築、手機與網頁操作尚未移植。兩版存檔格式不相容。
-
-原庫根目錄未找到明確的素材重用授權。這裡沒有搬入原版程式碼、圖檔、字型或音訊。建築、樹木、河流、道路、車輛和介面均由本專案的 Rust 繪圖程式生成。文中的圖片為本作視窗截圖。
-
-## 驗證與程式結構
+## 測試與素材
 
 ```sh
 cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo clippy --locked --all-targets --no-deps -- -D warnings
 cargo run --locked -- --smoke
+cargo run --locked -- --mobile-smoke
+cargo run --locked -- --survey
 ```
 
-最後一項需要桌面與圖形裝置。遊戲會開啟 Bevy 視窗，透過工具列座標測試鋪路、撤銷、重做、旋轉和重開空城，再讓市長經營 30 天。它會驗證實際繪製的畫面，在 `target/` 產生 `day.png`、`night.png`、`mayor.png` 和 `help.png` 後結束，不使用玩家存檔。
+兩種畫面回放使用真實 Bevy 視窗，尺寸測試與存檔重開驗證寫在 `target/`。更多選項見[重現步驟](docs/verification.md)。
 
-- `src/sim.rs` 管理城市規則、路網和市長。
-- `src/game.rs` 管理指令、歷史、時間和存讀檔。
-- `src/world.rs` 處理投影、地塊選取和地景。像素建築在 `src/art.rs`。
-- `src/canvas.rs` 提供像素繪圖和字形快取，`src/hud.rs` 繪製工具列與手冊。
-- `src/main.rs` 連接 Bevy 的視窗、輸入、排程、材質和畫面測試。
+原庫未確認有允許將美術包及網頁程式碼重新公開的授權。本庫不收錄 Lab 圖檔、音檔、內嵌腳本、字型、原版存檔或測試城資料。畫面由 Rust 幾何繪製，音效與旋律由程式合成。展示城只在本機 QA 讀取由原版輸出的地格類型和位置，再經 Rust 繪製。公開對照圖只包含 Rust 輸出。

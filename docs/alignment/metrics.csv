@@ -1,0 +1,11 @@
+capture,width,height,mae_rgb_0_to_255
+mid_day,1280,800,33.83
+mid_night,1280,800,22.93
+near_day,1280,800,43.97
+near_night,1280,800,26.18
+home_day,1280,800,57.25
+home_dusk,1280,800,36.65
+home_night,1280,800,36.62
+far_day,1280,800,41.20
+new-city,1280,800,19.21
+mobile,390,844,17.57

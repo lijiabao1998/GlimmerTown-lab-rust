@@ -1,14 +1,38 @@
-//! Deterministic city model. A save captures only the map, funds and clock.
-//! Rebuild the road graph on demand so a demolition takes effect immediately.
+//! Deterministic daily simulation. Only built lots and line segments participate
+//! in the network passes, even on the million-tile map.
+use crate::catalog::{self, Class, Entry};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+mod daily;
+mod grid;
+mod urban;
+pub const DISASTERS: &[&str] = &[
+    "地震",
+    "洪水",
+    "火災",
+    "龍捲風",
+    "隕石",
+    "暴亂",
+    "瘟疫",
+    "乾旱",
+    "暴風雪",
+    "工業洩漏",
+];
+#[cfg(test)]
+mod tests;
 
 pub const N: usize = 20;
 const AREA: usize = N * N;
+#[cfg(test)]
 const CENTER: usize = 10 * N + 10;
 const POWER: i32 = 24;
 const WATER: i32 = 20;
-const LOAD: [(i32, i32); 3] = [(1, 1), (2, 1), (3, 2)];
+const LOAD: [(i32, i32); 4] = [(1, 1), (2, 1), (3, 2), (2, 1)];
+const RANKS: [i32; 26] = [
+    0, 30, 80, 160, 280, 450, 680, 980, 1360, 1830, 2400, 3080, 3880, 4810, 5880, 7100, 8480,
+    10030, 11760, 13680, 15800, 18130, 20680, 23460, 26480, 29750,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -23,49 +47,192 @@ pub enum Kind {
     Tower,
     Park,
     Clear,
+    Office,
+    Dig,
+    Land,
+    Raise,
+    Fill,
+    Hill,
+    Project(u16),
 }
 use Kind::*;
 
 impl Kind {
     pub fn cost(self) -> i32 {
         match self {
-            Road => 10,
-            Home => 30,
-            Shop => 45,
-            Factory => 60,
-            Power => 180,
-            Tower => 120,
-            Park => 40,
-            Clear => 5,
-            Grass | Water | Tree => 0,
+            Road => 15,
+            Home | Shop | Factory => 8,
+            Office => 12,
+            Power => 550,
+            Tower => 400,
+            Park => 60,
+            Clear => 2,
+            Tree => 5,
+            Dig => 40,
+            Land => 60,
+            Raise => 50,
+            Fill => 20,
+            Grass | Water | Hill => 0,
+            Project(_) => self.entry().map_or(0, |e| e.cost),
         }
     }
-
+    fn entry(self) -> Option<&'static Entry> {
+        if let Project(id) = self {
+            catalog::ITEMS.get(id as usize)
+        } else {
+            None
+        }
+    }
+    fn id(self) -> &'static str {
+        self.entry().map_or("", |e| e.id)
+    }
+    fn size(self) -> usize {
+        self.entry().map_or(1, |e| e.size.max(1))
+    }
     fn zone(self) -> Option<usize> {
         match self {
             Home => Some(0),
             Shop => Some(1),
             Factory => Some(2),
+            Office => Some(3),
             _ => None,
         }
     }
-
     fn open(self) -> bool {
-        matches!(self, Grass | Tree)
+        matches!(self, Grass | Tree | Hill)
+    }
+    fn terrain(self) -> bool {
+        self.open() || self == Water
+    }
+    pub fn is_road(self) -> bool {
+        self == Road || self.entry().is_some_and(|e| e.class == Class::Road)
+    }
+    fn road_cap(self) -> i32 {
+        if self == Road {
+            2
+        } else {
+            self.entry().map_or(0, |e| e.value)
+        }
+    }
+    fn layer(self) -> bool {
+        matches!(
+            self.id(),
+            "rdec"
+                | "bus"
+                | "light"
+                | "oneway"
+                | "busLane"
+                | "bikeLane"
+                | "flyover"
+                | "interchange"
+                | "rail"
+                | "tram"
+                | "wpipe"
+                | "waterMain"
+                | "sewerMain"
+                | "lvline"
+                | "udline"
+                | "hvline"
+                | "ugcable"
+                | "levee"
+                | "dock"
+        )
+    }
+    fn route(self) -> bool {
+        matches!(self.id(), "busrt" | "tramrt" | "railrt" | "metrort")
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
     pub kind: Kind,
+    /// Zone stage, terrain variant, or row-major offset in a project footprint.
     pub level: u8,
+}
+impl Cell {
+    fn flat(kind: Kind) -> Self {
+        Self { kind, level: 0 }
+    }
+    fn ground(self) -> Self {
+        if self.kind == Tree {
+            Self::flat(if self.level == 1 { Hill } else { Grass })
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Town {
     pub cells: Vec<Cell>,
     pub cash: i32,
     pub day: u32,
+    pub n: usize,
+    pub seed: u32,
+    pub difficulty: u8,
+    pub sandbox: bool,
+    pub tax: i32,
+    pub debt: i32,
+    pub food: i32,
+    pub goods: i32,
+    pub waste: i32,
+    pub steel: i32,
+    pub fuel: i32,
+    pub towers: BTreeMap<usize, usize>,
+    pub hazard_days: [u8; 10],
+    #[serde(skip)]
+    pub policy: crate::council::Effects,
+    pub events: Vec<String>,
+    pub achievements: Vec<String>,
+    pub weather: u8,
+    pub disasters: bool,
+    pub resources: Vec<u8>,
+    established: BTreeMap<usize, u32>,
+    pub incidents: BTreeMap<usize, u8>,
+    sites: BTreeSet<usize>,
+    ground: BTreeMap<usize, Cell>,
+    overlays: BTreeMap<usize, Vec<u16>>,
+    high_rank: i32,
+    installment: i32,
+    relief: u32,
+}
+
+impl Default for Town {
+    fn default() -> Self {
+        Self {
+            cells: Vec::new(),
+            cash: 0,
+            day: 1,
+            n: N,
+            seed: 0,
+            difficulty: 1,
+            sandbox: false,
+            tax: 100,
+            debt: 0,
+            food: 0,
+            goods: 0,
+            waste: 0,
+            steel: 0,
+            fuel: 0,
+            towers: BTreeMap::new(),
+            hazard_days: [0; 10],
+            policy: Default::default(),
+            events: Vec::new(),
+            achievements: Vec::new(),
+            weather: 0,
+            disasters: true,
+            resources: Vec::new(),
+            established: BTreeMap::new(),
+            incidents: BTreeMap::new(),
+            sites: BTreeSet::new(),
+            ground: BTreeMap::new(),
+            overlays: BTreeMap::new(),
+            high_rank: 1,
+            installment: 0,
+            relief: 0,
+        }
+    }
 }
 
 pub struct Stats {
@@ -78,28 +245,62 @@ pub struct Stats {
     pub demand: [i32; 3],
     pub served: Vec<bool>,
     pub shops: i32,
+    pub rank: i32,
+    pub pollution: i32,
+    pub health: i32,
+    pub education: i32,
+    pub safety: i32,
+    pub traffic: i32,
+    pub tourists: i32,
+    pub export: i32,
+    pub food_sales: i32,
+    pub steel_used: i32,
+    /// Coverage masks in police, fire, school, health, park bit order.
+    pub coverage: HashMap<usize, u8>,
+    pub fumes: HashMap<usize, u8>,
+    pub powered: HashSet<usize>,
+    pub sewer: HashSet<usize>,
 }
 
-fn adjacent(i: usize) -> impl Iterator<Item = usize> {
-    let (x, y) = (i % N, i / N);
+fn adjacent(i: usize, n: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (i % n, i / n);
     [
-        (y > 0).then(|| i - N),
+        (y > 0).then(|| i - n),
         (x > 0).then(|| i - 1),
-        (x + 1 < N).then_some(i + 1),
-        (y + 1 < N).then_some(i + N),
+        (x + 1 < n).then_some(i + 1),
+        (y + 1 < n).then_some(i + n),
     ]
     .into_iter()
     .flatten()
 }
+fn footprint(i: usize, n: usize, size: usize) -> impl Iterator<Item = usize> {
+    (0..size).flat_map(move |y| (0..size).map(move |x| i + y * n + x))
+}
 
-#[derive(Default)]
-struct Network {
-    power: i32,
-    water: i32,
-    roads: usize,
+fn around(i: usize, n: usize, size: usize, r: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (i % n, i / n);
+    (y.saturating_sub(r)..(y + size + r).min(n))
+        .flat_map(move |yy| (x.saturating_sub(r)..(x + size + r).min(n)).map(move |xx| yy * n + xx))
 }
 
 impl Town {
+    pub fn generate(n: usize, seed: u32, difficulty: u8) -> Self {
+        let n = n.clamp(N, 1000);
+        let difficulty = difficulty.min(3);
+        let (cells, seed) = crate::terrain::generate_with_seed(n, seed);
+        let resources = crate::terrain::resources(n, seed, &cells);
+        Self {
+            n,
+            seed,
+            difficulty,
+            sandbox: difficulty == 3,
+            cells,
+            resources,
+            cash: [5000, 3000, 1500, 3000][difficulty as usize],
+            ..Self::default()
+        }
+    }
+
     pub fn blank() -> Self {
         let cells = (0..AREA)
             .map(|i| {
@@ -124,7 +325,7 @@ impl Town {
         Town {
             cells,
             cash: 2500,
-            day: 1,
+            ..Self::default()
         }
     }
 
@@ -158,388 +359,463 @@ impl Town {
         town
     }
 
-    pub fn validate(&self) -> bool {
-        self.cells.len() == AREA
-            && self.cash >= 0
-            && self.day > 0
-            && self.cells.iter().all(|c| {
-                c.kind != Clear && c.level <= 3 && (c.level == 0 || c.kind.zone().is_some())
-            })
+    /// Restore elapsed construction time after converting a save's zoned lots.
+    pub fn restore_zone_age(&mut self, i: usize, age: u32) {
+        if self
+            .cells
+            .get(i)
+            .is_some_and(|c| c.kind.zone().is_some() && c.level > 0)
+        {
+            self.established.insert(i, self.day.saturating_sub(age));
+        }
     }
 
-    pub fn place(&mut self, i: usize, k: Kind) -> Result<(), &'static str> {
-        let c = self.cells.get_mut(i).ok_or("請選擇地圖內的格子")?;
-        if c.kind == Water {
-            return Err("河道無法施工");
-        }
-        let kind = if k == Clear {
-            if c.kind == Grass {
-                return Err("此處已是空地");
-            }
-            Grass
-        } else {
-            if matches!(k, Grass | Water | Tree) {
-                return Err("請選擇建設工具");
-            }
-            if !c.kind.open() {
-                return Err("請先拆除原有設施");
-            }
-            k
+    pub fn restore_rank(&mut self, rank: i32) {
+        self.high_rank = rank.clamp(1, 26);
+    }
+
+    pub fn restore_loan(&mut self, days: i32, installment: i32) {
+        let limit = match installment {
+            120 => 20,
+            150 => 40,
+            _ => 0,
         };
-        if self.cash < k.cost() {
-            return Err("預算不足");
+        self.installment = if days > 0 && limit > 0 {
+            installment
+        } else {
+            0
+        };
+        self.debt = days.clamp(0, limit) * self.installment;
+    }
+
+    pub fn anchor(&self, i: usize) -> usize {
+        if let Some(root) = self.tower_root(i) {
+            return root;
         }
-        self.cash -= k.cost();
-        *c = Cell { kind, level: 0 };
+        let Some(&Cell {
+            kind: Project(id),
+            level,
+        }) = self.cells.get(i)
+        else {
+            return i;
+        };
+        let size = Project(id).size();
+        let off = level as usize;
+        i.saturating_sub(off / size * self.n + off % size)
+    }
+    pub fn occupied(&self) -> impl Iterator<Item = usize> + '_ {
+        // Original 20×20 saves contain no site index.
+        (0..if self.n == N { self.cells.len() } else { 0 })
+            .filter(|&i| !self.cells[i].kind.terrain() && self.anchor(i) == i)
+            .chain(self.sites.iter().copied().filter(|_| self.n != N))
+    }
+    pub fn layered_sites(&self) -> impl Iterator<Item = usize> + '_ {
+        self.overlays.keys().copied()
+    }
+
+    pub fn layers(&self, i: usize) -> &[u16] {
+        self.overlays.get(&i).map_or(&[], Vec::as_slice)
+    }
+    fn has(&self, i: usize, id: &str) -> bool {
+        self.layers(i).iter().any(|&v| Project(v).id() == id)
+    }
+    pub fn validate(&self) -> bool {
+        if !(N..=1000).contains(&self.n)
+            || self.cells.len() != self.n * self.n
+            || (self.n == N && self.cash < 0)
+            || self.day == 0
+            || (!self.resources.is_empty()
+                && (self.resources.len() != self.cells.len()
+                    || self.resources.iter().any(|&r| r > 2)))
+            || self.established.iter().any(|(&i, &d)| {
+                i >= self.cells.len() || d > self.day || self.cells[i].kind.zone().is_none()
+            })
+            || self.difficulty > 3
+            || self.weather > 4
+            || !(50..=200).contains(&self.tax)
+            || !(1..=26).contains(&self.high_rank)
+            || !(0..=6000).contains(&self.debt)
+            || (self.debt > 0 && !matches!(self.installment, 120 | 150))
+            || (self.debt == 0 && self.installment != 0)
+            || (self.installment > 0 && self.debt % self.installment != 0)
+            || !self.valid_towers()
+            || self.hazard_days.iter().any(|&d| d > 30)
+            || [self.food, self.goods, self.waste, self.steel, self.fuel]
+                .iter()
+                .any(|v| !(0..=100_000_000).contains(v))
+            || self.events.len() > 24
+            || self.achievements.len() > 32
+            || self
+                .events
+                .iter()
+                .chain(&self.achievements)
+                .any(|s| s.len() > 512)
+            || self.incidents.iter().any(|(&i, &d)| {
+                i >= self.cells.len() || d == 0 || d > 30 || self.cells[i].kind.terrain()
+            })
+            || self.ground.iter().any(|(&i, c)| {
+                i >= self.cells.len()
+                    || !c.kind.terrain()
+                    || c.level > 1
+                    || self.cells[i].kind.terrain()
+            })
+            || self.overlays.iter().any(|(&i, ids)| {
+                i >= self.cells.len()
+                    || ids.len() > 24
+                    || ids
+                        .iter()
+                        .enumerate()
+                        .any(|(j, &id)| !Project(id).layer() || ids[..j].contains(&id))
+            })
+            || self.sites.iter().any(|&i| {
+                i >= self.cells.len() || self.cells[i].kind.terrain() || self.anchor(i) != i
+            })
+        {
+            return false;
+        }
+        for (i, &Cell { kind: k, level }) in self.cells.iter().enumerate() {
+            match k {
+                Clear | Dig | Raise | Land | Fill => return false,
+                Grass | Tree if level <= 1 => continue,
+                Project(_) => {
+                    let size = k.size();
+                    if k.entry().is_none()
+                        || k.route()
+                        || k.layer()
+                        || size > 16
+                        || level as usize >= size * size
+                    {
+                        return false;
+                    }
+                    let root = self.anchor(i);
+                    if self.cells[root] != Cell::flat(k)
+                        || root % self.n + size > self.n
+                        || root / self.n + size > self.n
+                        || root + (level as usize / size) * self.n + level as usize % size != i
+                    {
+                        return false;
+                    }
+                    if i != root {
+                        continue;
+                    }
+                    if !footprint(i, self.n, size).enumerate().all(|(j, a)| {
+                        self.cells[a]
+                            == (Cell {
+                                kind: k,
+                                level: j as u8,
+                            })
+                    }) {
+                        return false;
+                    }
+                }
+                _ if k.zone().is_some() => {
+                    if level > 3 {
+                        return false;
+                    }
+                }
+                _ if level != 0 => return false,
+                _ => {}
+            }
+            if self.n != N && !k.terrain() && !self.sites.contains(&i) && self.anchor(i) == i {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn cost_at(&self, i: usize, k: Kind) -> i32 {
+        (self.base_cost(i, k) as f32 * self.policy.build).round() as i32
+    }
+    fn base_cost(&self, i: usize, k: Kind) -> i32 {
+        if self.sandbox {
+            return 0;
+        }
+        if self.n == N {
+            return match k {
+                Road => 10,
+                Home => 30,
+                Shop => 45,
+                Factory => 60,
+                Power => 180,
+                Tower => 120,
+                Park => 40,
+                Clear => 5,
+                _ => k.cost(),
+            };
+        }
+        let Some(c) = self.cells.get(i) else {
+            return k.cost();
+        };
+        if k.is_road() {
+            return if c.kind.is_road() {
+                (k.cost() - c.kind.cost()).max(0)
+            } else {
+                k.cost() + if c.kind == Water { 60 } else { 0 }
+            };
+        }
+        if k.zone().is_some() && c.kind.zone().is_some() && c.level == 0 {
+            return 0;
+        }
+        k.cost()
+            + if c.kind == Water {
+                match k.id() {
+                    "rail" => 120,
+                    "hvline" => 130,
+                    _ => 0,
+                }
+            } else {
+                0
+            }
+    }
+    fn check_layer(&self, i: usize, id: u16) -> Result<(), &'static str> {
+        let k = self.cells[i].kind;
+        let water = k == Water || self.ground.get(&i).is_some_and(|c| c.kind == Water);
+        let code = Project(id).id();
+        if self.layers(i).contains(&id) {
+            return Err("此處已有該設施");
+        }
+        match code {
+            "rail" | "tram" | "hvline" | "wpipe" | "waterMain" | "sewerMain" | "lvline"
+            | "udline" | "ugcable" => {
+                if water && !matches!(code, "rail" | "tram" | "hvline") {
+                    return Err("請沿陸地鋪設");
+                }
+                if !k.terrain() && !k.is_road() && code != "wpipe" {
+                    return Err("建築阻擋管線或軌道");
+                }
+            }
+            "dock" => {
+                if k != Water {
+                    return Err("碼頭必須放在水上");
+                }
+            }
+            "levee" => {
+                if !k.open() || !adjacent(i, self.n).any(|j| self.cells[j].kind == Water) {
+                    return Err("堤防需設於河岸");
+                }
+            }
+            _ => {
+                if !k.is_road() || water {
+                    return Err("請先鋪設陸上道路");
+                }
+                if matches!(code, "light" | "interchange")
+                    && adjacent(i, self.n)
+                        .filter(|&j| self.cells[j].kind.is_road())
+                        .count()
+                        < 3
+                {
+                    return Err("需三向以上道路交會");
+                }
+            }
+        }
         Ok(())
     }
 
-    // Each road component has a separate utility budget. A facility bordering
-    // two networks feeds only the larger one, never doubling its capacity.
-    fn networks(&self) -> (Vec<Option<usize>>, Vec<Network>) {
-        let mut ids = vec![None; AREA];
-        let mut nets = Vec::new();
-        let mut queue = VecDeque::new();
-        for start in 0..AREA {
-            if self.cells[start].kind != Road || ids[start].is_some() {
-                continue;
+    fn check_lot(&self, i: usize, k: Kind) -> Result<(), &'static str> {
+        let n = self.n;
+        let size = k.size();
+        let (x, y) = (i % n, i / n);
+        if x + size > n || y + size > n || size > 16 {
+            return Err("用地超出地圖");
+        }
+        let sea = k.id() == "offshoreWind";
+        let farm = matches!(
+            k.id(),
+            "farm" | "ranch" | "bigFarm" | "solar" | "solarFarm" | "greenhouse"
+        );
+        let resource = self.resources.get(i).copied().unwrap_or(0);
+        if matches!(k.id(), "gaswell" | "oilwell") && resource != 1 {
+            return Err("需建於油田");
+        }
+        if k.id() == "mine" && resource != 2 {
+            return Err("需建於礦脈");
+        }
+        if k.id() == "intermodalHub"
+            && around(i, n, 1, 6).filter(|&j| self.has(j, "rail")).count() < 2
+        {
+            return Err("聯運中心需要鄰近鐵路");
+        }
+        if k.id() == "pumpedStorage"
+            && !around(i, n, 1, 3).any(|j| self.cells[j].ground().kind == Hill)
+        {
+            return Err("抽蓄電站需建於高地");
+        }
+        for j in footprint(i, n, size) {
+            let c = self.cells[j];
+            if sea {
+                if c.kind != Water {
+                    return Err("整片場址都必須是水域");
+                }
+            } else if !c.kind.open() || (farm && c.kind == Grass && c.level == 1) {
+                return Err("需完整且無遮擋的陸地");
             }
-            let id = nets.len();
-            ids[start] = Some(id);
-            queue.push_back(start);
-            let mut net = Network::default();
-            while let Some(i) = queue.pop_front() {
-                net.roads += 1;
-                for j in adjacent(i) {
-                    if self.cells[j].kind == Road && ids[j].is_none() {
-                        ids[j] = Some(id);
-                        queue.push_back(j);
+            if k.id() == "solar" && c.ground().kind == Hill {
+                return Err("太陽能板需平地");
+            }
+            if self.layers(j).iter().any(|&p| {
+                matches!(
+                    Project(p).id(),
+                    "rail" | "tram" | "hvline" | "lvline" | "ugcable" | "dock" | "levee"
+                )
+            }) {
+                return Err("交通線或設施阻擋建築");
+            }
+        }
+        if !sea && k.entry().is_some_and(|e| e.coast) {
+            let need = match k.id() {
+                "port" | "sewage" | "hydro" | "riverIntake" | "shipyard" | "desalination"
+                | "pumpedStorage" | "marina" => 2,
+                "containerPort" => 5,
+                "bulkTerminal" => 4,
+                _ => 1,
+            };
+            let radius = match k.id() {
+                "hydro" | "shipyard" | "desalination" | "riverIntake" => 2,
+                "pumpedStorage" => 3,
+                _ => 1,
+            };
+            let coast = around(i, n, size, radius)
+                .filter(|&j| self.cells[j].kind == Water)
+                .count();
+            if coast < need {
+                return Err("此設施需要更多相鄰水域");
+            }
+        }
+        if k.id() == "wind"
+            && (y.saturating_sub(2)..(y + 3).min(n)).any(|yy| {
+                (x.saturating_sub(2)..(x + 3).min(n))
+                    .any(|xx| self.cells[yy * n + xx].kind.id() == "wind")
+            })
+        {
+            return Err("風機間需保留兩格空間");
+        }
+        Ok(())
+    }
+
+    pub fn under(&self, i: usize) -> Cell {
+        self.ground
+            .get(&i)
+            .or_else(|| self.cells.get(i))
+            .copied()
+            .unwrap_or_else(|| Cell::flat(Grass))
+    }
+
+    pub fn can_place(&self, i: usize, k: Kind) -> Result<(), &'static str> {
+        let c = *self.cells.get(i).ok_or("請選擇地圖內的格子")?;
+        if let Project(_) = k {
+            let e = k.entry().ok_or("找不到這項建設")?;
+            if !self.sandbox && self.high_rank < e.rank {
+                return Err("城市等級尚未解鎖");
+            }
+            if k.route() {
+                return Err("請在路線面板串連站點");
+            }
+        }
+        let cost = self.cost_at(i, k);
+        if cost > 0 && self.cash < cost {
+            return Err("預算不足");
+        }
+        let vacant = c.kind.open();
+        match k {
+            Clear if c.kind.terrain() && c.kind != Tree && self.layers(i).is_empty() => {
+                Err("此處沒有可拆除的設施")
+            }
+            Clear => Ok(()),
+            Dig | Land | Raise | Fill | Tree if !self.layers(i).is_empty() => {
+                Err("請先移除附屬設施")
+            }
+            Dig | Raise if vacant && !(c.kind == Grass && c.level == 1) => Ok(()),
+            Land if c.kind == Water => Ok(()),
+            Fill if c.kind == Grass && c.level == 1 => Ok(()),
+            Tree if c.kind == Hill || c == Cell::flat(Grass) => Ok(()),
+            Fill => Err("只能在沙灘填地"),
+            Land => Err("只能填平水域"),
+            Dig | Raise | Tree => Err("只能在空草地或高地施工"),
+            Grass | Hill | Water => Err("請選擇建設工具"),
+            Project(id) if k.layer() => self.check_layer(i, id),
+            _ if k.is_road() && c.kind.is_road() => {
+                if k.road_cap() > c.kind.road_cap() {
+                    Ok(())
+                } else {
+                    Err("已有同級或更高級道路")
+                }
+            }
+            _ if k.zone().is_some() && c.kind.zone().is_some() && c.level == 0 => {
+                if k != c.kind {
+                    Ok(())
+                } else {
+                    Err("已是相同分區")
+                }
+            }
+            _ if k.is_road() => {
+                if vacant || (c.kind == Water && self.n != N) {
+                    Ok(())
+                } else {
+                    Err("道路施工受阻")
+                }
+            }
+            _ => self.check_lot(i, k),
+        }
+    }
+
+    pub fn place(&mut self, i: usize, k: Kind) -> Result<(), &'static str> {
+        self.can_place(i, k)?;
+        let c = self.cells[i];
+        let cost = self.cost_at(i, k);
+        match k {
+            Clear => {
+                if let Some(ids) = self
+                    .overlays
+                    .get_mut(&i)
+                    .filter(|_| c.kind.terrain() || c.kind.is_road())
+                {
+                    ids.pop();
+                    if ids.is_empty() {
+                        self.overlays.remove(&i);
+                    }
+                } else if c.kind == Tree {
+                    self.cells[i] = c.ground();
+                } else {
+                    let root = self.anchor(i);
+                    self.sites.remove(&root);
+                    self.incidents.remove(&root);
+                    self.established.remove(&root);
+                    let size = self.towers.remove(&root).unwrap_or_else(|| c.kind.size());
+                    for j in footprint(root, self.n, size) {
+                        self.cells[j] = self.ground.remove(&j).unwrap_or_else(|| Cell::flat(Grass));
                     }
                 }
             }
-            nets.push(net);
-        }
-        for (i, cell) in self.cells.iter().enumerate() {
-            if cell.kind == Road {
-                continue;
-            }
-            let id = adjacent(i)
-                .filter(|&j| self.cells[j].kind == Road)
-                .filter_map(|j| ids[j])
-                .max_by_key(|&n| nets[n].roads);
-            ids[i] = id;
-            if let Some(n) = id {
-                match cell.kind {
-                    Power => nets[n].power += POWER,
-                    Tower => nets[n].water += WATER,
-                    _ => {}
+            Dig => self.cells[i] = Cell::flat(Water),
+            Land | Fill => self.cells[i] = Cell::flat(Grass),
+            Raise => self.cells[i] = Cell::flat(if c.ground().kind == Hill { Grass } else { Hill }),
+            Tree => {
+                self.cells[i] = Cell {
+                    kind: Tree,
+                    level: u8::from(c.kind == Hill),
                 }
             }
-        }
-        (ids, nets)
-    }
-
-    pub fn stats(&self) -> Stats {
-        let (ids, mut nets) = self.networks();
-        let mut served = vec![false; AREA];
-        let (mut pop, mut jobs, mut shops, mut parks, mut outages) = (0, 0, 0, 0, 0);
-        let mut upkeep = 0;
-        let mut power = nets.iter().map(|net| net.power).sum::<i32>();
-        let mut water = nets.iter().map(|net| net.water).sum::<i32>();
-        // Reserve per parcel even before it grows. Allocate in stable map
-        // order so loading a save or changing simulation speed has no effect.
-        for (i, c) in self.cells.iter().enumerate() {
-            let Some(z) = c.kind.zone() else {
-                served[i] = ids[i].is_some();
-                match c.kind {
-                    Road => upkeep += 1,
-                    Power => upkeep += 6,
-                    Tower => upkeep += 4,
-                    Park => {
-                        upkeep += 2;
-                        if served[i] {
-                            parks += 1;
-                        }
+            Project(id) if k.layer() => self.overlays.entry(i).or_default().push(id),
+            _ => {
+                for (j, a) in footprint(i, self.n, k.size()).enumerate() {
+                    let base = self.cells[a].ground();
+                    if base.kind.terrain() && base != Cell::flat(Grass) {
+                        self.ground.insert(a, base);
                     }
-                    _ => {}
+                    self.cells[a] = Cell {
+                        kind: k,
+                        level: j as u8,
+                    };
                 }
-                continue;
-            };
-            let (p, w) = LOAD[z];
-            power -= p;
-            water -= w;
-            if let Some(n) = ids[i] {
-                let net = &mut nets[n];
-                if net.power >= p && net.water >= w {
-                    net.power -= p;
-                    net.water -= w;
-                    served[i] = true;
+                if self.n != N {
+                    self.sites.insert(i);
+                }
+                if k.zone().is_some() {
+                    self.established.remove(&i);
                 }
             }
-            if !served[i] {
-                outages += 1;
-                continue;
-            }
-            let level = i32::from(c.level);
-            match c.kind {
-                Home => pop += level * 4,
-                Shop if level > 0 => {
-                    shops += 1;
-                    jobs += level * 4;
-                }
-                Factory => jobs += level * 7,
-                _ => {}
-            }
         }
-        let income = pop + pop.min(jobs) * 2 + shops * 2 - upkeep;
-        let happy =
-            (60 + (parks * 5).min(20) + (shops * 3).min(12) - (pop - jobs).max(0) - outages * 4)
-                .clamp(0, 100);
-        // Zero existing shops is a valid starting point. The first demand
-        // signal comes from residents, not from previous retail utilization.
-        let demand = [
-            (32 + jobs * 3 - pop * 2 + parks * 2).clamp(0, 100),
-            (pop * 5 - shops * 15).clamp(0, 100),
-            (15 + pop * 3 - jobs * 2).clamp(0, 100),
-        ];
-        Stats {
-            pop,
-            jobs,
-            happy,
-            income,
-            power,
-            water,
-            demand,
-            served,
-            shops,
-        }
-    }
-
-    pub fn tick(&mut self) {
-        let s = self.stats();
-        self.cash = self.cash.saturating_add(s.income).max(0);
-        self.day = self.day.saturating_add(1);
-        for (i, c) in self.cells.iter_mut().enumerate() {
-            let Some(z) = c.kind.zone() else {
-                continue;
-            };
-            if s.served[i]
-                && c.level < 3
-                && s.demand[z] > 0
-                && (self.day % 3 + (i % 3) as u32).is_multiple_of(3)
-            {
-                c.level += 1;
-            }
-        }
-    }
-
-    /// Build at most one parcel, preferring the largest road network.
-    /// Keep an open end for street extensions, and avoid spending into debt.
-    pub fn mayor(&mut self) -> Option<usize> {
-        let (ids, nets) = self.networks();
-        let distance = |i: usize| (i % N).abs_diff(CENTER % N) + (i / N).abs_diff(CENTER / N);
-        let main = (0..nets.len()).max_by_key(|&n| nets[n].roads);
-        let mut lots: Vec<_> = (0..AREA)
-            .filter(|&i| self.cells[i].kind.open() && ids[i] == main)
-            .collect();
-        lots.sort_by_key(|&i| distance(i));
-        let mut site = *lots.first()?;
-        let tool = if let Some(n) = main {
-            let s = self.stats();
-            let mut p = nets[n].power;
-            let mut w = nets[n].water;
-            let mut zones = [0; 3];
-            let mut parks = 0;
-            for (i, c) in self.cells.iter().enumerate() {
-                if ids[i] != main {
-                    continue;
-                }
-                if let Some(z) = c.kind.zone() {
-                    zones[z] += 1;
-                    p -= LOAD[z].0;
-                    w -= LOAD[z].1;
-                } else if c.kind == Park {
-                    parks += 1;
-                }
-            }
-            if lots.len() <= 3 {
-                site = lots.iter().copied().max_by_key(|&i| {
-                    adjacent(i)
-                        .filter(|&j| self.cells[j].kind.open() && ids[j].is_none())
-                        .count()
-                })?;
-                Road
-            } else if p < 3 {
-                Power
-            } else if w < 2 {
-                Tower
-            } else if zones[0] == 0 {
-                Home
-            } else if zones[1] == 0 && s.pop > 0 {
-                Shop
-            } else if zones[2] == 0 {
-                Factory
-            } else if zones.iter().sum::<i32>() > (parks + 1) * 6 {
-                Park
-            } else {
-                let z = (0..3).max_by_key(|&z| s.demand[z] - zones[z] * 2)?;
-                [Home, Shop, Factory][z]
-            }
-        } else {
-            Road
-        };
-        self.place(site, tool).ok()?;
-        Some(site)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn starter() -> Town {
-        let mut t = Town::blank();
-        for x in 7..=13 {
-            t.place(10 * N + x, Road).unwrap();
-        }
-        t.place(9 * N + 7, Power).unwrap();
-        t.place(11 * N + 7, Tower).unwrap();
-        t.place(9 * N + 12, Home).unwrap();
-        t.place(9 * N + 13, Shop).unwrap();
-        t
-    }
-
-    #[test]
-    fn first_shop_needs_residents_but_no_previous_shop() {
-        let mut t = starter();
-        assert_eq!(t.stats().shops, 0);
-        for _ in 0..9 {
-            t.tick();
-        }
-        let s = t.stats();
-        assert!(s.pop > 0 && s.jobs > 0);
-        assert_eq!(s.shops, 1);
-        assert_eq!(s.power, POWER - 3);
-        assert_eq!(s.water, WATER - 2);
-    }
-
-    #[test]
-    fn split_roads_cut_service_and_reconnecting_restores_it() {
-        let mut t = starter();
-        for _ in 0..9 {
-            t.tick();
-        }
-        let pop = t.stats().pop;
-        t.place(CENTER, Clear).unwrap();
-        assert_eq!(t.stats().pop, 0);
-        assert!(!t.stats().served[9 * N + 12]);
-        t.place(CENTER, Road).unwrap();
-        assert_eq!(t.stats().pop, pop);
-        assert!(pop > 0);
-    }
-
-    #[test]
-    fn either_utility_missing_stops_growth() {
-        for i in [9 * N + 7, 11 * N + 7] {
-            let mut t = starter();
-            t.place(i, Clear).unwrap();
-            for _ in 0..9 {
-                t.tick();
-            }
-            assert_eq!(t.stats().pop, 0);
-            assert_eq!(t.cells[9 * N + 12].level, 0);
-        }
-    }
-
-    #[test]
-    fn capacity_is_limited_and_independent_of_building_level() {
-        let mut t = Town::blank();
-        for x in 6..=18 {
-            t.place(10 * N + x, Road).unwrap();
-            t.place(9 * N + x, Factory).unwrap();
-        }
-        t.place(11 * N + 6, Power).unwrap();
-        t.place(11 * N + 7, Tower).unwrap();
-        let count = |t: &Town| {
-            t.stats().served[9 * N + 6..=9 * N + 18]
-                .iter()
-                .filter(|&&yes| yes)
-                .count()
-        };
-        assert_eq!(count(&t), 8);
-        t.place(11 * N + 8, Power).unwrap();
-        assert_eq!(count(&t), 10);
-        t.place(11 * N + 9, Tower).unwrap();
-        for _ in 0..8 {
-            t.tick();
-        }
-        assert_eq!(count(&t), 13);
-    }
-
-    #[test]
-    fn invalid_placements_are_atomic() {
-        let mut t = Town::new();
-        let before = t.cells.clone();
-        let cash = t.cash;
-        assert!(t.place(CENTER, Shop).is_err());
-        assert!(t.place(2, Road).is_err());
-        assert!(t.place(AREA, Clear).is_err());
-        assert_eq!(cash, t.cash);
-        t.cash = Road.cost() - 1;
-        assert!(t.place(6 * N + 6, Road).is_err());
-        assert_eq!(t.cash, Road.cost() - 1);
-        assert_eq!(t.cells, before);
-    }
-
-    #[test]
-    fn mayor_can_start_a_town_and_balance_the_books() {
-        let mut t = Town::blank();
-        for _ in 0..30 {
-            t.mayor();
-            t.tick();
-        }
-        let s = t.stats();
-        assert!(s.pop > 0 && s.shops > 0 && s.income > 0 && t.cash > 0);
-        assert!(t.validate());
-    }
-
-    #[test]
-    fn save_round_trip_and_reject_bad_cells() {
-        let mut t = Town::new();
-        assert!(t.validate());
-        assert!(t.stats().income > 0);
-        let json = serde_json::to_string(&t).unwrap();
-        let mut loaded: Town = serde_json::from_str(&json).unwrap();
-        assert!(loaded.validate());
-        for _ in 0..5 {
-            t.tick();
-            loaded.tick();
-        }
-        assert_eq!(t.cells, loaded.cells);
-        assert_eq!((t.day, t.cash), (loaded.day, loaded.cash));
-        loaded.cells[0].level = 4;
-        assert!(!loaded.validate());
-        loaded.cells[0] = Cell {
-            kind: Clear,
-            level: 0,
-        };
-        assert!(!loaded.validate());
-        loaded.cells.pop();
-        assert!(!loaded.validate());
-    }
-
-    #[test]
-    fn starter_has_a_profitable_route_to_the_goal_without_the_mayor() {
-        let mut t = Town::new();
-        for (x, k) in [(6, Home), (8, Home), (11, Home), (12, Shop), (14, Shop)] {
-            t.place(11 * N + x, k).unwrap();
-        }
-        assert_eq!(t.cash, 1420);
-        for _ in 0..9 {
-            t.tick();
-        }
-        let s = t.stats();
-        assert!(s.pop >= 100 && s.shops >= 4 && s.income > 0);
-        assert_eq!((s.power, s.water), (1, 3));
+        self.cash = self.cash.saturating_sub(cost);
+        Ok(())
     }
 }

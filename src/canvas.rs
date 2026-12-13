@@ -107,14 +107,6 @@ impl Canvas {
         }
         self.rect(x, y + 8, w, h - 16, c);
     }
-    pub fn scale_from(&mut self, world: &Self, zoom: i32) {
-        for (y, row) in self.rgb.chunks_exact_mut(self.w as usize).enumerate() {
-            let base = (y / zoom as usize) * world.w as usize;
-            for (dst, &src) in row.chunks_mut(zoom as usize).zip(&world.rgb[base..]) {
-                dst.fill(src);
-            }
-        }
-    }
     pub fn rgba(&self, dst: &mut [u8]) {
         for (&c, v) in self.rgb.iter().zip(dst.as_chunks_mut::<4>().0) {
             v.copy_from_slice(&(c << 8 | 255).to_be_bytes());
