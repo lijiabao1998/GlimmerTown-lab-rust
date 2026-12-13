@@ -1,0 +1,5 @@
+# Link MinGW import libraries with the LLVM linker bundled with Rust.
+# Other targets (including windows-msvc) keep their platform defaults.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld.exe"
+rustflags = ["-C", "linker-flavor=ld.lld"]
