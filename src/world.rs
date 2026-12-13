@@ -10,6 +10,7 @@ use crate::{
         Stats, Town,
     },
 };
+pub(crate) mod blocks;
 mod landscape;
 mod light;
 mod street;
@@ -137,7 +138,7 @@ impl View {
         let left = diff(-x) - margin;
         let right = diff(w - x) + margin + 1;
         let mut tiles = Vec::new();
-        for d in (uv(-y) - margin).max(0)..=(uv(h - y) + margin + 11).min(2 * n - 2) {
+        for d in (uv(-y) - margin).max(0)..=(uv(h - y) + margin + 21).min(2 * n - 2) {
             let lo = (d - n + 1).max(0).max((d + left).div_euclid(2));
             let hi = d.min(n - 1).min((d + right).div_euclid(2));
             for u in (lo..=hi).rev() {
@@ -272,6 +273,16 @@ impl Stamp {
         self.pixels.rgb.fill(KEY);
     }
     fn paste(&self, p: &mut Canvas, x: i32, y: i32, z: f32) {
+        self.composite(p, x, y, z, None);
+    }
+    fn composite(
+        &self,
+        p: &mut Canvas,
+        x: i32,
+        y: i32,
+        z: f32,
+        mut front: Option<(&mut [i32], i32, i32)>,
+    ) {
         let src = &self.pixels;
         let (l, t) = (x - scaled(self.x, z), y - scaled(self.y, z));
         let (r, b) = (
@@ -290,7 +301,17 @@ impl Stamp {
                 let sx = (((dx - l) as f32 * inv) as i32).min(src.w - 1);
                 let c = src.rgb[a + sx as usize];
                 if c != KEY {
-                    p.rgb[base + dx as usize] = c;
+                    let at = base + dx as usize;
+                    // Front edge of a rotated isometric rectangle, per screen
+                    // column. A long pavement cannot occlude a nearer roof.
+                    if let Some((depth, tip, foot)) = front.as_mut() {
+                        let here = *foot - (dx - *tip).abs() / 2;
+                        if here < depth[at] {
+                            continue;
+                        }
+                        depth[at] = here;
+                    }
+                    p.rgb[at] = c;
                 }
             }
         }
@@ -371,7 +392,13 @@ impl Scene<'_> {
         }
         let z = self.view.zoom;
         let tiles = self.view.visible(p.w, p.h, 9);
+        let blocks = blocks::parcels(self.town);
         let mut small = std::collections::HashMap::new();
+        let mut depth = if z >= 0.65 && !blocks.is_empty() {
+            vec![i32::MIN; p.rgb.len()]
+        } else {
+            Vec::new()
+        };
         let mut ground = landscape::Ground::new(self, &sky);
         landscape::perimeter(self, p, &tiles);
         let mut props = Stamp::new(1, 40);
@@ -388,7 +415,7 @@ impl Scene<'_> {
                 ground.draw(self, p, t);
             }
         }
-        if ground.has_water {
+        if ground.has_water && z >= 0.5 {
             landscape::navigate(self, p, &tiles);
         }
         for &t in &tiles {
@@ -417,54 +444,134 @@ impl Scene<'_> {
                 .get(&t.i)
                 .copied()
                 .unwrap_or_else(|| size(k));
-            let (x, y) = if k == Tree {
+            let block = blocks.get(&t.i).copied();
+            if block.is_some_and(|b| b.w == 0) {
+                continue;
+            }
+            if z < 0.5 && k != Tree {
+                let level = self.town.cells[t.i].level;
+                if !zone(k) || level > 0 {
+                    let (a, b) = self.position(p, t.i, s);
+                    diamond(p, a, b, scaled(32 * s as i32, z), 0x14100a, 71);
+                    let width = if s >= 2 {
+                        4
+                    } else {
+                        1 + i32::from(level.clamp(1, 3))
+                    };
+                    let c = if sky.night && (k == Power || self.stats.powered.contains(&t.i)) {
+                        0xffd693
+                    } else {
+                        match k {
+                            Home => 0x58c470,
+                            Shop => 0x5aa0e8,
+                            Factory => 0xe8b23e,
+                            _ => tint(k),
+                        }
+                    };
+                    p.rect(t.x - width / 2, t.y - width / 2, width, width, c);
+                }
+                continue;
+            }
+            let (x, y) = if let Some(b) = block {
+                let end = t.i + (b.h - 1) * self.town.n + b.w - 1;
+                let (u, v) = self.view.coords(end);
+                let (ex, ey) = self.view.at(u, v, p.w, p.h);
+                ((t.x + ex) / 2, (t.y + ey) / 2)
+            } else if k == Tree {
                 (t.x, t.y + scaled(16, z))
             } else if s == 1 {
                 (t.x, t.y)
             } else {
                 self.position(p, t.i, s)
             };
-            let r = scaled(32 * s as i32 + 8, z);
+            let span = block.map_or(2 * s, |b| b.w + b.h);
+            let r = scaled(16 * span as i32 + 8, z);
             if x < -r
                 || x > p.w + r
                 || y < -r / 2
-                || y > p.h + r / 2 + scaled(if s > 1 { 225 } else { 164 }, z)
+                || y > p.h
+                    + r / 2
+                    + scaled(
+                        if s > 1 && zone(k) {
+                            405
+                        } else if s > 1 {
+                            225
+                        } else {
+                            164
+                        },
+                        z,
+                    )
             {
                 continue;
             }
-            objects.push((y + r / 2, x, y, t.i, s));
+            objects.push((y + r / 2, x, y, t.i, s, block));
         }
-        for &(_, x, y, i, s) in &objects {
+        for &(_, x, y, i, s, block) in &objects {
             let cell = self.town.cells[i];
-            if !zone(cell.kind) || cell.level > 0 {
-                sky.shadow(p, x, y, s as i32, cell, z);
+            if z >= 0.5 && (!zone(cell.kind) || cell.level > 0) {
+                if let Some(b) = block {
+                    for dy in 0..b.h {
+                        for dx in 0..b.w {
+                            let (u, v) = self.view.coords(i + dy * self.town.n + dx);
+                            let (a, c) = self.view.at(u, v, p.w, p.h);
+                            sky.shadow(p, a, c, 1, cell, z);
+                        }
+                    }
+                } else {
+                    sky.shadow(p, x, y, s as i32, cell, z);
+                }
             }
         }
         // Multi-tile lots are represented by one building, including when
         // rotation moves the north-west anchor behind the other corners.
         objects.sort_by_key(|&(d, x, ..)| (d, -x));
         let mut big = std::collections::BTreeMap::new();
-        for (d, x, y, i, s) in objects {
+        for (d, x, y, i, s, block) in objects {
             while moving.last().is_some_and(|m| m.depth <= d) {
                 moving.pop().unwrap().paint(p, &mut sky, z);
             }
             let Cell { kind, level } = self.town.cells[i];
+            let dim = block.map_or(s, |b| (b.w + b.h).div_ceil(2));
+            let height = if block.is_some() {
+                164
+            } else if zone(kind) {
+                405
+            } else {
+                225
+            };
             let stamp = if kind == Tree {
                 &mut trees
-            } else if s == 1 {
+            } else if dim == 1 {
                 &mut lots
             } else {
-                big.entry(s).or_insert_with(|| Stamp::new(s as i32, 225))
+                big.entry((dim, height))
+                    .or_insert_with(|| Stamp::new(dim as i32, height))
             };
             let building = zone(kind) && level == 0 && self.served(i);
             let seed = if kind == Tree {
                 ground.tree_seed(self, i, self.seed(i))
+            } else if block.is_some() || (s > 1 && zone(kind)) {
+                blocks::style(self.town, i)
             } else {
                 self.seed(i)
             };
             let draw = |stamp: &mut Stamp, variant: u32| {
                 stamp.reset();
-                if s > 1 && zone(kind) {
+                if let Some(b) = block {
+                    crate::art::block(
+                        &mut stamp.pixels,
+                        stamp.x,
+                        stamp.y,
+                        kind,
+                        level.max(1),
+                        b.w,
+                        b.h,
+                        variant,
+                        sky.night,
+                        self.view.turn,
+                        sky.snow,
+                    );
+                } else if s > 1 && zone(kind) {
                     crate::art::tower(
                         &mut stamp.pixels,
                         stamp.x,
@@ -515,11 +622,20 @@ impl Scene<'_> {
                     seed % 3
                 };
                 let sprite = small
-                    .entry((group, level, s, building, variant))
+                    .entry((
+                        group,
+                        level,
+                        s,
+                        building,
+                        variant,
+                        block.map(|b| (b.w, b.h)),
+                    ))
                     .or_insert_with(|| {
                         draw(
                             stamp,
-                            if kind == Tree {
+                            if zone(kind) {
+                                seed
+                            } else if kind == Tree {
                                 variant + 110
                             } else {
                                 hash(variant + 17)
@@ -541,7 +657,23 @@ impl Scene<'_> {
                         .sin();
                     stamp.paste(p, x + (wind * z).round() as i32, y, z * (0.74 + age * 0.50));
                 } else {
-                    stamp.paste(p, x, y, z);
+                    let point = block.map_or(x, |b| {
+                        let offset = (b.w as i32 - b.h as i32) * 16;
+                        x + scaled(
+                            if self.view.turn & 1 == 0 {
+                                offset
+                            } else {
+                                -offset
+                            },
+                            z,
+                        )
+                    });
+                    let front = if depth.is_empty() {
+                        None
+                    } else {
+                        Some((depth.as_mut_slice(), point, d))
+                    };
+                    stamp.composite(p, x, y, z, front);
                 }
             }
             if kind == Tree {

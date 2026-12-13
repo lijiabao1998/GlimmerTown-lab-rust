@@ -476,9 +476,6 @@ pub(super) fn moving(s: &Scene, p: &Canvas) -> Vec<Traveler> {
             step: ((tick / 3) % 2) as i32,
         });
     };
-    for (k, path) in life.map_commutes().enumerate() {
-        add(path, hash(k as u32), if k % 3 == 1 { 1 } else { 0 }, 0);
-    }
     for (k, (mode, path, _)) in life.map_routes().enumerate() {
         if mode == 3 && s.layer != 7 {
             continue;
@@ -492,6 +489,26 @@ pub(super) fn moving(s: &Scene, p: &Canvas) -> Vec<Traveler> {
         };
         for j in 0..cars {
             add(path, seed, mode + 2, j * 3);
+        }
+    }
+    for (id, from, to, progress) in life.travellers() {
+        let point = |i| {
+            let (u, v) = s.view.coords(i);
+            s.view.at(u, v, p.w, p.h)
+        };
+        let (x0, y0) = point(from);
+        let (x1, y1) = point(to);
+        let x = x0 + scaled(x1 - x0, progress);
+        let y = y0 + scaled(y1 - y0, progress);
+        if (-80..p.w + 80).contains(&x) && (-80..p.h + 80).contains(&y) {
+            result.push(Traveler {
+                depth: y + scaled(4, z),
+                x,
+                y,
+                seed: hash(id),
+                mode: 0,
+                step: ((s.time.wrapping_add(id) / 3) % 2) as i32,
+            });
         }
     }
     result.sort_by_key(|m| std::cmp::Reverse(m.depth));

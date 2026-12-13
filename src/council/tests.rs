@@ -214,3 +214,207 @@ fn interaction_view_never_acts_on_the_hidden_programme_rows() {
     council.click(1105, 220, &mut t, &stats);
     assert!(council.plans.is_empty());
 }
+
+fn close_days(c: &mut Council, t: &mut Town, s: &Stats, count: usize) {
+    for _ in 0..count {
+        t.day += 1;
+        c.tick(t, s);
+    }
+}
+
+#[test]
+fn contract_groups_round_separately_and_cancel_without_refunding_setup() {
+    let mut t = Town::blank();
+    let s = t.stats();
+    let mut c = Council::default();
+    t.cash = 10_000;
+    // Two 13/day grants in distinct groups, both at exactly 35%.
+    c.commission_plan(42, 0, &mut t, &s);
+    c.commission_plan(51, 0, &mut t, &s);
+    assert_eq!(t.cash, 7_200);
+    c.sync(&mut t);
+    assert_eq!(t.policy.daily_cost, 10);
+    let mut saved: Council = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+    saved.decide(42, 2, t.day);
+    saved.sync(&mut t);
+    assert_eq!(t.policy.daily_cost, 5);
+    assert_eq!(t.cash, 7_200);
+    saved.decide(51, 2, t.day);
+    saved.sync(&mut t);
+    assert_eq!(t.policy.daily_cost, 0);
+    t.cash = 1199;
+    saved.commission_plan(42, 0, &mut t, &s);
+    assert!(saved.plans.is_empty());
+    assert_eq!(t.cash, 1199);
+}
+
+#[test]
+fn cooling_off_runs_from_activation_and_survives_withdrawal_and_reload() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    s.income = 0;
+    let mut c = Council::default();
+    c.commission_plan(0, 10, &mut t, &s);
+    close_days(&mut c, &mut t, &s, 4);
+    assert_eq!(c.plans[&0].work, 2912);
+    assert_eq!(c.setting(0), 100);
+    close_days(&mut c, &mut t, &s, 1);
+    assert_eq!(c.plans[&0].live, 6);
+    assert_eq!(c.setting(0), 110);
+    t.day = 45;
+    c.commission_plan(0, 10, &mut t, &s);
+    assert_eq!(c.plans[&0].target, 110);
+    t.day = 46;
+    c.commission_plan(0, 10, &mut t, &s);
+    assert_eq!(c.plans[&0].target, 120);
+    assert_eq!(c.setting(0), 110);
+    c.decide(0, 2, t.day);
+    assert_eq!(c.setting(0), 110);
+    assert_eq!(c.last_changes[&0], 6);
+    c.decide(0, 2, t.day);
+    assert_eq!(c.setting(0), 100);
+    let mut loaded: Council = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    assert!(loaded.valid());
+    t.day = 85;
+    loaded.commission_plan(0, 10, &mut t, &s);
+    assert!(loaded.plans.is_empty());
+    t.day = 86;
+    loaded.commission_plan(0, 10, &mut t, &s);
+    assert_eq!(loaded.plans[&0].target, 110);
+}
+
+#[test]
+fn tax_review_checks_demand_even_when_the_budget_improved() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    let mut c = Council::default();
+    s.income = 20;
+    s.demand[0] = 50;
+    c.commission_plan(0, 10, &mut t, &s);
+    close_days(&mut c, &mut t, &s, 5);
+    s.income = 38;
+    s.demand[0] = 44;
+    close_days(&mut c, &mut t, &s, 7);
+    let plan = &c.plans[&0];
+    assert_eq!((plan.score, plan.confidence), (100, 78));
+    assert!(plan.breached);
+    assert_eq!(plan.verdict, 3);
+    assert_eq!(plan.next, 36);
+    s.demand[0] = 45;
+    close_days(&mut c, &mut t, &s, 23);
+    assert_eq!(c.plans[&0].verdict, 1);
+    assert_eq!(c.plans[&0].next, 0);
+    c.decide(0, 1, t.day);
+    assert_eq!(c.plans[&0].next, 66);
+    c.decide(0, 0, t.day);
+    assert_eq!(c.plans[&0].next, 0);
+    assert!(c.valid());
+}
+
+#[test]
+fn insurance_requires_a_disaster_for_a_conclusive_review() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    s.income = 0;
+    let mut c = Council::default();
+    c.commission_plan(13, 0, &mut t, &s);
+    close_days(&mut c, &mut t, &s, 13);
+    assert!(!t.policy.insurance);
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(t.policy.insurance);
+    assert_eq!(t.policy.fire, 1.0);
+    assert_eq!(t.policy.daily_cost, 18);
+    close_days(&mut c, &mut t, &s, 90);
+    assert_eq!((c.plans[&13].confidence, c.plans[&13].verdict), (38, 4));
+    assert_eq!(c.plans[&13].next, t.day + 30);
+    t.hazard_days[1] = 1;
+    close_days(&mut c, &mut t, &s, 1);
+    t.hazard_days[1] = 0;
+    let mut loaded: Council = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+    close_days(&mut loaded, &mut t, &s, 29);
+    assert_eq!(loaded.plans[&13].verdict, 2);
+    assert_eq!(loaded.plans[&13].next, 0);
+}
+
+#[test]
+fn service_flags_do_not_double_charge_or_apply_to_unrelated_services() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    s.income = 0;
+    let mut c = Council::default();
+    for key in [4, 5, 6, 7, 8, 10, 14, 18, 22, 23, 24, 27, 28] {
+        c.commission_plan(key, 0, &mut t, &s);
+    }
+    close_days(&mut c, &mut t, &s, 30);
+    let e = t.policy;
+    assert!(e.tour_promo && e.eco_reg && e.school_lunch && e.water_conserve && e.critical_reserve);
+    assert!(e.stimulus && e.relief && e.stockpile && e.consumption);
+    assert_eq!(
+        (e.power, e.water, e.education, e.tourism, e.pollution),
+        (1., 1., 1., 1., 1.)
+    );
+    assert_eq!((e.garbage, e.transit, e.fare), (0.85, 1.35, 0.));
+    assert_eq!(e.industry_demand, 15);
+    assert_eq!(e.daily_cost, 95);
+    assert!(c.valid());
+}
+
+#[test]
+fn migrate_pre_review_saves_and_reject_impossible_policy_states() {
+    let mut t = Town::blank();
+    let s = t.stats();
+    let mut c = Council::default();
+    c.commission_plan(3, 0, &mut t, &s);
+    let mut data = serde_json::to_value(&c).unwrap();
+    data.as_object_mut().unwrap().remove("last_changes");
+    for key in ["sample", "score", "confidence", "breached"] {
+        data["plans"]["3"].as_object_mut().unwrap().remove(key);
+    }
+    let mut loaded: Council = serde_json::from_value(data).unwrap();
+    assert!(loaded.valid());
+    loaded.plans.get_mut(&3).unwrap().work = 4_000;
+    assert!(!loaded.valid());
+    loaded.plans.get_mut(&3).unwrap().work = 0;
+    loaded.last_changes.insert(255, 1);
+    assert!(!loaded.valid());
+}
+
+#[test]
+fn shock_gates_distinguish_earthquakes_from_meteor_damage() {
+    let mut t = Town::blank();
+    let s = t.stats();
+    let mut c = Council::default();
+    c.commission_plan(13, 0, &mut t, &s);
+    c.commission_plan(21, 0, &mut t, &s);
+    t.hazard_days[4] = 7;
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(!c.plans[&13].shock);
+    assert!(!c.plans[&21].shock);
+    t.hazard_days[0] = 7;
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(c.plans[&13].shock);
+    assert!(!c.plans[&21].shock);
+    t.hazard_days[1] = 7;
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(c.plans[&21].shock);
+}
+
+#[test]
+fn tax_cuts_are_reviewed_for_demand_and_fiscal_guardrails() {
+    let mut t = Town::blank();
+    let mut s = t.stats();
+    let mut c = Council::default();
+    s.income = 20;
+    s.demand[2] = 40;
+    c.commission_plan(2, -10, &mut t, &s);
+    c.commission_plan(0, 10, &mut t, &s);
+    close_days(&mut c, &mut t, &s, 5);
+    s.demand[2] = 52;
+    s.income = 11;
+    close_days(&mut c, &mut t, &s, 7);
+    let p = &c.plans[&2];
+    assert_eq!(p.score, 100);
+    assert_eq!(p.confidence, 70);
+    assert!(p.breached);
+    assert_eq!(p.verdict, 3);
+}

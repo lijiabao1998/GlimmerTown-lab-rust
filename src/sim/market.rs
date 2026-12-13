@@ -1,0 +1,1594 @@
+//! Native daily market. Reference line numbers refer to the playable Lab
+//! index.html (e4129584); currency is settled once in Town::tick.
+use super::*;
+const FOOD: usize = 0;
+const GOODS: usize = 1;
+const FUEL: usize = 2;
+const STEEL: usize = 3;
+const GAS: usize = 4;
+const RAW: usize = 5;
+const BUY: [f64; 6] = [1.35, 2.8, 2.55, 3.20, 1.45, 1.75];
+const SELL: [f64; 6] = [1.05, 2.35, 2., 2.55, 1.10, 1.20];
+
+fn fix(x: f64, scale: f64) -> f64 {
+    (x * scale).round() / scale
+}
+fn sample(x: f64) -> f64 {
+    fix(x, 1000.)
+}
+fn rate(a: f64, b: f64) -> f64 {
+    if b > 0. { (a / b).clamp(0., 1.) } else { 1. }
+}
+fn sat(x: f64) -> f64 {
+    x.clamp(0., 1.)
+}
+fn signal(x: f64) -> f64 {
+    x.clamp(-1., 1.)
+}
+fn bar(x: f64) -> i32 {
+    (50. + 50. * signal(x)).round() as i32
+}
+
+// L75072–76 cold start, L75187–94 and L75207 world prices.
+fn first_price(day: u32, s: usize) -> f64 {
+    let d = day as f64;
+    ((1. + 0.20 * (d * 0.61).sin() + 0.10 * (d * 0.173 + 2.3).sin())
+        * [1., 0.95, 0.85, 1.22][s]
+        * if day % 53 < 4 { 1.35 } else { 1. })
+    .clamp(0.6, 1.8)
+}
+fn prices(day: u32, s: usize) -> [f64; 6] {
+    let d = day as f64;
+    std::array::from_fn(|k| {
+        let phase = [0.4, 1.2, 2.1, 2.9, 3.7, 4.4][k];
+        let season = match k {
+            FOOD => [1., 0.96, 0.90, 1.12][s],
+            FUEL | GAS => [0.98, 1.08, 1., 1.12][s],
+            STEEL | RAW => [1., 1.03, 1.05, 0.98][s],
+            _ => 1.,
+        };
+        sample(
+            ((1. + 0.075 * (d * 0.071 + phase).sin() + 0.045 * (d * 0.019 + phase * 1.7).sin())
+                * season)
+                .clamp(0.82, 1.22),
+        )
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MarketReport {
+    pub active_positions: BTreeMap<usize, f64>,
+    pub residents: BTreeMap<usize, i32>,
+    pub rating: Option<u8>,
+    pub taxes: [f64; 3],
+    pub workers: i32,
+    pub employed: f64,
+    pub vacancies: f64,
+    pub employment: f64,
+    pub wage: f64,
+    pub imports: [i32; 6],
+    pub exports: [i32; 6],
+    pub local: [f64; 6],
+    pub supply: [f64; 6],
+    pub import_cost: i32,
+    pub export_gold: i32,
+    pub capacity: i32,
+    pub remaining: i32,
+    pub retail_capacity: f64,
+    pub purchasing: f64,
+    pub utilization: f64,
+    pub goods_made: i32,
+    pub goods_need: i32,
+    pub goods_cap: i32,
+    pub living: f64,
+    pub logistics: f64,
+    pub cycle: u8,
+    pub goods_stock: f64,
+    pub pressure: f64,
+    pub occupancy: f64,
+    pub affordability: f64,
+    pub housing_signal: f64,
+    pub(super) industry_jobs: i32,
+    pub(super) commerce_jobs: i32,
+}
+
+// Native save additionally retains the causal one-day lag, so loading a
+// native city and continuing produces the same results as uninterrupted play.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarketState {
+    pub milestones: u8,
+    pub best_stars: u8,
+    pub plots: BTreeMap<usize, (u8, u8)>,
+    pub(super) housing_demands: [f64; 4],
+    pub(super) affordability: [f64; 4],
+    pub(super) remainder: i32,
+    pub supplies: f64,
+    pub trade_capacity: i32,
+    pub remaining: i32,
+    pub reserved: i32,
+    pub ordered_food: i32,
+    extracted: BTreeMap<usize, u16>,
+    hiring: BTreeMap<usize, (Kind, i32)>,
+    occ: [f64; 4],
+    fuel_fraction: f64,
+    steel_fraction: f64,
+    ships: i32,
+    progress: f64,
+    population: i32,
+    visitors: i32,
+    happiness: f64,
+    pub(super) ready: bool,
+    prices: f64,
+    purchase: f64,
+    retail: f64,
+    capacity: f64,
+    goods_ratio: f64,
+    export_signal: f64,
+    multiplier: f64,
+    supply: [f64; 6],
+    employment: f64,
+    logistics: f64,
+    goods_flow: f64,
+    ports: f64,
+    exporting: bool,
+    cycle: u8,
+    candidate: u8,
+    count: u8,
+    grace: u8,
+    history: Vec<f64>,
+    fertilizer: bool,
+}
+impl Default for MarketState {
+    fn default() -> Self {
+        Self {
+            milestones: 0,
+            best_stars: 0,
+            plots: BTreeMap::new(),
+            housing_demands: [0.; 4],
+            affordability: [1.; 4],
+            remainder: 0,
+            supplies: 0.,
+            trade_capacity: 0,
+            remaining: 0,
+            reserved: 0,
+            ordered_food: 0,
+            extracted: BTreeMap::new(),
+            hiring: BTreeMap::new(),
+            occ: [1.; 4],
+            fuel_fraction: 0.,
+            steel_fraction: 0.,
+            ships: 0,
+            progress: 0.,
+            population: 0,
+            visitors: 0,
+            happiness: 0.6,
+            ready: false,
+            prices: 1.,
+            purchase: 1.,
+            retail: 0.,
+            capacity: 0.,
+            goods_ratio: 0.,
+            export_signal: 0.,
+            multiplier: 1.,
+            supply: [1.; 6],
+            employment: 1.,
+            logistics: 1.,
+            goods_flow: 0.,
+            ports: 0.,
+            exporting: false,
+            cycle: 0,
+            candidate: 0,
+            count: 0,
+            grace: 21,
+            history: Vec::new(),
+            fertilizer: false,
+        }
+    }
+}
+impl MarketState {
+    // L74702, L93729–34 and L93747–76. Population pays one step per
+    // settlement. Stars pay the new rating, not the difference in ratings.
+    pub(super) fn awards(&mut self, pop: i32, rating: u8) -> (i32, i32) {
+        const STEPS: [(i32, i32); 8] = [
+            (50, 300),
+            (150, 600),
+            (400, 1000),
+            (900, 1600),
+            (1600, 2600),
+            (2600, 4000),
+            (4000, 6000),
+            (7000, 10000),
+        ];
+        let mut milestone = 0;
+        let mut stars = 0;
+        if let Some(&(threshold, payout)) = STEPS.get(self.milestones as usize)
+            && pop >= threshold
+        {
+            self.milestones += 1;
+            milestone = payout;
+        }
+        if pop >= 50 && rating > self.best_stars {
+            self.best_stars = rating;
+            stars = i32::from(rating) * 500;
+        }
+        (milestone, stars)
+    }
+}
+impl MarketState {
+    pub fn valid(&self) -> bool {
+        self.affordability.iter().all(|q| (0.3..=1.65).contains(q))
+            && self.milestones <= 8
+            && self.best_stars <= 5
+            && (-50..50).contains(&self.remainder)
+            && self.plots.iter().all(|(&i, &(density, wealth))| {
+                i < 1_000_000 && (1..=5).contains(&density) && wealth < 3
+            })
+            && self
+                .housing_demands
+                .iter()
+                .all(|v| (-1.0..=1.0).contains(v))
+            && (0.0..=1e9).contains(&self.supplies)
+            && (0..=100_000_000).contains(&self.trade_capacity)
+            && (0..=self.trade_capacity).contains(&self.remaining)
+            && (0..=100_000_000).contains(&self.reserved)
+            && (0..=100_000_000).contains(&self.ordered_food)
+            && (0..=2_000_000).contains(&self.ships)
+            && (0.0..30.).contains(&self.progress)
+            && (0.0..1.).contains(&self.steel_fraction)
+            && (0.0..1.).contains(&self.fuel_fraction)
+            && self
+                .extracted
+                .iter()
+                .all(|(&i, &n)| i < 1_000_000 && n <= 240)
+            && self.hiring.iter().all(|(&i, &(k, n))| {
+                i < 1_000_000
+                    && (0..=10_000).contains(&n)
+                    && (!matches!(k, Project(_)) || k.entry().is_some())
+            })
+            && self.occ.iter().all(|v| (0.35..=1.).contains(v))
+            && self.cycle < 6
+            && self.candidate < 6
+            && self.count <= 7
+            && self.grace <= 21
+            && (0..=100_000_000).contains(&self.population)
+            && (0..=100_000_000).contains(&self.visitors)
+            && (0.0..=1.).contains(&self.happiness)
+            && self.history.len() <= 7
+            && self
+                .history
+                .iter()
+                .chain(self.supply.iter())
+                .all(|v| (0.0..=1.).contains(v))
+            && [
+                self.prices,
+                self.purchase,
+                self.capacity,
+                self.retail,
+                self.goods_ratio,
+                self.export_signal,
+                self.multiplier,
+                self.employment,
+                self.logistics,
+                self.goods_flow,
+                self.ports,
+            ]
+            .iter()
+            .all(|x| (0.0..=1e9).contains(x))
+    }
+    // L75134–49 and L93210–19. R uses today's labor, C and I use the
+    // previous close. A newly started market still has a legacy first day.
+    fn demand(
+        &self,
+        r: &MarketReport,
+        pop: i32,
+        jobs: i32,
+        happy: i32,
+        stores: i32,
+        subsidy: i32,
+    ) -> [i32; 3] {
+        let p = pop as f64;
+        let legacy_r = 0.70 * signal((1.2 * jobs as f64 + 25. - 0.60 * p) / 70.)
+            + 0.30 * signal((happy as f64 / 100. - 0.60) * 1.2);
+        let housing = signal(
+            legacy_r * 0.55
+                + 0.30 * signal((r.employment - 0.90) / 0.10)
+                + 0.15 * signal((r.wage - 1.) / 0.40),
+        );
+        let c = signal((p / stores.max(1) as f64 - 3.) / 6.);
+        let i = signal(
+            (0.8 * r.commerce_jobs as f64 - r.industry_jobs as f64) / 40. + subsidy as f64 / 100.,
+        );
+        let commerce = if self.ready && self.capacity > 0. {
+            active_commerce(c, self.purchase, self.retail, 1. - self.supply[GOODS])
+        } else {
+            bar(c)
+        };
+        let industry = if self.ready {
+            0.18 * i + 0.72 * (1. - self.supply[GOODS]) + 0.38 * self.export_signal
+                - 0.42 * sat((self.goods_ratio - 0.62) / 0.38)
+                + 0.25 * (self.multiplier - 1.)
+        } else {
+            i
+        };
+        [
+            bar(housing * 0.42 + 0.58 * r.housing_signal),
+            commerce,
+            bar(industry),
+        ]
+    }
+}
+pub(super) fn active_commerce(
+    legacy: f64,
+    purchasing: f64,
+    utilization: f64,
+    shortage: f64,
+) -> i32 {
+    bar(legacy * 0.18
+        + signal((purchasing - 1.) / 0.35) * 0.34
+        + signal((utilization - 0.72) / 0.45) * 0.62
+        - shortage * 0.22)
+}
+
+// L92875–80. Public positions do not consume the industrial RC allocation.
+fn public_jobs(id: &str) -> i32 {
+    match id {
+        "school" | "bigCemetery" | "landmark" | "fireStation2" | "bank" | "marina"
+        | "tradepost" | "wstation" | "mine" => 8,
+        "stad" | "fireHQ" | "university" | "zoo" | "civichall" => 20,
+        "clinic" | "library" | "greenhouse" | "sewage" | "recycling" | "clockTower"
+        | "kindergarten" | "compost" | "hostel" | "vetclinic" | "crematorium" | "grandPark"
+        | "fishfarm" | "pumpStation" => 4,
+        "post" | "geo" | "ambulance" | "icerink" | "chapel" => 5,
+        "cemetery" | "ranch" | "wind" | "solar" | "guesthouse" | "centralpark"
+        | "socialHousing" | "shelterPark" => 2,
+        "station" | "hydro" | "wasteIncinerator" | "faithCenter" | "museum" | "hotel"
+        | "highschool" | "upcycle" => 12,
+        "grandStation" | "nuclear" | "resort" => 30,
+        "sportsComplex" | "airport" | "megaproject" | "unicampus" => 40,
+        "port" | "prison" | "observatory" | "theater" | "market" | "skyrest" | "desalination" => 10,
+        "parking" | "dogpark" | "firewatch" | "cgarden" | "basketballCourt" | "tennisCourt"
+        | "playground" => 1,
+        "tramStation" | "cinema" | "oilwell" | "tvtower" | "gaswell" | "disasterRadar" => 6,
+        "farm" | "seniorCenter" | "skatepark" | "pool" | "fishpier" | "substation" => 3,
+        "bigFarm" | "botanical" | "civiccenter" => 18,
+        "aquarium" | "court" | "disasterCenter" => 14,
+        "amuse" => 24,
+        "grandlib" | "waterpark" => 16,
+        "convention" => 35,
+        "institute" => 22,
+        "megahosp" => 28,
+        "grandMedical" => 85,
+        "cultureComplex" => 70,
+        "adminCampus" => 120,
+        "researchCampus" => 140,
+        "megaport" => 60,
+        _ => 0,
+    }
+}
+const LOGISTICS: [&str; 12] = [
+    "warehouse",
+    "freight",
+    "containerLogistics",
+    "intermodalHub",
+    "distributionCenter",
+    "coldStorage",
+    "grainSilo",
+    "fuelDepot",
+    "gasDepot",
+    "steelYard",
+    "bulkTerminal",
+    "containerPort",
+];
+const PROCESS: [&str; 9] = [
+    "foodPlant",
+    "brewery",
+    "techpark",
+    "datacenter",
+    "fertplant",
+    "kitchen",
+    "refinery",
+    "steelMill",
+    "shipyard",
+];
+// L76443–69. Inputs to enterprises come from yesterday's closing ledger.
+fn positions(t: &Town, i: usize, id: &str, n: i32, water: f64) -> i32 {
+    let s = &t.market;
+    let damage = f64::from(t.availability(i));
+    // L76448: an active fire stops the enterprise, not its power line.
+    if damage <= 0.02 || t.tax_suspended(i) {
+        return 0;
+    }
+    let pp = s.purchase.clamp(0.45, 1.45);
+    let flow = s.supply;
+    let logistics = s.logistics.clamp(0.35, 1.12);
+    let shipping = LOGISTICS.contains(&id);
+    let industrial = PROCESS.contains(&id) || id == "factory";
+    let (input, access, market) = if shipping {
+        let usage = if s.trade_capacity > 0 {
+            1. - s.remaining as f64 / s.trade_capacity as f64
+        } else {
+            0.
+        };
+        (
+            1.,
+            0.58 + 0.42 * logistics,
+            0.45 + 0.35 * usage.max(s.goods_flow) + 0.20 * sat(f64::from(s.population) / 2200.),
+        )
+    } else if id == "factory" {
+        (
+            0.18 + 0.82 * flow[RAW],
+            0.48 + 0.52 * logistics,
+            (0.46 + 0.54 * s.multiplier - (s.goods_ratio - 0.82).max(0.) * 0.30).clamp(0.36, 1.),
+        )
+    } else if industrial {
+        let (input, demand) = match id {
+            "foodPlant" => (0.12 + 0.88 * flow[FOOD], 0.66 + 0.34 * (1. - flow[FOOD])),
+            "brewery" => (
+                0.12 + 0.88 * flow[FOOD],
+                0.58 + 0.30 * pp + (s.visitors as f64 / 2000.).min(0.12),
+            ),
+            "techpark" => (1., 0.62 + 0.22 * pp + 0.16 * sat(t.high_rank as f64 / 20.)),
+            "datacenter" => (
+                1.,
+                0.68 + 0.18 * pp + 0.14 * sat(f64::from(s.population) / 4000.),
+            ),
+            "fertplant" => (
+                0.10 + 0.90 * flow[GAS],
+                0.62 + 0.22 * (1. - flow[FOOD])
+                    + 0.16 * sat(t.food as f64 / f64::from(s.population).max(1.)),
+            ),
+            "kitchen" => (
+                0.08 + 0.50 * flow[FOOD] + 0.42 * flow[GAS],
+                0.62 + 0.30 * pp + 0.08 * s.happiness,
+            ),
+            "refinery" => (
+                0.15 + 0.85 * flow[RAW],
+                0.62 + 0.38 * (1. - flow[FUEL]) + if s.exporting { 0.05 } else { 0. },
+            ),
+            "steelMill" => (0.15 + 0.85 * flow[RAW], 0.64 + 0.36 * (1. - flow[STEEL])),
+            _ => (
+                0.10 + 0.90 * flow[STEEL],
+                0.58 + (s.ports * 0.05).min(0.28) + if s.exporting { 0.10 } else { 0. },
+            ),
+        };
+        (input, 0.46 + 0.54 * logistics, sat(demand))
+    } else {
+        let sales = if !s.ready {
+            1.
+        } else if s.retail == 0. {
+            0.72 / 0.82
+        } else {
+            (s.retail / 0.82).min(1.20)
+        };
+        (
+            0.25 + 0.75 * flow[GOODS],
+            0.54 + 0.46 * logistics,
+            (0.36 + 0.36 * pp + 0.28 * sales).clamp(0.42, 1.),
+        )
+    };
+    let access = sat(access);
+    let mix = 0.30 * input + 0.28 * access + 0.28 * market + 0.14 * water;
+    let weak = input.min(access).min(market).min(water);
+    let mut opening = sat(damage
+        * mix
+        * (0.58 + 0.42 * weak)
+        * [1., 1.025, 0.995, 0.975, 0.945, 1.03][s.cycle as usize]);
+    if industrial && t.policy.relief {
+        opening += 0.09 * (1. - opening)
+    }
+    if (industrial || shipping) && t.policy.stimulus {
+        opening += 0.055 * (1. - opening)
+    }
+    let target = (fix(opening, 1e4) * n as f64).round() as i32;
+    if s.grace > 0 {
+        return target;
+    }
+    let Some(&(kind, current)) = s.hiring.get(&i) else {
+        return target;
+    };
+    if t.cells[i].kind != kind {
+        return target;
+    }
+    let up = target > current;
+    let mut frac = [
+        [0.055, 0.055],
+        [0.085, 0.04],
+        [0.035, 0.05],
+        [0.025, 0.075],
+        [0.015, 0.095],
+        [0.075, 0.045],
+    ][s.cycle as usize][usize::from(!up)];
+    if up && (shipping || industrial) && t.policy.stimulus {
+        frac += 0.025
+    }
+    if !up && industrial && t.policy.relief {
+        frac *= 0.55
+    }
+    let step = (n as f64 * frac).ceil() as i32;
+    target.clamp(current - step, current + step).min(n)
+}
+
+fn shop_location(t: &Town, root: usize) -> f64 {
+    let road = road_class(t, root, 1) as f64;
+    let transit = if around(root, t.n, 1, 3).any(|j| t.has(j, "bus")) {
+        1.10
+    } else {
+        1.
+    };
+    (1. + road * 0.08) * transit
+}
+pub(super) fn road_class(t: &Town, i: usize, r: usize) -> u8 {
+    around(i, t.n, 1, r)
+        .filter_map(|j| {
+            let k = t.cells[j].kind;
+            k.is_road().then(|| match k.road_cap() {
+                1 => 1,
+                2 => 2,
+                4 => 3,
+                8 => 4,
+                _ => 5,
+            })
+        })
+        .max()
+        .unwrap_or(0)
+}
+// L90687–96. Detailed noise, transit opportunity and congestion maps are
+// not present on Town. Use the service, pollution and crime layers it has.
+pub(super) fn land_at(
+    t: &Town,
+    i: usize,
+    coverage: &HashMap<usize, u8>,
+    fumes: &HashMap<usize, u8>,
+) -> f64 {
+    let flags = coverage.get(&i).copied().unwrap_or_default();
+    let incidents = if t.recovery.crime.is_empty() {
+        0
+    } else {
+        around(i, t.n, 1, 4)
+            .filter(|j| t.recovery.crime.contains(j))
+            .count()
+    };
+    let pollution = f64::from(fumes.get(&i).copied().unwrap_or_default());
+    (128. + 8. * f64::from(flags.count_ones()) - 1.20 * pollution - 10. * incidents as f64)
+        .clamp(0., 255.)
+        .floor()
+}
+
+// L76385–76412: four housing markets. Native zoned homes default to medium
+// density. Use neutral land/commute values until parcel data is available.
+#[derive(Default)]
+struct Housing {
+    roots: Vec<(usize, i32, f64)>,
+    wealth: f64,
+    social: i32,
+    adjustment: f64,
+    values: Vec<(usize, i32, f64)>,
+    residents: BTreeMap<usize, i32>,
+}
+impl Housing {
+    fn add(&mut self, t: &Town, i: usize, cap: i32) -> i32 {
+        let k = t.cells[i].kind;
+        let plot = if k == Home && !t.towers.contains_key(&i) {
+            t.market.plots.get(&i).copied()
+        } else {
+            None
+        };
+        let cap = if let Some((density, _)) = plot {
+            (cap as f64 * [0.70, 0.85, 1., 1.25, 1.60][density as usize - 1]).round() as i32
+        } else {
+            cap
+        };
+        let (band, w) = match k.id() {
+            _ if plot.is_some() => {
+                let (density, wealth) = plot.unwrap();
+                (
+                    match density {
+                        1 | 2 => 0,
+                        3 => 1,
+                        _ => 2,
+                    },
+                    [0.72, 1., 1.28][wealth as usize],
+                )
+            }
+            "socialHousing" => (3, 0.72),
+            "stoneCottagePair"
+            | "brickCatslideCottage"
+            | "courtyardCottages"
+            | "thatchedLongCottage"
+            | "victorianBayVilla"
+            | "victorianGardenVilla"
+            | "victorianGothicVilla" => (0, 1.),
+            _ => match t.towers.get(&i) {
+                Some(&2) => (2, 1.08),
+                Some(_) => (2, 1.12),
+                None => (1, 1.),
+            },
+        };
+        if cap <= 0 {
+            return 0;
+        }
+        let transit = if around(i, t.n, k.size(), 3).any(|j| t.has(j, "bus")) {
+            18. / 32.
+        } else {
+            0.
+        };
+        self.roots.push((band, cap, transit));
+        let residents = (cap as f64 * t.market.occ[band]).round() as i32;
+        self.residents.insert(i, residents);
+        // L93605–07. Start from the actual resident count and remove the
+        // suspended household once, before any land or wealth adjustment.
+        if t.tax_suspended(i) {
+            self.adjustment -= f64::from(residents);
+        } else if let Some((_, we)) = plot {
+            self.values
+                .push((i, residents, [0.60, 1., 1.50][we as usize]));
+        }
+        self.wealth += residents as f64 * w;
+        if band == 3 {
+            self.social += residents;
+        }
+        residents
+    }
+    fn project(&self, t: &Town, next: &mut MarketState, r: &mut MarketReport, pop: i32) {
+        let prev = &t.market;
+        let mut totals = [0.; 4];
+        let mut access = [0.; 4];
+        for &(k, cap, bus) in &self.roots {
+            totals[k] += cap as f64;
+            access[k] += cap as f64 * bus;
+        }
+        let mut score = [0.; 4];
+        let mut aff = [0.; 4];
+        let mut living = 0.;
+        let mut weight = 0.;
+        let pay = prev.purchase;
+        let unemployed = 1. - prev.employment;
+        for k in 0..4 {
+            let transit = access[k] / totals[k].max(1.);
+            let base = [1.30, 1., 0.74, 0.50][k];
+            let cost = if totals[k] == 0. {
+                base
+            } else {
+                (base
+                    * (0.92 + 0.08 * f64::from(t.policy.tax_r))
+                    * (0.78 + 0.22 * prev.prices.clamp(0.7, 1.5))
+                    - transit * 0.07
+                    - if k == 3 { 0.24 } else { 0. })
+                .clamp(0.34, 2.25)
+            };
+            aff[k] = ([pay * 1.18, pay, pay * 0.88, pay * 0.68 + 0.28][k] / cost).clamp(0.30, 1.65);
+            living += aff[k] * totals[k].max(1.);
+            weight += totals[k].max(1.);
+            if totals[k] == 0. {
+                next.occ[k] = 1.;
+                continue;
+            }
+            let mut target = 0.58
+                + sat((aff[k] - 0.55) / 0.75) * 0.27
+                + sat((prev.employment - 0.62) / 0.38) * 0.12
+                + transit * 0.05;
+            match k {
+                0 => target += 0.03,
+                1 => target += transit * 0.04,
+                2 => target += transit * 0.05,
+                _ => target = 0.64 + unemployed * 0.22 + (1. - aff[k]).clamp(0., 0.8) * 0.25,
+            }
+            target = target.clamp(0.45, 1.);
+            let occ = prev.occ[k] + (target - prev.occ[k]).clamp(-0.012, 0.012);
+            next.occ[k] = fix(occ, 1e6);
+            score[k] = sample(signal(
+                (target - occ) * 3.4 + if occ > 0.965 { 0.16 } else { 0. },
+            ));
+        }
+        let shortage =
+            ((pop as f64 * (0.10 + unemployed * 0.32) * (1. - aff[2] * 0.45).clamp(0., 0.8))
+                .round()
+                - totals[3])
+                .max(0.);
+        score[3] = sample(signal(score[3] + shortage / pop.max(100) as f64));
+        let total = totals.iter().sum::<f64>();
+        r.affordability = sample(living / weight);
+        r.occupancy = rate(pop as f64, total);
+        r.pressure = sample(sat(
+            (1. - r.affordability) * 0.72 + shortage / pop.max(200) as f64 * 0.28
+        ));
+        next.housing_demands = score;
+        next.affordability = aff.map(sample);
+        r.housing_signal = if total == 0. {
+            0.55
+        } else {
+            sample(signal(
+                score[0] * 0.23 + score[1] * 0.31 + score[2] * 0.36 + score[3] * 0.10,
+            ))
+        };
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Census {
+    roads: i32,
+    industry: i32,
+    commerce: i32,
+    public: i32,
+    firms: Vec<(&'static str, usize, i32, i32)>,
+    buildings: BTreeMap<&'static str, f64>,
+    housing: Housing,
+    resources: Vec<(usize, u16)>,
+    construction: Vec<usize>,
+}
+impl Census {
+    // L93254–56, L76484–86 and L93605–10. New zones enter the tax roll
+    // after the labor and housing census. Unlisted firms start at full
+    // utilization. Their jobs and resident journeys still begin tomorrow.
+    pub(super) fn opening_tax(t: &Town, s: &Stats, lots: &[usize], rates: [f64; 3]) -> [f64; 3] {
+        let mut sites = Self::default();
+        let mut capacity = [0.; 3];
+        for &i in lots {
+            let c = t.cells[i];
+            if c.level != 1 || t.tax_suspended(i) || t.towers.contains_key(&i) {
+                continue;
+            }
+            match c.kind {
+                Home => capacity[0] += f64::from(sites.residents(t, i, 8)),
+                Shop | Office => capacity[1] += 5. * shop_location(t, i),
+                Factory => capacity[2] += 7.,
+                _ => {}
+            }
+        }
+        sites.land_taxes(t, &s.coverage, &s.fumes);
+        capacity[0] += sites.housing.adjustment;
+        std::array::from_fn(|i| capacity[i] * rates[i])
+    }
+    pub(super) fn residents(&mut self, t: &Town, i: usize, cap: i32) -> i32 {
+        self.housing.add(t, i, cap)
+    }
+    pub(super) fn record(&mut self, t: &Town, i: usize, powered: bool, watered: bool) {
+        let c = t.cells[i];
+        let k = c.kind;
+        if k.is_road() {
+            self.roads += 1;
+            return;
+        }
+        if !powered {
+            return;
+        }
+        if t.established
+            .get(&i)
+            .is_some_and(|&d| t.day.saturating_sub(d) < 9)
+            && c.level > 0
+        {
+            self.construction.push(i);
+        }
+        let lv = c.level as usize;
+        let mut water = 1.;
+        let (id, n) = match k {
+            Shop | Office if lv > 0 => {
+                if !watered {
+                    water = 0.70
+                }
+                if let Some(&size) = t.towers.get(&i) {
+                    ("tower", if size == 2 { 175 } else { 462 })
+                } else {
+                    if lv >= 2 {
+                        self.commerce += 1
+                    }
+                    (
+                        "shop",
+                        [0, 5, 14, 38][lv] * if k == Office { 3 } else { 2 } / 2,
+                    )
+                }
+            }
+            Factory if lv > 0 => {
+                if lv >= 2 {
+                    self.industry += 1
+                }
+                if !watered {
+                    water = 0.48
+                }
+                ("factory", [0, 7, 20, 48][lv])
+            }
+            Project(_) => {
+                let Some(e) = k.entry() else { return };
+                let activity = f64::from(t.availability(i));
+                *self.buildings.entry(e.id).or_default() += activity;
+                let mut n = e.value;
+                match e.id {
+                    "oilwell" | "mine" => {
+                        let oil = e.id == "oilwell";
+                        if t.resources.get(i) == Some(&(if oil { 1 } else { 2 })) {
+                            let old = t.market.extracted.get(&i).copied().unwrap_or(0);
+                            self.resources
+                                .push((i, (240 - old).min(if oil { 3 } else { 2 })));
+                        }
+                    }
+                    "grandMall" => self.commerce += 3,
+                    "workersCornerShop" => n = 4,
+                    _ => {}
+                }
+                let is_shop = e.class == Class::Commerce && !matches!(e.id, "market" | "tradepost")
+                    || e.id == "workersCornerShop";
+                if !is_shop && !PROCESS.contains(&e.id) && !LOGISTICS.contains(&e.id) {
+                    self.public += (f64::from(public_jobs(e.id).max(if e.class == Class::Office {
+                        e.value
+                    } else {
+                        0
+                    })) * activity)
+                        .round() as i32;
+                    return;
+                }
+                if !watered {
+                    water = if is_shop { 0.70 } else { 0.34 }
+                }
+                (e.id, n)
+            }
+            _ => return,
+        };
+        self.firms.push((id, i, n, positions(t, i, id, n, water)));
+    }
+    pub(super) fn land_taxes(
+        &mut self,
+        t: &Town,
+        coverage: &HashMap<usize, u8>,
+        fumes: &HashMap<usize, u8>,
+    ) {
+        // L90687–93, L93607. Per-household taxable wealth and assessed land.
+        for &(i, residents, tax) in &self.housing.values {
+            let land = land_at(t, i, coverage, fumes);
+            self.housing.adjustment +=
+                residents as f64 * (tax * (1. + 0.15 * (land - 128.) / 128.) - 1.);
+        }
+    }
+    pub(super) fn settle(
+        &self,
+        t: &Town,
+        pop: i32,
+        visitors: i32,
+        happy: i32,
+        (traffic, education, power): (i32, i32, i32),
+    ) -> Close {
+        let prev = &t.market;
+        let mut next = prev.clone();
+        next.hiring.clear();
+        let mut report = MarketReport::default();
+        let r = &mut report;
+        self.housing.project(t, &mut next, r, pop);
+        r.residents = self.housing.residents.clone();
+        let potential = self.firms.iter().map(|row| row.2).sum::<i32>();
+        let active = self.firms.iter().map(|row| row.3).sum::<i32>();
+        let jobs = self.public + active;
+        let workers = (pop as f64 * 0.60).round();
+        let fill = rate(workers, jobs as f64);
+        let mut staff = 0.;
+        let mut totals: BTreeMap<&str, (i32, f64)> = BTreeMap::new();
+        let (mut custom, mut tax_c, mut tax_i) = (0., 0., 0.);
+        let mut large = 0.;
+        for &(id, root, n, open) in &self.firms {
+            r.active_positions.insert(root, f64::from(open));
+            let accessible = t.access_jobs.get(&root).copied().unwrap_or(1.);
+            let employed = fix(open as f64 * fill.min(accessible), 100.);
+            staff += employed;
+            let group = totals.entry(id).or_default();
+            group.0 += n;
+            group.1 += employed;
+            next.hiring.insert(root, (t.cells[root].kind, open));
+            match id {
+                "factory" => {
+                    r.industry_jobs += open;
+                    tax_i += employed;
+                }
+                "tower" => tax_c += employed,
+                "grandMall" => large += 150. * rate(employed, n as f64),
+                _ if LOGISTICS.contains(&id) || PROCESS.contains(&id) => {}
+                _ => {
+                    r.commerce_jobs += open;
+                    tax_c += employed * shop_location(t, root);
+                    if id != "shop" {
+                        custom += employed / 14.
+                    }
+                }
+            }
+        }
+        // L76479–82: apportion active positions, then fill the public remainder.
+        let employed = staff.min(workers) + (workers - staff).clamp(0., self.public as f64);
+        r.workers = (workers as i32).max(1);
+        r.employed = fix(employed, 100.);
+        r.vacancies = fix((jobs as f64 - employed).max(0.), 100.);
+        r.employment = fix(employed / r.workers as f64, 1e4);
+        r.wage = fix((jobs as f64 / r.workers as f64).clamp(0.55, 1.55), 1e4);
+        let util = |id: &str| {
+            totals
+                .get(id)
+                .map_or(1., |&(n, e)| fix(rate(e, n as f64), 1e4))
+        };
+        let count = |id: &str| self.buildings.get(id).copied().unwrap_or(0.);
+        let eff = |id: &str| count(id) * util(id);
+        let [
+            wh,
+            freight,
+            cl,
+            hub,
+            dc,
+            cold,
+            silo,
+            depot,
+            gas_depot,
+            yard,
+            bulk,
+            container,
+        ] = LOGISTICS.map(eff);
+        let [
+            plant,
+            brew,
+            tech,
+            data,
+            fert,
+            kitchen,
+            refinery,
+            mill,
+            shipyard,
+        ] = PROCESS.map(eff);
+        let post = count("tradepost");
+        let ports = count("port") + bulk + 2. * container;
+        let freight = freight + 2. * cl + 3. * hub + dc + 2. * bulk + 4. * container;
+        let warehouses = wh + cl * 2. + dc * 1.5 + cold + (silo + depot + gas_depot) * 0.5 + yard;
+        let fuel_cap = 120. + depot * 80.;
+        let steel_cap = 120. + yard * 80.;
+        let goods_cap = 60. + 120. * count("warehouse") + cl * 240. + dc * 180. + container * 300.;
+        r.goods_cap = goods_cap.floor() as i32;
+        let mut oil = 0.;
+        let mut ore = 0.;
+        for &(i, n) in &self.resources {
+            *next.extracted.entry(i).or_default() += n;
+            if t.cells[i].kind.id() == "oilwell" {
+                oil += n as f64
+            } else {
+                ore += n as f64
+            }
+        }
+        // L92916–67. Separate extraction, conversion, freight consumption and ships.
+        let mut fuel = t.fuel as f64 + prev.fuel_fraction;
+        let mut steel = t.steel as f64 + prev.steel_fraction;
+        let made_fuel = oil.min(3. * refinery).min((fuel_cap - fuel).max(0.));
+        let made_steel = ore.min(2. * mill).min((steel_cap - steel).max(0.));
+        next.supplies += oil + ore - made_fuel - made_steel;
+        fuel += made_fuel;
+        steel += made_steel;
+        let ship_steel = steel.min(shipyard);
+        steel -= ship_steel;
+        if ports > 0. {
+            next.progress += ship_steel;
+            next.ships += (next.progress / 30.).floor() as i32;
+            next.progress %= 30.;
+        }
+        next.ships = next.ships.min((ports * 2.).floor() as i32);
+        let fuel_need = 2. * freight;
+        let fuel_used = fuel.min(fuel_need);
+        fuel -= fuel_used;
+        let fuel_bonus = if fuel_need > 0. {
+            fuel_used / fuel_need * 0.08
+        } else {
+            0.
+        };
+        let fuel_tax = if fuel > 0. { 1.10 } else { 1. };
+        let steel_tax = if steel > 0. { 1.12 } else { 1. };
+        // L75138. The native grid provides aggregate load, not a per-road histogram.
+        let load = traffic as f64 / 100.;
+        let bonus =
+            (freight * 0.035 + warehouses * 0.022 + ports * 0.025 + 2. * hub * 0.012).min(0.26);
+        r.logistics = fix(
+            (0.78 + bonus + fuel_bonus * 0.30 - (load - 0.65).max(0.) * 0.35).clamp(0.45, 1.12),
+            1e4,
+        );
+        let roads = if self.roads > 0 {
+            (1 + self.roads / 80).min(8)
+        } else {
+            0
+        };
+        let capacity = roads as f64
+            + post * 4.
+            + ports * 4.
+            + freight * 3.
+            + warehouses * 2.
+            + cl * 8.
+            + hub * 10.
+            + dc * 4.
+            + cold * 3.
+            + silo * 3.
+            + depot * 4.
+            + gas_depot * 4.
+            + yard * 3.
+            + bulk * 12.
+            + container * 18.
+            + next.ships as f64;
+        r.capacity = ((capacity * r.logistics).floor() as i32).max(if roads > 0 { 3 } else { 0 });
+        let mut pool = Quota((r.capacity - prev.reserved).max(0));
+        next.reserved = 0;
+        let ext = prices(t.day, t.season());
+        let hold = t.policy.stockpile;
+        let solvent = t.cash >= 0;
+        let subsidy = if hold { 0.75 } else { 0. };
+        let seasonal = [1., 1.15, 1.4, 0.4][t.season()];
+        let harvest = if prev.fertilizer && fert > 0. {
+            1.35
+        } else {
+            1.
+        } * seasonal;
+        let grain = (count("farm") * 3. + count("bigFarm") * 20.) * harvest;
+        let grown = grain
+            + count("ranch") * 2.
+            + count("greenhouse") * 6.
+            + count("fishpier") * 3.
+            + count("cgarden")
+            + count("fishfarm") * 4.;
+        let food = (grown
+            * (1. + (cold * 0.05 + silo * 0.035).min(0.20))
+            * if t.hazard_days[7] > 0 { 0.5 } else { 1. })
+        .round()
+            + prev.ordered_food as f64;
+        next.ordered_food = 0;
+        let meals = ((pop + 9) / 10 + (visitors + 159) / 160) as f64;
+        let mut surplus = (food - meals).max(0.);
+        r.imports[FOOD] = pool.take(meals - food);
+        let fed = rate(food + r.imports[FOOD] as f64, meals);
+        let cook = consume(&mut surplus, kitchen * 10.);
+        let stalls = consume(&mut surplus, count("market") * 4.);
+        let processed = consume(&mut surplus, plant * 40.);
+        let brewing = consume(&mut surplus, brew * 3.);
+        let over = if meals > 0. { sat(surplus / meals) } else { 0. };
+        let price_food = (ext[FOOD] * (1. + (1. - fed) * 0.32 - over * 0.08)).clamp(0.70, 1.80);
+        let gas = count("gaswell") * 8.;
+        let gas_need = fert * 3. + kitchen * 2. + plant;
+        r.imports[GAS] = pool.take(gas_need - gas);
+        let gas_ratio = rate(gas + r.imports[GAS] as f64, gas_need);
+        next.fertilizer = (fert * 6. * gas_ratio).round() > 0.;
+        let build = (self.construction.len() as f64).min(mill * 2.);
+        // The live T793 type lookup returns full utilization when that
+        // industry is absent. This also applies to the steel reserve target.
+        let reserve = (12. * util("steelMill").max(util("shipyard"))).ceil();
+        let target = (build + shipyard + reserve).min(steel_cap);
+        let factories = self.industry as f64 * util("factory");
+        let input = (factories / 2.).ceil();
+        let optional = factories * 0.60;
+        if solvent {
+            r.imports[FUEL] = pool.take((fuel_need - fuel_used).min(fuel_cap - fuel));
+            r.imports[STEEL] = pool.take(target - steel);
+            r.imports[RAW] = pool.take(input + (optional * 0.60).ceil() - next.supplies);
+        }
+        fuel = (fuel + r.imports[FUEL] as f64).min(fuel_cap);
+        steel = (steel + r.imports[STEEL] as f64).min(steel_cap);
+        next.supplies += r.imports[RAW] as f64;
+        let mut goods = t.goods as f64;
+        let used = consume(
+            &mut next.supplies,
+            input.min(((goods_cap - goods) / 2.).floor()),
+        );
+        r.goods_made = (2. * used).floor() as i32;
+        goods += r.goods_made as f64;
+        let supply_extra = consume(&mut next.supplies, optional);
+        let mut mega = 0.;
+        if count("megaproject") > 0. && t.day.is_multiple_of(24) && next.supplies >= 180. {
+            next.supplies -= 180.;
+            mega = 3500. * count("megaproject");
+        }
+
+        // L75137–39 and L92961–93031. Use yesterday's living cost for the
+        // shopping decision, then today's cleared prices for closing purchasing power.
+        let wealth = if pop > 0 {
+            (self.housing.wealth / pop as f64).clamp(0.65, 1.35)
+        } else {
+            1.
+        };
+        let purchase = |cost: f64| {
+            let tax = t.tax as f64 * f64::from(t.policy.tax_r) / 100.;
+            let spending = wealth
+                * (0.55 + 0.45 * r.employment)
+                * (0.82 + 0.18 * r.wage)
+                * (0.92 + 0.08 * happy as f64 / 100.)
+                * (1. - (tax - 1.).max(0.) * 0.18).clamp(0.82, 1.06)
+                * (1.12 - cost * 0.12).clamp(0.82, 1.08);
+            let cycle = [1., 1.015, 1.005, 0.982, 0.955, 1.018][prev.cycle as usize];
+            (spending.clamp(0.45, 1.45) * cycle * if t.policy.consumption { 1.06 } else { 1. })
+                .clamp(0.40, 1.65)
+        };
+        let spending = purchase(if prev.ready {
+            prev.prices
+        } else {
+            first_price(t.day, t.season())
+        });
+        let units = self.commerce as f64 * util("shop") + custom;
+        let capacity = if units > 0. {
+            (0.80 * units).max(1.)
+        } else {
+            0.
+        };
+        let wanted = if capacity > 0. {
+            (pop as f64 / 180. * spending + visitors as f64 / 320.).max(0.12 * units)
+        } else {
+            0.
+        };
+        let pressure = if capacity > 0. { wanted / capacity } else { 0. };
+        let need = wanted.min(capacity).ceil();
+        r.goods_need = need as i32;
+        let domestic = consume(&mut goods, (need * r.logistics.min(1.)).ceil());
+        r.imports[GOODS] = pool.take(need - domestic);
+        let supplied = domestic + r.imports[GOODS] as f64;
+        let sale = rate(supplied, need);
+        let imported = r.imports[GOODS] as f64 / supplied.max(1.);
+        let ratio = goods / goods_cap;
+        let reserve = (need * 2.).max(goods_cap * 0.28) * if hold { 1.35 } else { 1. };
+        let excess = (goods - reserve).max(0.);
+        let export_signal = if r.capacity > 0 {
+            sat(excess / (r.capacity as f64 * 0.35).max(1.))
+        } else {
+            0.
+        };
+        r.exports[FOOD] = pool.take(
+            (surplus - (meals * subsidy).ceil())
+                .min(post * 15. + silo * 18. + cold * 8. + bulk * 24. + container * 35.),
+        );
+        surplus -= r.exports[FOOD] as f64;
+        if r.imports[GAS] == 0 {
+            r.exports[GAS] = pool.take(
+                (gas - gas_need - (gas_need * subsidy).ceil())
+                    .min(post * 4. + gas_depot * 8. + bulk * 5. + container * 6.),
+            )
+        }
+        if r.imports[GOODS] == 0 {
+            r.exports[GOODS] = pool.take(excess);
+            goods -= r.exports[GOODS] as f64;
+        }
+        let price_goods = (ext[GOODS]
+            * (1. + (1. - sale) * 0.18 + imported * 0.05 - goods / goods_cap * 0.06))
+            .clamp(0.82, 1.32);
+        let living = price_food * 0.55 + price_goods * 0.45;
+        let purchasing = purchase(living);
+        let commerce =
+            ((0.72 + 0.28 * purchasing) * (0.94 + pressure.min(1.25) * 0.08)).clamp(0.64, 1.18);
+        let multiplier =
+            (0.78 + (1. - sale) * 0.26 + export_signal * 0.20 + pressure.min(1.) * 0.08
+                - (ratio - 0.70).max(0.) * 0.20)
+                .clamp(0.70, 1.22);
+        // L93297–93305, L93646–64. Spend steel on building age in a
+        // deterministic rotation. Only the portion above reserves can be sold.
+        let mut accelerated = Vec::new();
+        let workers = (count("steelMill") * 2.).floor() as usize;
+        for j in 0..workers
+            .min(self.construction.len())
+            .min(steel.floor() as usize)
+        {
+            let index = (t.day as usize + j) % self.construction.len();
+            accelerated.push(self.construction[index]);
+            steel -= 1.;
+        }
+        r.exports[FUEL] = pool.take(
+            (fuel - (fuel_need * if hold { 2.5 } else { 1. }).ceil()).min(
+                post * 4.
+                    + count("fuelDepot") * 8.
+                    + count("bulkTerminal") * 10.
+                    + count("containerPort") * 12.,
+            ),
+        );
+        fuel -= r.exports[FUEL] as f64;
+        if r.imports[STEEL] == 0 {
+            r.exports[STEEL] = pool.take(steel - (build + shipyard * 3.).max(18.));
+            steel -= r.exports[STEEL] as f64;
+        }
+        for k in 0..6 {
+            r.import_cost += (r.imports[k] as f64 * ext[k] * BUY[k]).round() as i32;
+            let value = (r.exports[k] as f64 * ext[k] * SELL[k]).round();
+            r.export_gold += if k == FOOD && ship_steel > 0. {
+                (value * 1.15).round()
+            } else {
+                value
+            } as i32;
+        }
+        let steel_use = ship_steel + accelerated.len() as f64;
+        r.remaining = pool.0;
+        r.supply = [
+            fed,
+            sale,
+            rate(fuel_used, fuel_need),
+            rate(steel_use, shipyard + build),
+            gas_ratio,
+            rate(used + supply_extra, input + optional),
+        ]
+        .map(sample);
+        r.local = [
+            price_food,
+            price_goods,
+            (ext[FUEL] * (1. + (1. - r.supply[FUEL]) * 0.18 - fuel / fuel_cap * 0.04))
+                .clamp(0.82, 1.35),
+            (ext[STEEL] * (1. + (1. - r.supply[STEEL]) * 0.20 - steel / steel_cap * 0.04))
+                .clamp(0.82, 1.40),
+            (ext[GAS] * (1. + (1. - gas_ratio) * 0.22)).clamp(0.82, 1.40),
+            (ext[RAW] * (1. + (1. - r.supply[RAW]) * 0.18)).clamp(0.82, 1.35),
+        ]
+        .map(sample);
+        r.goods_stock = goods;
+        r.utilization = sample(pressure);
+        r.purchasing = sample(purchasing);
+        r.living = sample(living);
+        r.retail_capacity = fix(capacity, 100.);
+        next.progress = fix(next.progress, 1e6);
+        next.fuel_fraction = fix(fuel.fract(), 1e6).min(0.999999);
+        next.steel_fraction = fix(steel.fract(), 1e6).min(0.999999);
+        next.prices = r.living;
+        next.purchase = r.purchasing;
+        next.retail = r.utilization;
+        next.capacity = r.retail_capacity;
+        next.goods_ratio = sample(goods / goods_cap);
+        next.goods_flow = sat(need / (goods_cap * 0.18));
+        next.export_signal = sample(export_signal);
+        next.multiplier = sample(multiplier);
+        next.logistics = r.logistics;
+        next.supply = r.supply;
+        next.employment = r.employment;
+        next.ready = true;
+        next.trade_capacity = r.capacity;
+        next.remaining = r.remaining;
+        next.visitors = visitors;
+        next.population = pop;
+        next.happiness = happy as f64 / 100.;
+        next.ports = ports;
+        next.exporting = r.export_gold > 0;
+        next.supplies = fix(next.supplies, 1e6).clamp(0., 1e9);
+        // L93599–93610, L93640–71. RCI taxes are collected on staffed firms;
+        // logistics and processing sites receive separate operating revenues.
+        let income_r = ((pop - self.housing.social) as f64 + self.housing.adjustment) * 0.12
+            + self.housing.social as f64 * 0.048;
+        let tourist =
+            1. + (visitors as f64 / 500.).min(0.20) * if t.policy.tour_promo { 1.1 } else { 1. };
+        let income_c = (tax_c * 0.18 * tourist + large * (1. + (visitors as f64 / 400.).min(0.25)))
+            * (0.75 + 0.50 * sale)
+            * commerce;
+        let input_bonus = if optional > 0. {
+            1. + 0.30 * supply_extra / optional
+        } else {
+            1.
+        };
+        let income_i = 0.15 * tax_i * input_bonus * multiplier * steel_tax * fuel_tax;
+        r.taxes = [
+            income_r * f64::from(t.policy.tax_r),
+            income_c * f64::from(t.policy.tax_c),
+            income_i * f64::from(t.policy.tax_i),
+        ]
+        .map(|x| x * t.tax as f64 / 100.);
+        let taxes = r.taxes.iter().sum::<f64>();
+        let cash = (taxes * 100.).round() as i64
+            + ((visitors as f64).min(
+                count("guesthouse") * 8.
+                    + count("hotel") * 40.
+                    + count("resort") * 110.
+                    + count("hostel") * 14.
+                    + count("stationHotel009") * 40.,
+            ) * 0.35
+                * (1. + ([1., 1.30, 1.20, 0.85][t.season()] - 1.) * 0.5))
+                .round() as i64
+                * 100
+            + (r.export_gold - r.import_cost) as i64 * 100;
+        let earnings = [
+            (count("farm") * 3. + count("bigFarm") * 12.) * harvest * price_food,
+            count("ranch") * 2. * price_food,
+            count("greenhouse") * 4. * price_food,
+            processed * 1.5 * price_food,
+            stalls * 2. * price_food,
+            brewing * 2.2 * price_food,
+            (cook * gas_ratio).round() * 0.6,
+            tech * 60. * education as f64 / 100.,
+            data * 40.,
+            mega,
+            ports * ship_steel * 5. * f64::from(t.policy.shipyard),
+            next.ships as f64 * 6.,
+        ];
+        let revenue = cash + earnings.iter().map(|q| q.round() as i64).sum::<i64>() * 100;
+        let power_service = if power < 0 {
+            sat(1. + power as f64 / (self.firms.len() + self.housing.roots.len()).max(1) as f64)
+        } else {
+            1.
+        };
+        Close {
+            opening_rates: [
+                0.12 * f64::from(t.policy.tax_r),
+                0.18 * tourist * (0.75 + 0.50 * sale) * commerce * f64::from(t.policy.tax_c),
+                0.15 * input_bonus * multiplier * steel_tax * fuel_tax * f64::from(t.policy.tax_i),
+            ]
+            .map(|x| x * t.tax as f64 / 100.),
+            jobs,
+            revenue,
+            report,
+            state: next,
+            goods: goods as i32,
+            food: surplus.round() as i32,
+            fuel: fuel.floor() as i32,
+            steel: steel.floor() as i32,
+            steel_used: ship_steel.round() as i32,
+            accelerated,
+            cycle: CycleInputs {
+                util: rate(staff, potential as f64),
+                fill,
+                power_service,
+                taxes,
+                stock: [goods / goods_cap, fuel / fuel_cap, steel / steel_cap],
+            },
+            industrial_employed: totals.get("factory").map_or(0., |x| x.1),
+        }
+    }
+}
+pub(super) struct Close {
+    pub opening_rates: [f64; 3],
+    pub jobs: i32,
+    pub revenue: i64,
+    pub report: MarketReport,
+    pub state: MarketState,
+    pub goods: i32,
+    pub food: i32,
+    pub fuel: i32,
+    pub steel: i32,
+    pub steel_used: i32,
+    pub accelerated: Vec<usize>,
+    cycle: CycleInputs,
+    pub industrial_employed: f64,
+}
+fn consume(stock: &mut f64, request: f64) -> f64 {
+    let n = request.max(0.).min(*stock);
+    *stock -= n;
+    n
+}
+struct Quota(i32);
+impl Quota {
+    fn take(&mut self, units: f64) -> i32 {
+        let n = (units.floor() as i32).clamp(0, self.0);
+        self.0 -= n;
+        n
+    }
+}
+struct CycleInputs {
+    util: f64,
+    fill: f64,
+    power_service: f64,
+    taxes: f64,
+    stock: [f64; 3],
+}
+
+impl Close {
+    pub(super) fn demand(&self, t: &Town, pop: i32, happy: i32, stores: i32) -> [i32; 3] {
+        t.market.demand(
+            &self.report,
+            pop,
+            self.jobs,
+            happy,
+            stores,
+            t.policy.industry_demand,
+        )
+    }
+    // L76519–47, L76554–59. No native night-city or detailed grid reserve
+    // snapshot: retain the neutral night term and use known power shortfalls.
+    pub(super) fn cycle(&mut self, net: i32) {
+        let c = &self.cycle;
+        let r = &self.report;
+        let s = &mut self.state;
+        let emp = r.employment;
+        let supply = r.supply.iter().sum::<f64>() / 6.;
+        let log = sat((r.logistics - 0.35) / 0.65);
+        let demand = fix(
+            0.24 * sat((r.purchasing - 0.45) / 0.85)
+                + 0.20 * emp
+                + 0.18 * sat(r.utilization / 1.05)
+                + 0.14 * r.supply[GOODS]
+                + 0.12 * r.supply[FOOD]
+                + 0.08 * sat((r.affordability - 0.55) / 0.65)
+                + 0.04 * 0.55,
+            1e4,
+        );
+        let production = fix(
+            c.util * 0.38 + c.fill * 0.20 + log * 0.18 + supply * 0.16 + c.power_service * 0.08,
+            1e4,
+        );
+        let stress = (1. - emp) * 0.34
+            + r.pressure * 0.28
+            + sat((r.living - 1.) / 0.38) * 0.20
+            + (1. - supply) * 0.18;
+        let inventory = c.stock.map(|x| sat((x - 0.72) / 0.60)).iter().sum::<f64>() / 3.;
+        let supply_stress =
+            (1. - supply) * 0.55 + (1. - log) * 0.25 + (1. - c.power_service) * 0.20;
+        let capacity = 0.30 * sat(r.vacancies / self.jobs.max(1) as f64)
+            + 0.28 * sat((r.occupancy - 0.92) / 0.08).max(r.pressure)
+            + 0.20 * (1. - c.power_service);
+        let fiscal = 0.50 + net as f64 / (c.taxes.abs() + (net as f64).abs()).max(30.) * 0.50;
+        let pulse = fix(
+            0.28 * (demand + production)
+                + emp * 0.20
+                + (1. - stress) * 0.12
+                + (1. - supply_stress) * 0.07
+                + fiscal * 0.05,
+            1e4,
+        );
+        let now = (demand + production + emp) / 3.;
+        let momentum = if s.history.is_empty() {
+            0.
+        } else {
+            fix(
+                now - s.history.iter().sum::<f64>() / s.history.len() as f64,
+                1e4,
+            )
+        };
+        if s.history.len() == 7 {
+            s.history.remove(0);
+        }
+        s.history.push(fix(now, 1e6));
+        let emergency = c.power_service < 0.45 || emp < 0.45 || pulse < 0.25;
+        let weak = matches!(s.cycle, 3 | 4);
+        let want = if emergency {
+            4
+        } else if weak
+            && pulse > 0.48
+            && demand > 0.46
+            && production > 0.46
+            && emp > 0.70
+            && (momentum > 0.008 || pulse > 0.62)
+        {
+            5
+        } else if s.cycle == 5 && momentum > 0.008 && pulse > 0.66 && emp > 0.82 {
+            1
+        } else if demand > 0.76
+            && production > 0.68
+            && emp > 0.88
+            && (capacity > 0.56 || stress > 0.48)
+        {
+            2
+        } else if pulse < 0.42 || (demand < 0.42 && production < 0.50) || emp < 0.68 {
+            4
+        } else if pulse < 0.56 || momentum < -0.035 || inventory > 0.67 || supply_stress > 0.62 {
+            3
+        } else if !weak
+            && demand > 0.66
+            && production > 0.62
+            && emp > 0.82
+            && momentum >= -0.020
+            && stress < 0.58
+        {
+            1
+        } else {
+            0
+        };
+        if s.grace > 0 || s.cycle == want {
+            s.grace = s.grace.saturating_sub(1);
+            s.count = 0;
+            s.candidate = s.cycle;
+        } else {
+            s.count = if s.candidate == want { s.count + 1 } else { 1 };
+            s.candidate = want;
+            let confirm = if emergency {
+                3
+            } else {
+                [6, 7, 7, 5, 7, 6][want as usize]
+            };
+            if s.count >= confirm {
+                s.cycle = want;
+                s.count = 0;
+            }
+        }
+        self.report.cycle = s.cycle;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t793_milestones_and_star_rewards_settle_once() {
+        let mut s = MarketState::default();
+        assert_eq!(s.awards(49, 2), (0, 0));
+        assert_eq!(s.awards(50, 1), (300, 500));
+        assert_eq!(s.awards(120, 1), (0, 0));
+        let mut loaded: MarketState =
+            serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(loaded.valid());
+        assert_eq!(loaded.awards(50, 1), (0, 0));
+        assert_eq!(loaded.awards(900, 3), (600, 1500));
+        assert_eq!(loaded.awards(900, 2), (1000, 0));
+        assert_eq!(loaded.awards(900, 3), (1600, 0));
+        assert_eq!(loaded.awards(900, 2), (0, 0));
+    }
+    #[test]
+    fn t482_price_waves_and_trade_quota() {
+        assert_eq!(prices(1, 0), [1.063, 1.111, 1.022, 0.969, 0.938, 0.969]);
+        assert_eq!(prices(301, 3), [1.144, 1.004, 1.043, 0.883, 1.088, 1.05]);
+        let mut q = Quota(4);
+        assert_eq!(
+            (q.take(-3.), q.take(2.9), q.take(7.), q.take(1.)),
+            (0, 2, 2, 0)
+        );
+    }
+    #[test]
+    fn t481_empty_market_matches_both_h02_first_closes() {
+        // Local reference capture of 24 roads and 88 empty zones for seeds
+        // 777 and 22. Day 2: signed R=.18775, C=-.5, I=0, no opening staff.
+        for seed in [777, 22] {
+            let t = Town::generate(72, seed, 1);
+            let c = Census {
+                roads: 24,
+                ..Census::default()
+            };
+            let close = c.settle(&t, 0, 0, 60, (0, 0, 75));
+            let r = &close.report;
+            assert_eq!((r.workers, r.employed, r.wage), (1, 0., 0.55));
+            assert_eq!((r.goods_cap, r.capacity, r.retail_capacity), (60, 3, 0.));
+            assert_eq!(close.demand(&t, 0, 60, 20), [59, 25, 50]);
+            assert_eq!(r.imports[STEEL], 3);
+            assert_eq!(r.import_cost, 9);
+        }
+    }
+    #[test]
+    fn t482_imports_prioritize_meals_and_respect_insolvency() {
+        let mut t = Town::generate(72, 777, 1);
+        t.steel = 12; // prefill the safety stock so surplus capacity can feed factories
+        let c = Census {
+            roads: 16,
+            industry: 2,
+            commerce: 2,
+            ..Census::default()
+        };
+        let a = c.settle(&t, 20, 0, 60, (0, 0, 60));
+        assert_eq!(a.report.imports, [2, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            (a.report.goods_made, a.goods, a.report.remaining),
+            (2, 1, 0)
+        );
+        assert_eq!(a.report.import_cost, 5);
+        t.cash = -1;
+        let b = c.settle(&t, 20, 0, 60, (0, 0, 60));
+        assert_eq!(b.report.imports, [2, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            (b.report.goods_made, b.goods, b.report.remaining),
+            (0, 0, 0)
+        );
+        assert_eq!(b.report.import_cost, 6);
+        t.market.ordered_food = 2;
+        let next = c.settle(&t, 20, 0, 60, (0, 0, 60));
+        assert_eq!(next.report.imports[FOOD], 0);
+        assert_eq!(next.state.ordered_food, 0);
+    }
+    #[test]
+    fn t481_warehouse_saturation_and_last_day_signal() {
+        let mut state = MarketState {
+            ready: true,
+            capacity: 1.,
+            purchase: 0.8,
+            retail: 0.9,
+            goods_ratio: 1.,
+            multiplier: 0.7,
+            ..Default::default()
+        };
+        state.supply[GOODS] = 0.9;
+        let r = MarketReport {
+            employment: 0.95,
+            wage: 1.1,
+            ..Default::default()
+        };
+        assert_eq!(state.demand(&r, 6, 2, 60, 1, 0)[1..], [56, 29]);
+        state.capacity = 0.;
+        assert_eq!(state.demand(&r, 6, 2, 60, 1, 0)[1..], [75, 29]);
+    }
+    #[test]
+    fn t490_recession_confirmed_only_after_grace_and_replays() {
+        let mut t = Town::generate(72, 777, 1);
+        t.disasters = false;
+        for _ in 0..23 {
+            t.tick();
+        }
+        assert_eq!((t.market.cycle, t.market.count), (0, 2));
+        let mut loaded: Town = serde_json::from_slice(&serde_json::to_vec(&t).unwrap()).unwrap();
+        assert!(loaded.validate());
+        loaded.tick();
+        t.tick();
+        assert_eq!(loaded.market.cycle, 4);
+        assert_eq!(
+            serde_json::to_vec(&loaded).unwrap(),
+            serde_json::to_vec(&t).unwrap()
+        );
+        loaded.market.occ[0] = 1.5;
+        assert!(!loaded.validate());
+    }
+}

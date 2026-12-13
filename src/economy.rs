@@ -29,6 +29,17 @@ struct Snapshot {
     partners: i32,
     education: i32,
     risk: [i32; 2],
+    workers: i32,
+    filled: i32,
+    vacant: i32,
+    wage: f64,
+    purchasing: f64,
+    living: f64,
+    volume: i32,
+    limit: i32,
+    trade_balance: i32,
+    goods_cap: i32,
+    cycle: u8,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -91,9 +102,24 @@ impl Economy {
             food: t.food,
             education: s.education,
             exports: s.export,
+            imports: s.market.imports[0],
+            workers: s.market.workers,
+            filled: s.market.employed.round() as i32,
+            vacant: s.market.vacancies.round() as i32,
+            wage: s.market.wage,
+            purchasing: s.market.purchasing,
+            living: s.market.living,
+            volume: s.market.capacity - s.market.remaining,
+            limit: s.market.capacity,
+            trade_balance: s.market.export_gold - s.market.import_cost,
+            goods_cap: if t.n == crate::sim::N {
+                100
+            } else {
+                s.market.goods_cap
+            },
+            cycle: s.market.cycle,
             ..Default::default()
         };
-        let mut harvest = 0;
         for i in t.occupied() {
             let cell = t.cells[i];
             if cell.kind == Kind::Home && cell.level > 0 {
@@ -119,14 +145,6 @@ impl Economy {
                 if e.class == Class::Housing {
                     v.homes += 1;
                 }
-                if e.class == Class::Food {
-                    let pct = if e.id == "greenhouse" {
-                        100
-                    } else {
-                        [100, 115, 130, 50][t.season()]
-                    };
-                    harvest += e.value.max(0) * pct / 100;
-                }
                 if matches!(
                     e.id,
                     "tradepost"
@@ -140,23 +158,32 @@ impl Economy {
                 }
             }
         }
-        // Food import estimate follows sim/daily. Feedstock is excluded.
-        if t.hazard_days[7] > 0 {
-            harvest /= 2;
-        }
-        let need = (s.pop + 9) / 10 + (s.tourists + 159) / 160;
-        let shortage = (need - t.food - harvest).max(0);
-        v.imports = shortage.min(3 + 15 * v.partners);
+        // The 20x20 scenario predates the market and assigns one worker per resident.
+        let hungry = if t.n == crate::sim::N {
+            v.workers = s.pop;
+            v.filled = s.pop.min(s.jobs);
+            v.vacant = (s.jobs - s.pop).max(0);
+            v.wage = 1.;
+            v.purchasing = 1.;
+            v.living = 1.;
+            v.limit = 3;
+            let shortage = ((s.pop + 9) / 10 - t.food).max(0);
+            v.imports = shortage.min(v.limit);
+            v.volume = v.imports;
+            shortage > v.imports
+        } else {
+            s.market.supply[0] < 1.
+        };
         // Stress indices are local estimates rather than individual credit files.
         let pressure = 10 * i32::from(t.debt > 0) + 10 * i32::from(s.income < 0);
         v.risk = [
-            (percent((s.pop - s.jobs).max(0), s.pop) / 2
+            (percent((v.workers - v.filled).max(0), v.workers) / 2
                 + (100 - s.happy) / 3
-                + 20 * i32::from(shortage > v.imports)
+                + 20 * i32::from(hungry)
                 + pressure)
                 .clamp(0, 100),
             (s.traffic / 3
-                + percent((s.jobs - s.pop).max(0), s.jobs) / 3
+                + percent(v.vacant, v.jobs) / 3
                 + 20 * i32::from(t.goods == 0)
                 + pressure
                 - percent(v.trained, v.firms) / 5)
@@ -219,8 +246,8 @@ impl Economy {
                     return Err("已達試辦上限 512 家");
                 }
                 let output = 6 + v.education.clamp(0, 100) / 20;
-                if t.goods > 100 - output {
-                    return Err("商品基礎庫存空間不足");
+                if t.goods > v.goods_cap - output {
+                    return Err("商品庫存空間不足");
                 }
                 if !self.adopted.insert(i) {
                     return Err("此企業已參與");
@@ -231,10 +258,19 @@ impl Economy {
                 if v.partners == 0 {
                     return Err("先接通貿易站、貨運站或港口");
                 }
-                if t.food > 88 {
-                    return Err("糧食基礎庫存空間不足");
+                if (if t.n == crate::sim::N {
+                    t.food
+                } else {
+                    t.market.ordered_food
+                }) > 88
+                {
+                    return Err("待到貨糧食空間不足");
                 }
-                t.food += 12;
+                if t.n == crate::sim::N {
+                    t.food += 12
+                } else {
+                    t.market.ordered_food += 12;
+                }
             }
             2 => {
                 let i = v.home.ok_or("需要已接通水電的空住宅用地")?;
@@ -251,16 +287,25 @@ impl Economy {
                     if v.population == 0 {
                         return Err("尚無居民可申貸");
                     }
-                    if t.food > 94 {
-                        return Err("糧食基礎庫存空間不足");
+                    if (if t.n == crate::sim::N {
+                        t.food
+                    } else {
+                        t.market.ordered_food
+                    }) > 94
+                    {
+                        return Err("待到貨糧食空間不足");
                     }
-                    t.food += 6;
+                    if t.n == crate::sim::N {
+                        t.food += 6
+                    } else {
+                        t.market.ordered_food += 6;
+                    }
                 } else {
                     if v.firms == 0 {
                         return Err("需要水電正常的營業企業");
                     }
-                    if t.goods > 88 {
-                        return Err("商品基礎庫存空間不足");
+                    if t.goods > v.goods_cap - 12 {
+                        return Err("商品庫存空間不足");
                     }
                     t.goods += 12;
                 }
@@ -272,7 +317,7 @@ impl Economy {
         t.cash -= price;
         Ok([
             "已輔導一家企業，商品入庫",
-            "供應夥伴已交付 12 糧食",
+            "已採購 12 糧食",
             "空住宅已完工，居民入住",
             "家戶獲 6 糧食，每日應還 $10",
             "企業獲 12 商品，每日應還 $20",
@@ -343,21 +388,21 @@ impl Economy {
             (
                 "供應夥伴",
                 format!(
-                    "貿易據點 {}    估計進糧 {}    出口 {}",
-                    v.partners, v.imports, v.exports
+                    "運量 {}/{}　進糧 {}　出口 {}　淨額 ${:+}",
+                    v.volume, v.limit, v.imports, v.exports, v.trade_balance
                 ),
-                format!("糧食庫存 {}    採購需接通貿易據點", v.food),
+                format!("據點 {}　日餘糧 {}　採購下次結算", v.partners, v.food),
                 percent(v.imports, v.imports + v.food),
             ),
             (
                 "居民安置",
                 format!(
-                    "人口 {}    淨變動 {:+}    工作 {}",
-                    v.population, self.change, v.jobs
+                    "勞動 {}　就業 {}　職缺 {}　工資 {:.2}",
+                    v.workers, v.filled, v.vacant, v.wage
                 ),
                 format!(
-                    "住宅 {}    可安置 {}    已扶助 {} 棟",
-                    v.homes, v.vacancies, self.rehoused
+                    "人口 {} ({:+})　住宅 {}　可安置 {}",
+                    v.population, self.change, v.homes, v.vacancies
                 ),
                 percent(v.homes, v.homes + v.vacancies),
             ),
@@ -422,6 +467,12 @@ impl Economy {
             );
         }
         let y = if narrow { 758 } else { 660 };
+        let market_summary = format!(
+            "{}　購買力 {:.2}　生活費 {:.2}　糧食下期入帳",
+            ["平穩", "擴張", "過熱", "放緩", "衰退", "復甦"][v.cycle as usize],
+            v.purchasing,
+            v.living
+        );
         f.draw(
             p,
             18,
@@ -429,7 +480,7 @@ impl Economy {
             body,
             gold,
             if self.notice.is_empty() {
-                "信用壓力達 60% 或對象消失，當期損失"
+                &market_summary
             } else {
                 &self.notice
             },

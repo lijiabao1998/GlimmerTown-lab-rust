@@ -330,8 +330,8 @@ pub fn widgets(g: &Game) -> Vec<Button> {
                 format!("{}x", SPEEDS[g.speed])
             };
             if small {
-                btn!(312, 5, 72, 29, speed, Speed, true);
-                btn!(309, 36, 75, 28, "更多", Open(Page::More), false);
+                btn!(312, 3, 74, 27, speed, Speed, true);
+                btn!(312, 32, 74, 27, "更多", Open(Page::More), false);
                 btn!(
                     300,
                     152,
@@ -341,8 +341,8 @@ pub fn widgets(g: &Game) -> Vec<Button> {
                     Open(Page::Layers),
                     false
                 );
-                btn!(338, 370, 44, 45, "+", Zoom(1), false);
-                btn!(338, 420, 44, 45, "-", Zoom(-1), false);
+                btn!(341, 395, 44, 43, "+", Zoom(1), false);
+                btn!(341, 441, 44, 43, "-", Zoom(-1), false);
                 for (i, (label, act)) in [
                     ("檢視", Select(None)),
                     ("拆除", Select(Some(Clear))),
@@ -592,6 +592,20 @@ pub fn widgets(g: &Game) -> Vec<Button> {
         }
         Page::Inspect => {
             if let Some(i) = g.selected {
+                if g.state.town.damaged(g.state.town.anchor(i)) {
+                    for (n, label) in ["修復建物", "進口零件", "臨時搶修"].iter().enumerate()
+                    {
+                        btn!(
+                            224 + n as i32 * 276,
+                            463,
+                            254,
+                            52,
+                            label,
+                            RestoreSite(n as u8),
+                            false
+                        );
+                    }
+                }
                 btn!(224, 537, 254, 52, "居民履歷", Ledger(0), false);
                 btn!(500, 537, 254, 52, "地圖定位", Follow(i), false);
                 btn!(776, 537, 254, 52, "交通營運", Ledger(2), false);
@@ -731,6 +745,9 @@ pub fn widgets(g: &Game) -> Vec<Button> {
 fn draw_buttons(p: &mut Canvas, f: &mut Type, g: &Game) {
     let mut tip = None;
     for b in widgets(g) {
+        if g.page == Page::City && g.narrow && mobile::city_button(p, f, g, &b) {
+            continue;
+        }
         let hot = g.pointer.is_some_and(|(x, y)| b.contains(x, y));
         let edge = if b.active {
             GOLD
@@ -886,6 +903,8 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
     );
     let cash = if t.sandbox {
         "沙盒".into()
+    } else if (1000..=999999).contains(&t.cash) {
+        format!("${},{:03}", t.cash / 1000, t.cash % 1000)
     } else if t.cash > 999999 {
         format!("${:.1}M", t.cash as f32 / 1e6)
     } else {
@@ -893,18 +912,7 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
     };
     p.rect(0, 0, p.w, if small { 66 } else { 75 }, NAVY);
     if small {
-        f.draw(p, 9, 9, 15, GOLD, &cash);
-        f.draw(p, 105, 9, 15, PAPER, &format!("人口 {}", s.pop));
-        f.draw(p, 223, 9, 15, GREEN, &format!("幸福 {}%", s.happy));
-        f.draw(p, 10, 40, 15, PAPER, &calendar);
-        f.draw(
-            p,
-            158,
-            40,
-            15,
-            GOLD,
-            &format!("{}  {:02}時", name(g.tool), g.state.hour as i32),
-        );
+        mobile::status(p, f, g, &cash, &calendar);
         panel(p, 3, 773, 384, 65);
     } else {
         for (x, w, label, c) in [
@@ -915,8 +923,53 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
             (444, 69, format!("★ {}", goals::stars(s)), GOLD),
             (518, 158, calendar, PAPER),
         ] {
-            p.panel(x, 6, w, 30, TILE);
-            center(p, f, x + w / 2, 12, 15, c, &label);
+            p.panel(x, 6, w, 28, LINE);
+            p.panel(x + 1, 7, w - 2, 26, 0x171f37);
+            let yy = 19;
+            let h = x + 13;
+            match x {
+                8 => {
+                    p.ellipse(h, yy + 1, 5, 6, 0xcb8338);
+                    p.rect(h - 2, yy - 6, 5, 2, GOLD);
+                    p.rect(h - 1, yy, 3, 4, 0xffdc73);
+                }
+                115 | 233 => {
+                    let ink = if x == 115 { 0xb49bda } else { 0xd4a287 };
+                    if x == 115 {
+                        p.ellipse(h, yy - 3, 3, 3, ink);
+                        p.panel(h - 5, yy, 11, 6, ink);
+                    } else {
+                        p.rect(h - 2, yy - 5, 5, 3, ink);
+                        p.rect(h - 6, yy - 3, 13, 9, ink);
+                        p.rect(h - 6, yy + 1, 13, 1, 0x785441);
+                    }
+                }
+                347 => {
+                    p.ellipse(h, yy, 6, 6, GOLD);
+                    for j in [-2, 2] {
+                        p.rect(h + j, yy - 2, 1, 2, NAVY);
+                    }
+                    p.rect(h - 2, yy + 2, 5, 1, NAVY);
+                }
+                518 => {
+                    p.rect(h, yy, 2, 7, 0x91c967);
+                    p.ellipse(h - 2, yy - 2, 4, 2, 0xa1d973);
+                    p.ellipse(h + 4, yy - 3, 4, 2, 0xd2ed86);
+                }
+                _ => {}
+            }
+            let left = if x == 444 { 0 } else { 15 };
+            let text = if x == 444 && goals::stars(s) == 0 {
+                "★ –"
+            } else {
+                &label
+            };
+            let size = if text_width(text, 14) > w - 8 - left {
+                12
+            } else {
+                14
+            };
+            center(p, f, x + (w + left) / 2, 12, size, c, text);
         }
         let status = format!(
             "{:02}:{:02}    電 {:+}    水 {:+}    日收支 {:+}",
@@ -1006,6 +1059,18 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
             &format!("{} 格   預估 ${}", g.preview.len(), g.preview_cost),
         );
     }
+    if t.day == 1
+        && g.seconds >= g.expires
+        && g.preview.is_empty()
+        && g.tool.is_none()
+        && !g.state.name.is_empty()
+    {
+        let greeting = format!("歡迎來到「{}」", shorten(&g.state.name, 12));
+        let width = text_width(&greeting, 13) + 28;
+        let top = if small { 700 } else { 651 };
+        p.panel((p.w - width) / 2, top, width, 27, 0x192436);
+        center(p, f, p.w / 2, top + 6, 13, GOLD, &greeting);
+    }
     if g.prefs.hints && g.seconds >= g.expires && g.preview.is_empty() {
         let hint = match g.tool {
             None if g.state.goal.mode != Mode::Free => g.state.goal.title(),
@@ -1022,15 +1087,21 @@ fn city(p: &mut Canvas, f: &mut Type, g: &Game) {
             }
             _ => format!("{}    {}", name(g.tool), price(g, g.tool)),
         };
-        let width = if small { 285 } else { 520 };
+        let width = if small {
+            285
+        } else {
+            (text_width(&hint, 14) + 64).clamp(288, 510)
+        };
+        let top = if small { 69 } else { 80 };
         let x = if small { 7 } else { (p.w - width) / 2 };
-        panel(p, x, 82, width, 35);
+        p.panel(x, top, width, 32, LINE);
+        p.panel(x + 1, top + 1, width - 2, 30, 0x171f37);
         center(
             p,
             f,
             x + width / 2,
-            90,
-            if small { 13 } else { 16 },
+            top + 8,
+            if small { 13 } else { 14 },
             GOLD,
             &shorten(&hint, if small { 20 } else { 30 }),
         );
@@ -1382,7 +1453,8 @@ fn overlay(p: &mut Canvas, f: &mut Type, g: &Game) {
                                 _ => "一般",
                             }
                         ),
-                        format!("修復剩餘 {} 天", t.incidents.get(&i).copied().unwrap_or(0)),
+                        t.repair_status(t.anchor(i))
+                            .unwrap_or_else(|| "無待修項目".to_owned()),
                     ],
                 );
             }

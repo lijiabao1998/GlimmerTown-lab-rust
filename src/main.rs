@@ -60,6 +60,10 @@ struct Smoke {
 
 fn main() -> AppExit {
     let arg = |name: &str| std::env::args().any(|a| a == name);
+    if arg("--audio-check") {
+        audio::audit().expect("audio check");
+        return AppExit::Success;
+    }
     if arg("--survey") {
         audit::survey().expect("map size survey");
         return AppExit::Success;
@@ -759,7 +763,7 @@ fn smoke_run(mut smoke: ResMut<Smoke>, mut session: ResMut<Session>, mut command
             let path = std::path::Path::new("target/aligned/smoke.json");
             archive::save(path, g.state.clone()).unwrap();
             let loaded = archive::load(path).unwrap();
-            assert_eq!(loaded.town.stats().pop, s.pop);
+            assert_eq!(loaded.town.reported_stats().pop, s.pop);
             assert_eq!(loaded.town.day, g.state.town.day);
             g.point(None);
             g.view.zoom_by(-1, 640, 400);

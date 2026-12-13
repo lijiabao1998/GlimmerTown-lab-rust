@@ -23,16 +23,16 @@ const DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
 /// Mulberry32. Arithmetic wraps in u32, but interpolation is double precision.
 /// Converting a random number to f32 *before* interpolation is intentional.
-struct Stream(u32);
+pub(crate) struct Stream(pub u32);
 impl Stream {
-    fn unit(&mut self) -> f64 {
+    pub(crate) fn unit(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x6d2b79f5);
         let x = self.0;
         let y = (x ^ (x >> 15)).wrapping_mul(x | 1);
         let z = y ^ y.wrapping_add((y ^ (y >> 7)).wrapping_mul(y | 61));
         f64::from(z ^ (z >> 14)) / 4294967296.0
     }
-    fn choice(&mut self, n: usize) -> usize {
+    pub(crate) fn choice(&mut self, n: usize) -> usize {
         (self.unit() * n as f64) as usize
     }
 }
@@ -139,6 +139,7 @@ pub struct Detail {
     pub feature: u8,
 }
 struct Region {
+    cursor: u32,
     cells: Vec<Cell>,
     focus: usize,
     wet: usize,
@@ -224,6 +225,7 @@ fn region(n: usize, seed: u32) -> Region {
         }
     }
     Region {
+        cursor: r.0,
         cells,
         focus,
         wet,
@@ -273,12 +275,12 @@ pub fn spawn(cells: &[Cell], n: usize, seed: u32) -> usize {
     map.focus
 }
 
-pub fn generate_with_seed(n: usize, mut seed: u32) -> (Vec<Cell>, u32) {
+pub(crate) fn generate_with_seed(n: usize, mut seed: u32) -> (Vec<Cell>, u32, Stream) {
     for attempt in 0..40 {
         let map = region(n, seed);
         if attempt == 39 || (map.wet * 100 > 6 * n * n && map.wet * 100 < 42 * n * n) {
             remember(n, seed, map.focus, map.details);
-            return (map.cells, seed);
+            return (map.cells, seed, Stream(map.cursor));
         }
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
     }
@@ -326,7 +328,7 @@ mod tests {
             (1000, 7, 4137948498, 284032),
         ];
         for (n, seed, expected, start) in fixtures {
-            let (cells, actual_seed) = generate_with_seed(n, seed);
+            let (cells, actual_seed, _) = generate_with_seed(n, seed);
             assert_eq!(seed, actual_seed);
             let mut counts = [0; 6];
             let mut hash = 2166136261u32;
@@ -353,7 +355,7 @@ mod tests {
     }
     #[test]
     fn resources_are_deterministic_and_skip_water() {
-        let (cells, seed) = generate_with_seed(108, 42);
+        let (cells, seed, _) = generate_with_seed(108, 42);
         let deposits = resources(108, seed, &cells);
         assert_eq!(deposits, resources(108, seed, &cells));
         assert!(deposits.contains(&1) && deposits.contains(&2));

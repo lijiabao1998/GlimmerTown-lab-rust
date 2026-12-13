@@ -1,6 +1,8 @@
 //! Samples residents independently from population accounting. Their histories
 //! never consume the town's random stream or create extra workers or shoppers.
+mod motion;
 mod panel;
+pub(crate) use transit::RouteImport;
 mod transit;
 
 use crate::{
@@ -63,6 +65,8 @@ struct Resident {
     departed: Option<u32>,
     log: VecDeque<Record>,
     commute: Vec<usize>,
+    #[serde(skip)]
+    motion: motion::Motion,
 }
 
 impl Resident {
@@ -134,12 +138,25 @@ fn class(k: Kind) -> Option<Class> {
     }
 }
 
+// Basic zones can house residents and staff businesses on electricity alone.
+// The water penalty affects capacity, not whether the parcel exists.
+fn active_site(t: &Town, s: &Stats, i: usize) -> bool {
+    s.served[i]
+        || (s.powered.contains(&i)
+            && matches!(
+                t.cells[i].kind,
+                Kind::Home | Kind::Shop | Kind::Factory | Kind::Office
+            ))
+}
+
 fn places(town: &Town, stats: &Stats) -> (Vec<usize>, Vec<usize>) {
     let mut homes = Vec::new();
     let mut work = Vec::new();
     for i in town.occupied() {
         let tile = town.cells[i];
-        if !stats.served[i] || (tile.level == 0 && !matches!(tile.kind, Kind::Project(_))) {
+        if !active_site(town, stats, i)
+            || (tile.level == 0 && !matches!(tile.kind, Kind::Project(_)))
+        {
             continue;
         }
         match class(tile.kind) {
@@ -178,6 +195,7 @@ fn sample(id: u32, seed: u32, home: usize) -> Resident {
         departed: None,
         log: VecDeque::new(),
         commute: Vec::new(),
+        motion: motion::Motion::default(),
     }
 }
 
@@ -224,7 +242,7 @@ impl Life {
                 .all(|r| ids.contains(&r.person) && valid(r))
     }
     pub fn tick(&mut self, town: &Town, stats: &Stats) {
-        self.refresh(town, stats);
+        self.network.update(town, stats);
         let day = town.day;
         if self.last_day == day {
             return;
@@ -339,7 +357,9 @@ impl Life {
             if let Some(w) = p.work
                 && (p.commute.is_empty()
                     || (day.wrapping_add(p.id)).is_multiple_of(7)
-                    || p.commute.iter().any(|&i| !town.cells[i].kind.is_road()))
+                    || p.commute
+                        .iter()
+                        .any(|&i| !town.cells[i].kind.is_road() || town.road_closed(i)))
             {
                 p.commute = transit::walk(town, p.home, w);
             }
@@ -401,6 +421,7 @@ impl Life {
     }
     pub fn refresh(&mut self, town: &Town, stats: &Stats) {
         self.network.update(town, stats);
+        self.reroute(town, stats);
     }
     pub fn route_point(&mut self, id: &str, i: usize, town: &Town) -> Result<String, String> {
         let mode = Mode::parse(id).ok_or("請選擇交通路線")?;
@@ -430,6 +451,7 @@ impl Life {
             })
             .map(|l| (l.mode as u8, l.path.as_slice(), l.stations.as_slice()))
     }
+    #[cfg(test)]
     pub fn map_commutes(&self) -> impl Iterator<Item = &[usize]> {
         self.people
             .iter()

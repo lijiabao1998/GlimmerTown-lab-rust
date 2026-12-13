@@ -2,7 +2,7 @@
 setlocal
 pushd "%~dp0" || exit /b 1
 set "mode="
-for %%m in (--smoke --mobile-smoke --gallery --portrait --survey) do if /i "%~1"=="%%m" set "mode=%%m"
+for %%m in (--smoke --mobile-smoke --gallery --portrait --survey --audio-check) do if /i "%~1"=="%%m" set "mode=%%m"
 if exist "target\debug\glimmer-town-lab-rust.exe" (
     "target\debug\glimmer-town-lab-rust.exe" %mode%
 ) else (

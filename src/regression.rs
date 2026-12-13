@@ -61,7 +61,7 @@ fn report(label: &str, g: &Game) {
     let t = &g.state.town;
     let (buildings, shops, upgraded) = counts(t);
     println!(
-        "{label} seed={} day={} pop={} money={} demand_0_to_100={:?} buildings={buildings} shops={shops} upgraded={upgraded} active_shops={} traffic={} routes={} riders={} trips={}",
+        "{label} seed={} day={} pop={} money={} demand_0_to_100={:?} buildings={buildings} shops={shops} upgraded={upgraded} active_shops={} traffic={} routes={} riders={} animated_commutes={}",
         t.seed,
         t.day,
         g.stats.pop,
@@ -142,6 +142,23 @@ fn h02_d07_commercial_cold_start_30_days() {
         g.refresh();
         let mut tower_day = None;
         let mut first_retail = None;
+        let trace = |g: &Game| {
+            let m = &g.stats.market;
+            println!(
+                "TRACE,{seed},{},{},{},{},{},{:.2},{:.2},{:.4},{:.4},{:.2},{:.1}",
+                g.state.town.day,
+                g.state.town.cash,
+                g.stats.pop,
+                g.stats.jobs,
+                m.workers,
+                m.employed,
+                m.vacancies,
+                m.employment,
+                m.wage,
+                m.retail_capacity,
+                g.state.life.od_count(&g.state.town, &g.stats)
+            );
+        };
         for elapsed in 0..30 {
             let t = &mut g.state.town;
             assert_eq!(t.day, elapsed + 1);
@@ -150,6 +167,10 @@ fn h02_d07_commercial_cold_start_30_days() {
                 tower_day = Some(t.day);
             }
             g.refresh();
+            if elapsed == 0 {
+                trace(&g);
+                assert_eq!(g.state.town.cash, if seed == 777 { 968 } else { 972 });
+            }
             if g.stats.shops == 0 {
                 // The web probe reports [-1,+1]. The native bar is [0,100]
                 // and rounds via integer arithmetic, within one display point.
@@ -167,7 +188,54 @@ fn h02_d07_commercial_cold_start_30_days() {
             if g.stats.shops > 0 && first_retail.is_none() {
                 first_retail = Some(elapsed + 2);
             }
+            let city = &g.state.town;
+            if elapsed == 0 {
+                let actual: Vec<_> = city
+                    .occupied()
+                    .filter(|&i| {
+                        city.cells[i].level > 0
+                            && matches!(city.cells[i].kind, Home | Shop | Factory)
+                    })
+                    .collect();
+                let expected = if seed == 777 {
+                    vec![2560, 2772, 2834]
+                } else {
+                    vec![2906, 2919, 3195]
+                };
+                assert_eq!(actual, expected);
+                assert!(
+                    g.stats.market.residents.is_empty()
+                        && g.stats.market.active_positions.is_empty()
+                );
+                assert_eq!(
+                    city.cash,
+                    if seed == 777 { 954 } else { 957 },
+                    "first settlement includes the opening tax"
+                );
+                assert_eq!(
+                    (g.stats.pop, g.stats.jobs),
+                    (0, 0),
+                    "new buildings enter the next census"
+                );
+                let restored = decode(&encode(&g.state));
+                assert_eq!(restored.town.reported_stats().pop, 0);
+                assert_eq!(restored.town.reported_stats().income, g.stats.income);
+                assert!(restored.town.stats().pop > 0);
+            }
+            let (start, count) = if seed == 777 {
+                (3408212946u32, 130)
+            } else {
+                (842988011, 136)
+            };
+            println!("RANDOM,{seed},{},{}", city.day, city.sequence.state);
+            if elapsed == 0 {
+                assert_eq!(
+                    city.sequence.state,
+                    start.wrapping_add(0x6d2b79f5u32.wrapping_mul(count + 3))
+                );
+            }
             report("H02", &g);
+            trace(&g);
         }
         let (total, shops, upgraded) = counts(&g.state.town);
         println!(
@@ -513,7 +581,7 @@ fn travel(s: &State, label: &str) -> Vec<Vec<usize>> {
         .collect::<Vec<_>>();
     let stats = s.town.stats();
     println!(
-        "E07 {label} path_lengths={:?} traffic={} safety={} riders={} trips={}",
+        "E07 {label} path_lengths={:?} traffic={} safety={} riders={} animated_commutes={}",
         routes.iter().map(Vec::len).collect::<Vec<_>>(),
         stats.traffic,
         stats.safety,

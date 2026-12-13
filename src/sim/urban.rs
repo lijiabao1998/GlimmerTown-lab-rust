@@ -1,4 +1,4 @@
-//! Multi-parcel redevelopment and temporary emergency closures.
+//! Multi-parcel redevelopment, weather, and persistent disaster effects.
 use super::daily::{CLINIC, FIRE, POLICE, roll};
 use super::*;
 
@@ -62,6 +62,7 @@ impl Town {
         if footprint(root, self.n, size).any(|i| {
             let c = self.cells[i];
             !(c.kind == k || c.kind == Park || c == Cell::flat(Grass))
+                || self.check_debris(i, k).is_err()
                 || self.tower_root(i).is_some()
                 || self.layers(i).iter().any(|&id| {
                     matches!(
@@ -76,7 +77,7 @@ impl Town {
             self.cells[i] = Cell { kind: k, level: 3 };
             self.sites.remove(&i);
             self.established.remove(&i);
-            self.incidents.remove(&i);
+            self.forget_damage(i);
         }
         self.sites.insert(root);
         self.towers.insert(root, size);
@@ -178,172 +179,546 @@ impl Town {
         }
     }
 
-    /// The public trigger is a sandbox control. Natural incidents use the
-    /// same response model but obey the player's difficulty and disaster switch.
+    /// Manual controls use the same disaster gates as the reference sandbox.
     pub fn trigger(&mut self, kind: usize) -> bool {
-        if !self.sandbox || kind >= DISASTERS.len() {
+        if !self.sandbox || kind >= DISASTERS.len() || (!self.disasters && kind != 2) {
             return false;
         }
-        self.incident(kind, &self.stats())
+        self.incident(kind, &self.stats(), true)
     }
 
-    fn incident(&mut self, kind: usize, s: &Stats) -> bool {
-        let n = self.n;
-        if matches!(kind, 7 | 8) {
-            self.hazard_days[kind] = if kind == 7 { 14 } else { 7 };
-            self.weather = if kind == 7 { 4 } else { 2 };
-            self.note(if kind == 7 {
-                "乾旱，供水與農產降低"
-            } else {
-                "暴風雪，運輸與供電降載"
-            });
-            return true;
+    fn vulnerable(&self, i: usize) -> bool {
+        let c = self.cells[i];
+        matches!(c.kind, Home | Shop | Factory)
+            && c.level > 0
+            && self.tower_root(i).is_none()
+            && !self.recovery.ruins.contains(&i)
+    }
+    // T364. A shelter only protects homes. The two protections multiply.
+    fn protection(&self, i: usize) -> (u32, bool) {
+        let (mut center, mut shelter) = (false, false);
+        for j in around(i, self.n, 1, 10) {
+            match self.cells[j].kind.id() {
+                "disasterCenter" if self.availability(j) > 0.15 => center = true,
+                "shelterPark" if self.cells[i].kind == Home && self.availability(j) > 0.15 => {
+                    shelter |= (i % self.n).abs_diff(j % self.n) <= 7
+                        && (i / self.n).abs_diff(j / self.n) <= 7
+                }
+                _ => {}
+            }
         }
-        let Some(epicenter) = self
-            .occupied()
-            .filter(|&i| {
-                let c = self.cells[i];
-                if c.kind.is_road()
-                    || c.kind == Park
-                    || self.incidents.contains_key(&i)
-                    || (c.kind.zone().is_some() && c.level == 0)
-                {
+        (
+            (if center { 60 } else { 100 }) * (if shelter { 55 } else { 100 }),
+            center,
+        )
+    }
+    fn blocked(&self, i: usize, salt: u32) -> bool {
+        self.vulnerable(i) && roll(self.seed, salt, i) % 10_000 >= self.protection(i).0
+    }
+    fn ignite(&mut self, i: usize) {
+        if self.vulnerable(i) {
+            self.recovery.fires.entry(i).or_insert(1);
+            self.hazard_days[2] = 4;
+            self.sync_incident(i);
+        }
+    }
+    fn destroy(&mut self, i: usize) {
+        if self.cells[i].kind == Tree {
+            self.cells[i] = self.cells[i].ground();
+        }
+        if !self.vulnerable(i) {
+            return;
+        }
+        self.forget_damage(i);
+        self.ailments.remove(&i);
+        self.access_jobs.remove(&i);
+        self.cells[i].level = 0;
+        self.established.remove(&i);
+        self.styles.remove(&i);
+        self.recovery.ruins.insert(i);
+        self.sync_incident(i);
+        if self.policy.insurance {
+            self.cash = self.cash.saturating_add(35);
+            self.recovery.claims = self.recovery.claims.saturating_add(1);
+        }
+    }
+    fn meteor(&mut self, i: usize) {
+        let mut count = 0;
+        for j in around(i, self.n, 1, 2) {
+            if count < 3 && self.damage(j, 4) {
+                count += 1;
+            }
+            if !self.blocked(j, 36483) {
+                self.destroy(j);
+            }
+        }
+        if self.recovery.ruins.remove(&i) {
+            self.incidents.remove(&i);
+            self.sites.remove(&i);
+            self.cells[i] = self.ground.remove(&i).unwrap_or_else(|| Cell::flat(Grass));
+        }
+        self.recovery.craters.insert(i);
+        self.note(&format!(
+            "隕石坑 ({},{})，持續引燃鄰近建物，請盡快剷平",
+            i % self.n + 1,
+            i / self.n + 1
+        ));
+    }
+    fn flood(&mut self, limit: usize) -> bool {
+        let mut count = 0;
+        let mut faults = 0;
+        for i in 0..self.cells.len() {
+            // Plain grass is implicit under most built lots.
+            let ground = if self.cells[i].kind.terrain() {
+                self.cells[i]
+            } else {
+                self.ground
+                    .get(&i)
+                    .copied()
+                    .unwrap_or_else(|| Cell::flat(Grass))
+            };
+            if !matches!(ground.kind, Grass | Tree)
+                || ground.level == 1
+                || self.has(i, "levee")
+                || self.recovery.flood.contains(&i)
+                || !around(i, self.n, 1, 1).any(|j| self.under(j).kind == Water)
+            {
+                continue;
+            }
+            self.recovery.flood.insert(i);
+            count += 1;
+            let root = self.anchor(i);
+            let k = self.cells[root].kind;
+            if faults < 3
+                && !k.is_road()
+                && self.damage(
+                    root,
+                    if k == Power || k.entry().is_some_and(|e| e.class == Class::Power) {
+                        3
+                    } else {
+                        2
+                    },
+                )
+            {
+                faults += 1;
+            }
+            self.sync_incident(root);
+            if count == limit {
+                break;
+            }
+        }
+        if count > 0 {
+            self.hazard_days[1] = 1;
+        }
+        count > 0
+    }
+
+    fn incident(&mut self, kind: usize, s: &Stats, manual: bool) -> bool {
+        let n = self.n;
+        let random = roll(self.seed, self.day, 850 + kind);
+        let point = random as usize % self.cells.len();
+        match kind {
+            0 => {
+                self.hazard_days[0] = if manual { 20 } else { 40 };
+                let mut center = n / 2 * n + n / 2;
+                if !manual {
+                    let mut attempts = 0;
+                    for step in 0..40 {
+                        let i = roll(self.seed, self.day, 6100 + step) as usize % self.cells.len();
+                        if self.vulnerable(i) && !self.recovery.fires.contains_key(&i) {
+                            if attempts == 0 {
+                                center = i;
+                            }
+                            if !self.blocked(i, 36481) {
+                                self.ignite(i);
+                            }
+                            attempts += 1;
+                            if attempts == 5 {
+                                break;
+                            }
+                        }
+                    }
+                    if attempts == 0 {
+                        return true;
+                    }
+                }
+                let mut targets: Vec<_> = self
+                    .occupied()
+                    .filter(|&i| {
+                        let k = self.cells[i].kind;
+                        let dist = (i % n).abs_diff(center % n) + (i / n).abs_diff(center / n);
+                        dist <= 18.max(n * 12 / 100)
+                            && !k.is_road()
+                            && k.zone().is_none()
+                            && k != Park
+                    })
+                    .collect();
+                targets.sort_by_key(|&i| roll(self.seed ^ 49311, self.day, i));
+                for &i in targets.iter().take(2) {
+                    self.damage(i, 2);
+                }
+            }
+            1 => {
+                if !self.flood(if manual { 12 } else { 8 }) {
                     return false;
                 }
-                match kind {
-                    1 => around(i, n, 1, 3).any(|j| self.cells[j].kind == Water),
-                    5 | 6 => c.kind == Home,
-                    9 => {
-                        c.kind == Factory
-                            || c.kind.entry().is_some_and(|e| e.class == Class::Industry)
-                    }
-                    _ => true,
+            }
+            2 | 9 => {
+                let Some(i) = self
+                    .occupied()
+                    .filter(|&i| {
+                        self.vulnerable(i)
+                            && if kind == 9 {
+                                self.cells[i].kind == Factory
+                                    && !self.recovery.leaks.contains_key(&i)
+                            } else {
+                                !self.recovery.fires.contains_key(&i)
+                            }
+                    })
+                    .min_by_key(|&i| roll(self.seed ^ kind as u32, self.day, i))
+                else {
+                    return false;
+                };
+                self.ignite(i);
+                if kind == 9 {
+                    self.recovery.leaks.insert(i, 6);
+                    self.hazard_days[9] = 6;
                 }
-            })
-            .min_by_key(|&i| roll(self.seed ^ kind as u32, self.day, i))
-        else {
-            return false;
-        };
-        let (radius, duration) = match kind {
-            0 => (3, 6),
-            1 => (3, 4),
-            2 => (1, 4),
-            3 => (4, 5),
-            4 => (2, 12),
-            5 => (2, 3),
-            6 => (3, 7),
-            _ => (2, 6),
-        };
-        let (ex, ey) = (epicenter % n, epicenter / n);
-        let mut targets = BTreeSet::new();
-        for i in around(epicenter, n, 1, radius) {
-            let c = self.cells[i];
-            if c.kind.terrain()
-                || c.kind.is_road()
-                || c.kind == Park
-                || (c.kind.zone().is_some() && c.level == 0)
-            {
-                continue;
             }
-            let dist = ex.abs_diff(i % n) + ey.abs_diff(i / n);
-            if kind == 3 && ex.abs_diff(i % n) > 1 || kind != 3 && dist > radius {
-                continue;
+            3 => {
+                let mut dx = (random % 3) as i8 - 1;
+                let dy = ((random / 3) % 3) as i8 - 1;
+                if dx == 0 && dy == 0 {
+                    dx = 1;
+                }
+                self.recovery.tornado = Some((point, dx, dy));
+                self.hazard_days[3] = 18 + ((random / 9) % 18) as u8;
             }
-            if matches!(kind, 5 | 6) && c.kind != Home {
-                continue;
+            4 => {
+                self.meteor(point);
+                return true;
             }
-            if kind == 1
-                && (self.under(i).kind == Hill || around(i, n, 1, 3).any(|j| self.has(j, "levee")))
-            {
-                continue;
+            5 | 6 => {
+                if kind == 5 && s.happy >= 30 {
+                    return false;
+                }
+                let cases: Vec<_> = self
+                    .occupied()
+                    .filter(|&i| {
+                        if self.cells[i].kind != Home || !self.vulnerable(i) {
+                            return false;
+                        }
+                        if kind == 5 {
+                            around(i, n, 1, 4)
+                                .filter(|j| self.recovery.crime.contains(j))
+                                .take(2)
+                                .count()
+                                >= 2
+                        } else {
+                            s.coverage.get(&i).is_none_or(|&v| v & CLINIC == 0)
+                                && around(i, n, 1, 3)
+                                    .filter(|&j| self.cells[j].kind == Home && self.vulnerable(j))
+                                    .take(6)
+                                    .count()
+                                    >= 6
+                        }
+                    })
+                    .take(10)
+                    .collect();
+                if cases.is_empty() {
+                    return false;
+                }
+                self.hazard_days[kind] = if kind == 5 { 10 } else { 12 } + (random % 10) as u8;
+                let active = if kind == 5 {
+                    &mut self.recovery.riots
+                } else {
+                    &mut self.recovery.sick
+                };
+                let old = std::mem::take(active);
+                active.extend(&cases);
+                for i in old.into_iter().chain(cases) {
+                    self.sync_incident(i);
+                }
             }
-            let root = self.anchor(i);
-            if kind == 2 && root != epicenter && roll(self.seed, self.day, root) % 100 > 25 {
-                continue;
+            7 if self.season() == 1 => {
+                self.hazard_days[7] = (200 - (self.day - 1) % 360) as u8;
+                self.weather = 4;
             }
-            targets.insert(root);
+            8 => {
+                self.hazard_days[8] = if manual || self.season() == 3 {
+                    4 + (random % 4) as u8
+                } else {
+                    3 + (random % 3) as u8
+                };
+                self.weather = 2;
+                if self.season() != 3 {
+                    self.note("沙暴來襲，道路能見度降低");
+                    return true;
+                }
+            }
+            _ => return false,
         }
-        if targets.is_empty() {
-            return false;
-        }
-        let shield = match kind {
-            5 => POLICE,
-            6 | 9 => CLINIC,
-            _ => FIRE,
-        };
-        for &i in &targets {
-            let protected = s.coverage.get(&i).is_some_and(|&v| v & shield != 0);
-            let days = if protected { duration / 3 } else { duration };
-            let entry = self.incidents.entry(i).or_default();
-            *entry = (*entry).max(days);
-        }
-        self.hazard_days[kind] = duration;
-        if kind == 1 {
-            self.weather = 3;
-        }
-        self.note(&format!(
-            "{}影響 {} 處，中心 ({}, {})",
-            DISASTERS[kind],
-            targets.len(),
-            ex + 1,
-            ey + 1
-        ));
+        self.note(&format!("{}來襲", DISASTERS[kind]));
         true
+    }
+    fn advance_storm(&mut self) {
+        if let Some((point, dx, dy)) = self.recovery.tornado {
+            let x = (point % self.n).checked_add_signed(dx as isize);
+            let y = (point / self.n).checked_add_signed(dy as isize);
+            self.recovery.tornado = None;
+            if let (Some(x), Some(y)) = (x, y)
+                && x < self.n
+                && y < self.n
+            {
+                let i = y * self.n + x;
+                self.damage(i, 3);
+                if !self.blocked(i, 36482) {
+                    self.destroy(i);
+                }
+                if self.hazard_days[3] > 0 {
+                    self.recovery.tornado = Some((i, dx, dy));
+                }
+            } else {
+                self.hazard_days[3] = 0;
+            }
+        }
+        let flooded = std::mem::take(&mut self.recovery.flood);
+        for i in flooded {
+            if roll(self.seed ^ 454, self.day, i) % 100 >= 15 {
+                self.recovery.flood.insert(i);
+            }
+            self.sync_incident(self.anchor(i));
+        }
+        self.hazard_days[1] = u8::from(!self.recovery.flood.is_empty());
+    }
+    fn spread_fire(&mut self) {
+        let burning: Vec<_> = self.recovery.fires.keys().copied().collect();
+        let sources: Vec<_> = self.recovery.craters.iter().copied().collect();
+        let claims = self.recovery.claims;
+        for (i, radius, odds) in sources
+            .into_iter()
+            .map(|i| (i, 3, 12))
+            .chain(burning.iter().map(|&i| (i, 1, 20)))
+        {
+            if roll(self.seed ^ 117, self.day, i) % 100 < odds {
+                let next = around(i, self.n, 1, radius)
+                    .filter(|&j| self.vulnerable(j) && !self.recovery.fires.contains_key(&j))
+                    .min_by_key(|&j| roll(self.seed ^ i as u32, self.day, j));
+                if let Some(j) = next
+                    && (radius == 3 || !self.blocked(j, 36484))
+                {
+                    self.ignite(j);
+                }
+            }
+        }
+        for i in burning {
+            if self.protection(i).1 && roll(self.seed ^ 36485, self.day, i) % 100 < 55 {
+                if self.recovery.fires[&i] == 1 {
+                    self.recovery.fires.remove(&i);
+                } else if let Some(d) = self.recovery.fires.get_mut(&i) {
+                    *d -= 1;
+                }
+                self.sync_incident(i);
+            } else if self.recovery.fires[&i] >= 4 {
+                self.destroy(i);
+            } else {
+                *self.recovery.fires.get_mut(&i).unwrap() += 1;
+                self.sync_incident(i);
+                if self.disasters
+                    && self.cells[i].kind == Factory
+                    && !self.recovery.leaks.contains_key(&i)
+                    && !self.blocked(i, 36486)
+                    && roll(self.seed ^ 137, self.day, i) % 100
+                        < [25, 50, 75, 50][self.difficulty as usize]
+                {
+                    self.recovery.leaks.insert(i, 6);
+                    self.hazard_days[9] = 6;
+                }
+            }
+        }
+        if self.recovery.claims > claims {
+            self.note("災害保險理賠，每戶 $35");
+        }
     }
 
     pub(super) fn weather_step(&mut self, s: &Stats) {
         let season = self.season();
-        let random = roll(self.seed, self.day, 719);
-        let hazard = [1, 2, 3, 2][self.difficulty as usize];
-        self.incidents.retain(|_, days| {
-            *days = days.saturating_sub(1);
-            *days > 0
+
+        // Legacy saves stored only countdowns. Keep their transient closures
+        // separate from physical damage and active response cases.
+        self.incidents.retain(|i, d| {
+            if self.recovery.repairs.contains_key(i) || self.recovery.ruins.contains(i) {
+                return true;
+            }
+            *d = d.saturating_sub(1);
+            *d > 0
         });
+        self.recovery.leaks.retain(|_, d| {
+            *d = d.saturating_sub(1);
+            *d > 0
+        });
+        let drought = self.hazard_days[7] > 0;
         for d in &mut self.hazard_days {
             *d = d.saturating_sub(1);
         }
         match self.day % 360 {
             1 if self.day > 1 => self.note("春天來了，農田恢復春季產量"),
-            201 if self.hazard_days[7] > 0 => {
+            201 if drought => {
                 self.hazard_days[7] = 0;
                 self.note("進入秋季，夏日乾旱解除");
             }
             301 => self.note("入冬了，請注意用電與糧食存量"),
             _ => {}
         }
-        self.weather = if self.hazard_days[7] > 0 {
-            4
-        } else if self.hazard_days[8] > 0 {
-            2
-        } else {
-            match random % 100 {
-                0..=3 if self.disasters && random % 10 < hazard => 3,
-                0..=23 if season == 3 => 2,
-                0..=23 => 1,
-                _ => 0,
+        self.forecast();
+        self.advance_storm();
+        self.dispatch();
+        self.spread_fire();
+        for (kind, mask) in [(5, POLICE), (6, CLINIC)] {
+            let cases = if kind == 5 {
+                &mut self.recovery.riots
+            } else {
+                &mut self.recovery.sick
+            };
+            let old = std::mem::take(cases);
+            for &i in &old {
+                let treated = s.coverage.get(&i).is_some_and(|&v| v & mask != 0)
+                    && roll(self.seed ^ kind as u32, self.day, i).is_multiple_of(2);
+                if self.hazard_days[kind] > 0 && !treated {
+                    cases.insert(i);
+                }
             }
-        };
+            if cases.is_empty() {
+                self.hazard_days[kind] = 0;
+            }
+            for i in old {
+                self.sync_incident(i);
+            }
+        }
         if !self.disasters || self.n == N {
             return;
         }
-        let chance = roll(self.seed, self.day, 291) % 100_000;
-        let event = match () {
-            _ if self.weather == 3 => 1,
-            _ if chance < (hazard as f32 * 350.0 * self.policy.fire) as u32 => 2,
-            _ if s.happy < 40 && chance < (hazard as f32 * 550.0 * self.policy.crime) as u32 => 5,
-            _ if chance > 99_999 - hazard * 120 => match random % 7 {
-                0 => 0,
-                1 => 3,
-                2 => 4,
-                3 => 6,
-                4 if season == 1 => 7,
-                5 if season == 3 => 8,
-                _ => 9,
-            },
-            _ => return,
+        self.recovery.rain = if matches!(self.weather, 1 | 2) {
+            self.recovery.rain.saturating_add(1)
+        } else {
+            self.recovery.rain.saturating_sub(1)
         };
-        if self.hazard_days[event] == 0 {
-            self.incident(event, s);
+        let scale = [1, 2, 3, 2][self.difficulty as usize];
+        for (kind, odds) in [
+            (1, 1200),
+            (0, 15),
+            (3, 6),
+            (4, 4),
+            (5, 500),
+            (6, 200),
+            (7, 30),
+            (8, if season == 3 { 40 } else { 15 }),
+        ] {
+            if self.hazard_days[kind] != 0
+                || kind == 1 && self.recovery.rain < 6
+                || kind == 8 && !matches!(season, 1 | 3)
+            {
+                continue;
+            }
+            if kind == 7 && season != 1 {
+                continue;
+            }
+            if matches!(kind, 5 | 6) {
+                if kind == 5 && (s.happy >= 30 || self.recovery.crime.len() < 2) {
+                    continue;
+                }
+                let eligible = self.occupied().any(|i| {
+                    if self.cells[i].kind != Home || !self.vulnerable(i) {
+                        return false;
+                    }
+                    if kind == 5 {
+                        around(i, self.n, 1, 4)
+                            .filter(|j| self.recovery.crime.contains(j))
+                            .take(2)
+                            .count()
+                            >= 2
+                    } else {
+                        s.coverage.get(&i).is_none_or(|&v| v & CLINIC == 0)
+                            && around(i, self.n, 1, 3)
+                                .filter(|&j| self.cells[j].kind == Home && self.vulnerable(j))
+                                .take(6)
+                                .count()
+                                >= 6
+                    }
+                });
+                if !eligible {
+                    continue;
+                }
+            }
+            if self.sequence.unit() * 20000. < f64::from(scale * odds) {
+                self.incident(kind, s, false);
+            }
         }
+    }
+
+    /// Check in three passes. The draw order is significant even for newly
+    /// developed lots. Minor illness is distinct from a citywide outbreak.
+    pub(super) fn daily_risks(&mut self, s: &Stats) {
+        if !self.disasters || self.n == N {
+            return;
+        }
+        let lots: Vec<_> = self.occupied().filter(|&i| self.vulnerable(i)).collect();
+        let mut fires = Vec::new();
+        let mut crimes = Vec::new();
+        for &i in &lots {
+            if self.recovery.fires.contains_key(&i) {
+                continue;
+            }
+            let c = self.cells[i];
+            let mask = s.coverage.get(&i).copied().unwrap_or(0);
+            let mut risk = 0.0005 * self.policy.fire * f32::from(c.level);
+            if c.kind == Factory {
+                risk *= 3.;
+            }
+            if mask & FIRE != 0 {
+                risk *= 0.15;
+            }
+            if self.hazard_days[7] > 0 {
+                risk *= 2.5;
+            }
+            if self.sequence.unit() < f64::from(risk) {
+                fires.push(i);
+            }
+        }
+        for &i in &lots {
+            let mask = s.coverage.get(&i).copied().unwrap_or(0);
+            if mask & POLICE != 0 || self.recovery.crime.contains(&i) {
+                continue;
+            }
+            let c = self.cells[i];
+            let risk =
+                self.policy.crime * f32::from(c.level) * if c.kind == Shop { 0.002 } else { 0.001 };
+            if self.sequence.unit() < f64::from(risk) {
+                crimes.push(i);
+            }
+        }
+        for &i in &lots {
+            let c = self.cells[i];
+            if c.kind != Home {
+                continue;
+            }
+            if s.coverage.get(&i).copied().unwrap_or(0) & CLINIC != 0 {
+                if self.ailments.contains(&i) && self.sequence.unit() < 0.5 {
+                    self.ailments.remove(&i);
+                }
+            } else if !self.ailments.contains(&i)
+                && self.sequence.unit() < 0.001 * f64::from(c.level)
+            {
+                self.ailments.insert(i);
+            }
+        }
+        fires.retain(|&i| !self.blocked(i, self.day.wrapping_add(36480)));
+        if !fires.is_empty() {
+            self.note("建築起火，請檢查消防車出勤路線");
+        }
+        for i in fires {
+            self.ignite(i);
+        }
+        self.recovery.crime.extend(crimes);
     }
 }

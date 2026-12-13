@@ -72,6 +72,7 @@ impl Plot<'_> {
             | "technicalInstitute"
             | "boardSchool"
             | "grammarSchool" => self.campus(n, id),
+            "cultureComplex" if n >= 4 => self.culture_court(n),
             "seasideConcertHall"
             | "edwardianTheatre013"
             | "theater"
@@ -638,6 +639,52 @@ impl Plot<'_> {
             garden.tree(8);
         } else {
             garden.shrub(5);
+        }
+    }
+
+    fn culture_court(&mut self, n: i32) {
+        let r = n * 16 - 3;
+        self.diamond(r + 2, 0x879267);
+        self.diamond(r - 2, if self.snow { SNOW } else { 0xc6bda1 });
+        let offset = r - 18;
+        let mut halls = [(-offset, -8), (0, 0), (offset, -8), (0, offset)];
+        halls.sort_by_key(|&(a, b)| self.point(a, b, 0).1);
+        for (a, b) in halls {
+            let mut piece = self.at(a, b, 0);
+            if a == 0 && b == 0 {
+                piece.colonnade(2, "museum");
+            } else if a == 0 {
+                let (x, y) = (piece.x, piece.y);
+                piece.p.ellipse(x, y, 17, 9, 0x807660);
+                piece.p.ellipse(x, y - 2, 16, 8, 0xe3dcc6);
+                piece.p.ellipse(x, y - 3, 11, 6, 0x759ca0);
+                piece.p.rect(x - 5, y - 9, 11, 7, 0x978b72);
+                for dx in [-1, 1] {
+                    for i in -2..=2 {
+                        piece
+                            .p
+                            .line(x + dx * 5 + i, y - 7, x + dx * 10 + i, y - 19, 0x67655b);
+                        piece
+                            .p
+                            .line(x + dx * 10 + i, y - 19, x + i, y - 26, 0xaaa185);
+                    }
+                }
+            } else {
+                piece.house(14, r - 20, 18, Cream, Flat);
+                piece.at(0, 0, 18).house(9, r - 23, 4, Stone, Flat);
+                for j in (-r + 24..r - 20).step_by(8) {
+                    let (x, y) = piece.point(14, j, 0);
+                    if matches!(piece.turn, 0 | 1) {
+                        piece.p.rect(x - 1, y - 16, 3, 16, IVORY);
+                        piece.p.rect(x - 2, y - 17, 5, 2, 0xbca781);
+                    }
+                }
+            }
+        }
+        for a in [-offset, offset] {
+            for b in [-offset, offset] {
+                self.at(a, b, 0).tree(6);
+            }
         }
     }
 

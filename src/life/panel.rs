@@ -114,29 +114,13 @@ impl Ledger {
     pub fn stop(&mut self) {
         self.tracked = None;
     }
-    pub fn follow(&self, life: &Life, seconds: f32) -> Option<usize> {
+    pub fn follow(&self, life: &Life, _seconds: f32) -> Option<usize> {
         let id = self.tracked?;
         let r = life
             .people
             .iter()
             .find(|p| p.id == id && p.departed.is_none())?;
-        if r.commute.len() < 2 {
-            return Some(r.commute.first().copied().unwrap_or(r.home));
-        }
-        // Use the same ordering, sub-tile speed and start phase as world::street.
-        let k = life
-            .people
-            .iter()
-            .take_while(|p| p.id != id)
-            .filter(|p| !p.commute.is_empty())
-            .count();
-        let frames = if k % 3 == 1 { 8 } else { 16 };
-        let span = (r.commute.len() - 1) as u32 * frames;
-        let t = ((seconds * 10.) as u32).wrapping_add(super::pick(k as u32, 0, 0, 225) as u32)
-            % (2 * span);
-        r.commute
-            .get(((t.min(2 * span - t) + frames / 2) / frames) as usize)
-            .copied()
+        Some(r.location())
     }
     pub fn open(&mut self, tab: u8, cell: Option<usize>) {
         *self = Self {
@@ -979,12 +963,17 @@ mod tests {
         let t = Town::new();
         let mut l = Life::default();
         l.tick(&t, &t.stats());
-        l.people[0].commute = vec![205, 206, 207];
+        l.people[0].home = 205;
+        l.people[0].work = Some(208);
+        l.people[0].commute = vec![206, 207];
         let mut t = t;
         let mut ui = Ledger::default();
         assert!(ui.click(1138, 252, &mut l, &mut t));
         assert_eq!(ui.follow(&l, 0.), Some(205));
-        assert_eq!(ui.follow(&l, 3.2), Some(207));
+        for _ in 0..44 {
+            l.advance(0.05, 12.);
+        }
+        assert_eq!(ui.follow(&l, 2.2), Some(207));
         ui.open(0, None);
         assert!(!ui.click(1138, 252, &mut l, &mut t));
         assert_eq!(ui.follow(&l, 3.2), None);

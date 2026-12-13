@@ -6,6 +6,8 @@ use crate::{
     catalog::{self, Class},
     sim::Kind,
 };
+mod blocks;
+pub use blocks::block;
 mod civic;
 mod facades;
 mod gardens;

@@ -232,7 +232,45 @@ fn run() -> Check<()> {
     let input = fs::read("target/reference/tiles.json")
         .map_err(|e| format!("Run qa/lab-reference.mjs first (tiles.json: {e})"))?;
     let tiles: Vec<Tile> = serde_json::from_slice(&input)?;
-    let (city, mut notes) = layout(&tiles)?;
+    let (mut city, mut notes) = layout(&tiles)?;
+    let styles: Vec<(usize, u8)> = serde_json::from_slice(
+        &fs::read("target/reference/styles.json")
+            .map_err(|_| "Execute qa/lab-reference.mjs with --facts first")?,
+    )?;
+    for (i, v) in styles {
+        if i >= city.cells.len() {
+            return Err("Invalid style coordinate".into());
+        }
+        if matches!(city.cells[i].kind, Kind::Home | Kind::Shop | Kind::Factory) {
+            city.styles.insert(i, v);
+        }
+    }
+    // Compare independently constructed rectangles before drawing. The
+    // reference geometry is a test oracle, never an input to the renderer.
+    let blocks = crate::world::blocks::parcels(&city);
+    let mut actual: Vec<_> = blocks
+        .into_iter()
+        .filter(|(_, b)| b.w > 0)
+        .map(|(i, b)| [i, b.w, b.h, b.level as usize, b.style as usize])
+        .collect();
+    actual.sort_unstable();
+    let expected: Vec<[usize; 5]> =
+        serde_json::from_slice(&fs::read("target/reference/blocks.json")?)?;
+    let missing = expected
+        .iter()
+        .filter(|b| actual.binary_search(b).is_err())
+        .count();
+    let summary = format!(
+        "RCI blocks expected={} actual={} missing={}\n",
+        expected.len(),
+        actual.len(),
+        missing
+    );
+    println!("{summary}");
+    notes.push_str(&summary);
+    if actual != expected {
+        return Err("RCI partition mismatch".into());
+    }
     for shot in VIEWS {
         render(out, &city, DESKTOP, shot, true)?;
         notes.push_str(&format!(

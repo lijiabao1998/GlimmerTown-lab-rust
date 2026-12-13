@@ -35,6 +35,17 @@ pub struct Effects {
     pub happy: i32,
     pub industry_demand: i32,
     pub daily_cost: i32,
+    pub garbage: f32,
+    pub insurance: bool,
+    pub stockpile: bool,
+    pub stimulus: bool,
+    pub relief: bool,
+    pub consumption: bool,
+    pub tour_promo: bool,
+    pub school_lunch: bool,
+    pub water_conserve: bool,
+    pub eco_reg: bool,
+    pub critical_reserve: bool,
 }
 
 impl Default for Effects {
@@ -59,6 +70,17 @@ impl Default for Effects {
             happy: 0,
             industry_demand: 0,
             daily_cost: 0,
+            garbage: 1.0,
+            insurance: false,
+            stockpile: false,
+            stimulus: false,
+            relief: false,
+            consumption: false,
+            tour_promo: false,
+            school_lunch: false,
+            water_conserve: false,
+            eco_reg: false,
+            critical_reserve: false,
         }
     }
 }
@@ -85,10 +107,13 @@ pub struct Council {
     completed: u16,
     round: u32,
     plans: BTreeMap<u8, policy::Plan>,
+    // Keep the change date even after the player withdraws a live policy.
+    last_changes: BTreeMap<u8, u32>,
     history: Vec<String>,
     last_day: u32,
     population: i32,
     research_bonus: u16,
+    park_bonus: u8,
     riders: i32,
     trade_today: [i32; 2],
     #[serde(skip)]
@@ -246,7 +271,16 @@ impl Council {
         self.population = s.pop;
         let mut admin = 0;
         self.research_bonus = 0;
+        let mut homes = 0;
+        let mut near_park = 0;
+        let park_data = self.plans.contains_key(&12);
         for i in t.occupied() {
+            if park_data && t.cells[i].kind == Kind::Home && t.cells[i].level > 0 {
+                homes += 1;
+                if s.coverage.get(&i).copied().unwrap_or_default() & 16 != 0 {
+                    near_park += 1;
+                }
+            }
             let Kind::Project(key) = t.cells[i].kind else {
                 continue;
             };
@@ -257,11 +291,12 @@ impl Council {
                 "techpark" | "unicampus" | "megaproject" => self.research_bonus += 2,
                 "institute" | "university" | "datacenter" => self.research_bonus += 1,
                 "researchCampus" => self.research_bonus += 3,
-                "adminCampus" | "civichall" | "civiccenter" | "historicTownHall" => admin += 1,
+                "adminCampus" => admin += 2,
+                "civichall" | "civiccenter" => admin += 1,
                 _ => {}
             }
             self.research_bonus = self.research_bonus.min(7);
-            if self.research_bonus == 7 && admin >= 4 {
+            if !park_data && self.research_bonus == 7 && admin >= 4 {
                 break;
             }
         }
@@ -273,6 +308,13 @@ impl Council {
                 self.record(t.day, format!("研究完成　{} {}", TECH[i].0, TECH[i].1));
             }
         }
+        // Reference 92839 adds two points only to residences near parks.
+        // The current city happiness statistic is rounded at city level.
+        self.park_bonus = if homes > 0 {
+            ((near_park * 2 + homes / 2) / homes) as u8
+        } else {
+            0
+        };
         self.advance_plans(t, s, admin);
         self.settle(t, s);
         self.sync(t);
@@ -360,6 +402,9 @@ impl Council {
             _ => {}
         }
         self.apply_plans(&mut e);
+        if self.setting(12) != 0 {
+            e.happy += i32::from(self.park_bonus);
+        }
         t.policy = e;
     }
 
@@ -372,6 +417,7 @@ impl Council {
                 self.points(i) <= POINTS[i % 9]
                     && (self.points(i) == 0 || self.prerequisite(i).is_ok())
             })
+            && self.park_bonus <= 2
             && self.research_bonus <= 7
             && self.population >= 0
             && self.riders >= 0

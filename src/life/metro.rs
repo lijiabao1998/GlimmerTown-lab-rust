@@ -28,8 +28,7 @@ fn resistance(t: &Town, path: &[usize], grade: usize) -> usize {
 
 impl Line {
     pub(super) fn subway(&mut self, t: &Town) {
-        let fixed =
-            self.built && self.bends.len() + 1 == self.stops.len() && !self.stations.is_empty();
+        let fixed = self.built && self.bends.len() + 1 == self.stops.len();
         if !fixed {
             self.bends.clear();
         }
@@ -47,7 +46,7 @@ impl Line {
             };
             self.path.extend(segment.drain(usize::from(j > 0)..));
         }
-        if !fixed {
+        if !fixed || self.stations.is_empty() {
             // Place intermediate platforms six tiles apart, leaving clearance
             // at hand-picked nodes, including any future nodes on this path.
             let mut stops: BTreeSet<usize> = self.stops.iter().copied().collect();
@@ -129,7 +128,7 @@ impl Network {
         let mut grid = BTreeMap::new();
         let stats = t.stats();
         for i in t.occupied() {
-            if !stats.served[i] {
+            if !crate::life::active_site(t, &stats, i) {
                 continue;
             }
             let tile = t.cells[i];

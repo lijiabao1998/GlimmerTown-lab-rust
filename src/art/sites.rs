@@ -136,32 +136,93 @@ impl Plot<'_> {
         self.crane(38, 0xe1a233);
     }
 
+    // Shipping units are modelled with the same 2:1 projection as the quay;
+    // the locking corners line up even on the uppermost tier of a stack.
     fn container(&mut self, c: u32) {
-        let (x, y) = (self.x, self.y);
-        let (a, b) = if self.turn & 1 == 0 { (9, 4) } else { (4, 9) };
-        let f = x + a - b;
-        self.p.poly(
-            &[
-                (x - 13, y - 10 + b),
-                (x + b - a, y - 13),
-                (x + 13, y - 10 + a),
-                (f, y),
-            ],
-            mix(c, IVORY, 64),
-        );
-        for (s, w, tint) in [(-1, 2 * a, c), (1, 2 * b, mix(c, INK, 92))] {
-            for k in 0..w {
-                let u = f + k * s;
-                let v = y + 6 - k / 2;
-                self.p.line(
-                    u,
-                    v,
-                    u,
-                    v - 6,
-                    if k % 3 == 0 { mix(tint, INK, 65) } else { tint },
-                );
-                self.p.pixel(u, v, INK);
+        let (u, v) = if self.turn & 1 == 0 { (10, 5) } else { (5, 10) };
+        let x = self.x + u - v;
+        let y = self.y + 7;
+        let left = (x - 2 * u, y - u - 9);
+        let right = (x + 2 * v, y - v - 9);
+        let top = (self.x - u + v, self.y - 17);
+        let deck = if self.snow { SNOW } else { mix(c, IVORY, 58) };
+        self.p.poly(&[left, top, right, (x, y - 9)], deck);
+        self.p.line(left.0, left.1, top.0, top.1, INK);
+        self.p.line(top.0, top.1, right.0, right.1, INK);
+        for (dir, width, base) in [(-1, 2 * u, c), (1, 2 * v, mix(c, INK, 84))] {
+            for i in 0..=width {
+                let (a, b) = (x + i * dir, y - i / 2);
+                let tint = if i == 0 || i == width {
+                    INK
+                } else if i % 3 == 1 {
+                    mix(base, INK, 49)
+                } else {
+                    base
+                };
+                self.p.rect(a, b - 8, 1, 8, tint);
+                self.p.pixel(a, b - 9, mix(base, IVORY, 98));
+                self.p.pixel(a, b, INK);
+                if i == 2 || i == width - 2 {
+                    self.p.pixel(a, b - 7, deck);
+                }
             }
+        }
+    }
+
+    fn yard_loader(&mut self) {
+        let mut ends = [self.point(0, -14, 0), self.point(0, 14, 0)];
+        ends.sort_by_key(|p| p.1);
+        let (a, b) = ends[0];
+        let (x, y) = ends[1];
+        for dx in [-6, 6] {
+            for (u, v) in ends {
+                self.p.rect(u + dx - 2, v - 21, 5, 23, INK);
+                self.p.rect(u + dx - 1, v - 21, 3, 18, 0xd49425);
+                self.p.rect(u + dx - 1, v - 21, 1, 17, 0xffdf6b);
+                self.p.rect(u + dx - 3, v - 3, 7, 4, INK);
+            }
+            for j in 0..7 {
+                self.p.line(
+                    a + dx,
+                    b - 24 + j,
+                    x + dx,
+                    y - 24 + j,
+                    match j {
+                        0 | 6 => INK,
+                        1 => 0xffdc63,
+                        _ => 0xe2a329,
+                    },
+                );
+            }
+        }
+        self.p.rect(x - 8, y - 23, 17, 6, INK);
+        self.p.rect(x - 7, y - 22, 15, 4, 0xe4a93a);
+        self.p.rect(x - 5, y - 30, 11, 8, INK);
+        self.p.rect(x - 4, y - 29, 9, 6, IVORY);
+        self.p.rect(
+            x - 3,
+            y - 28,
+            7,
+            3,
+            if self.night { 0xf0d6a7 } else { 0x486679 },
+        );
+    }
+
+    fn delivery_truck(&mut self, c: u32) {
+        self.at(-3, 0, 2).container(c);
+        let (x, y) = self.point(10, 0, 0);
+        self.p.rect(x - 5, y - 10, 11, 12, INK);
+        self.p.rect(x - 4, y - 9, 9, 10, 0xd8dcd8);
+        self.p.rect(
+            x - 4,
+            y - 8,
+            9,
+            4,
+            if self.night { 0xf0d6a7 } else { 0x44667a },
+        );
+        self.p.rect(x - 3, y - 2, 7, 2, 0x586477);
+        for dx in [-4, 4] {
+            self.p.rect(x + dx - 1, y, 3, 4, INK);
         }
     }
 
@@ -171,31 +232,66 @@ impl Plot<'_> {
         let d = if self.turn & 1 == 0 { 1 } else { -1 };
         let p = &mut self.p;
         for sign in [-1, 1] {
-            let a = x + 9 * sign;
-            let b = y + 5 * sign;
+            let a = x + 15 * sign;
+            let b = y + 7 * sign;
+            // A second, recessed pair of rails gives the crane its depth.
+            let back = a + 11 * d;
+            for j in -2i32..=2 {
+                p.line(
+                    back + j,
+                    b - 7,
+                    x + sign * 5 + 11 * d + j,
+                    z - 1,
+                    if j.abs() == 2 { INK } else { 0x742c2d },
+                );
+                p.line(
+                    a + j,
+                    b - 16,
+                    back + j,
+                    b - 22,
+                    if j.abs() == 2 { INK } else { 0xac3d31 },
+                );
+            }
+            p.rect(back - 3, b - 8, 7, 5, INK);
             p.rect(a - 3, b - 3, 7, 5, INK);
             p.rect(a - 2, b - 3, 5, 2, 0x977254);
-            for dx in -2..=2 {
+            for dx in -3..=3 {
                 p.line(
                     a + dx,
                     b - 4,
                     x + sign * 5 + dx,
                     z + 3,
                     match dx {
-                        -2 | 2 => INK,
-                        -1 => 0xe56646,
+                        -3 | 3 => INK,
+                        -2 => 0xee6e4e,
                         _ => 0x9e372b,
                     },
                 );
             }
             p.line(a, b - 14, x - sign * 5, z + 8, 0xa3392e);
             p.line(a, b - 18, x - sign * 5, z + 7, 0xe6644c);
-            p.line(x + 5 * sign, z - 20, x + sign * 5, z + 7, INK);
-            p.line(x + 6 * sign, z - 20, x + sign * 6, z + 7, 0xcc3e30);
+            p.line(x + 5 * sign, z - 25, x + sign * 5, z + 7, INK);
+            p.line(x + 6 * sign, z - 25, x + sign * 6, z + 7, 0xcc3e30);
+        }
+        for j in -3..=3 {
+            p.line(
+                x - 12,
+                y - 26 + j,
+                x + 12,
+                y - 14 + j,
+                if j == 3 || j == -3 { INK } else { 0xa1332c },
+            );
+            p.line(
+                x - 8,
+                z + 1 + j,
+                x + 9,
+                z + 10 + j,
+                if j == 3 || j == -3 { INK } else { 0xc43b26 },
+            );
         }
         for j in [-7, 6] {
-            p.line(x + j, z - 20, x + 34 * d, z - 15, INK);
-            p.line(x + j, z - 20, x - 25 * d, z + 14, INK);
+            p.line(x + j, z - 25, x + 34 * d, z - 15, INK);
+            p.line(x + j, z - 25, x - 25 * d, z + 14, INK);
         }
         for i in -24..35 {
             let a = x + d * i;
@@ -210,17 +306,42 @@ impl Plot<'_> {
             );
             p.pixel(a, b - 2, 0xe57049);
         }
-        p.rect(x - 7, z - 21, 15, 4, 0xca3e2f);
-        p.rect(x - 4, z - 24, 8, 4, IVORY);
+        p.rect(x - 7, z - 27, 15, 5, 0xca3e2f);
+        p.rect(x - 5, z - 30, 11, 9, INK);
+        p.rect(x - 4, z - 29, 9, 7, 0xb33625);
+        p.rect(x - 3, z - 28, 5, 3, 0xcc5933);
         let (a, b) = (x - 15 * d, z + 4);
+        p.poly(
+            &[
+                (a - 9, b - 7),
+                (a, b - 12),
+                (a + 9, b - 8),
+                (a + 9, b + 4),
+                (a, b + 8),
+                (a - 9, b + 3),
+            ],
+            INK,
+        );
+        p.poly(
+            &[
+                (a - 8, b - 7),
+                (a, b - 11),
+                (a + 8, b - 7),
+                (a + 8, b + 3),
+                (a, b + 7),
+                (a - 8, b + 2),
+            ],
+            0xbabbb5,
+        );
         p.rect(a - 6, b - 8, 13, 12, INK);
         p.rect(a - 5, b - 7, 11, 10, 0xdfded3);
+        p.rect(a - 5, b - 8, 11, 2, 0xfffbe6);
         p.rect(
             a - 3,
             b - 4,
             7,
             4,
-            if self.night { LIGHT } else { 0x486676 },
+            if self.night { 0xf0d6a7 } else { 0x486676 },
         );
         let hook = x + 26 * d;
         let reach = z + 3 + (self.t % 40).abs_diff(20) as i32 / 3;
@@ -265,7 +386,7 @@ impl Plot<'_> {
             "port" | "dock" | "containerPort" | "bulkTerminal" | "shipyard"
         );
         let r = 16 * n - 2;
-        self.diamond(r, 0x78797a);
+        self.diamond(r, 0x656367);
         for k in [-r + 4, r - 4] {
             let (a, b) = self.point(k, -r, 0);
             let (c, d) = self.point(k, r, 0);
@@ -283,45 +404,101 @@ impl Plot<'_> {
             return;
         }
         if n > 1 && !port {
-            self.at(-r + 19, 0, 0).house(16, r - 11, 17, Steel, Flat);
-            for j in (-r + 16..r - 14).step_by(14) {
-                self.at(-r + 23, j, 17).vent();
-                self.at(-r + 40, j, 0).container(0xc8ccbe);
+            // The distribution warehouse and delivery bays run along one
+            // edge so the paved turning lane stays open to the street.
+            self.at(0, -r + 18, 0).house(r - 10, 14, 19, Steel, Flat);
+            for i in (-r + 18..r - 13).step_by(17) {
+                self.at(i, -r + 18, 20).container(if i.rem_euclid(4) < 2 {
+                    0x859498
+                } else {
+                    0x9eabae
+                });
+                self.at(i, -r + 32, 0)
+                    .delivery_truck(if i.rem_euclid(3) == 1 {
+                        0x448594
+                    } else {
+                        0xe4e5d6
+                    });
             }
         }
         let mut stacks = Vec::new();
-        for i in 0..n {
-            for j in 0..2 * n {
-                let a = 23 * i - (n - 1) * 11 + if port { 3 } else { 12 };
-                let b = 12 * j - (2 * n - 1) * 6;
-                if (!port && n > 1 && a < -r + 47) || a + 9 > r || b.abs() + 4 > r {
+        let columns = if port { n - 1 } else { n };
+        let rows = if port { n + 1 } else { n - 1 };
+        for i in 0..columns {
+            for j in 0..rows {
+                let a = 23 * i - (columns - 1) * 11;
+                let b = 14 * j - (rows - 1) * 7 + if port { 0 } else { 18 };
+                if a.abs() + 11 > r || b.abs() + 6 > r {
                     continue;
                 }
                 stacks.push((a, b, i, j));
             }
         }
         stacks.sort_unstable_by_key(|&(a, b, ..)| self.point(a, b, 0).1);
+        let colors = [
+            0x963f32, 0xb65335, 0xdba947, 0x396589, 0xd6d7ce, 0x39746b, 0x44688a, 0xae653e,
+            0xcaccbf, 0x6c7f88, 0x42806e,
+        ];
         for (a, b, i, j) in stacks {
-            let pick = (i * 3 + j + (self.seed % 7) as i32) as usize;
-            for z in 0..1 + ((pick + 1) % 3) {
-                let c = [0x995037, 0x436f8d, 0x347569, 0xab693f, 0x8a979e, 0x42618a]
-                    [(pick + z * 3) % 6];
-                self.at(a, b, 7 * z as i32).container(c);
+            let hash = self
+                .seed
+                .wrapping_add((i * 113 + j * 19 + 3) as u32)
+                .wrapping_mul(0x97dc153b);
+            let height = if port {
+                2 + u32::from(hash % 3 == 2)
+            } else {
+                1 + u32::from(hash % 4 != 1)
+            };
+            for k in 0..height {
+                let c = colors[((hash >> 8) as usize + 5 * k as usize) % colors.len()];
+                self.at(a, b, k as i32 * 9).container(c);
             }
         }
         if port {
-            for j in 0..n.min(3) {
-                self.at(-r + 17, (2 * j + 1 - n.min(3)) * 18, 0)
-                    .gantry(38 + n * 4);
+            let count = n.min(3);
+            for j in 0..count {
+                self.at((2 * j + 1 - count) * 24, -r / 3 - 6, 0)
+                    .gantry(48 + n * 5);
+            }
+            if n >= 3 {
+                self.at(r - 14, -r + 21, 0).house(11, 12, 27, White, Flat);
+                self.at(-r + 21, r / 3, 0).delivery_truck(0xb44432);
             }
         }
         if n > 1 {
-            self.at(r - 10, -r / 2, 0).crane(24, 0xe4a72a);
-            self.at(r - 14, r / 3, 0).crane(27, 0xdf9c21);
-            self.at(r - 14, r - 15, 0).house(10, 10, 14, White, Flat);
-            for j in (-r + 7..r).step_by(13) {
-                self.at(j, r - 5, 0).tree(5);
+            for i in [-1, 1] {
+                self.at(i * r / 2, r / 2, 4).yard_loader();
             }
+            for j in (-r + 16..r - 13).step_by(27) {
+                self.at(j, r - 17, 0)
+                    .delivery_truck(if j.rem_euclid(4) < 2 {
+                        0x526f83
+                    } else {
+                        0xe1e2da
+                    });
+            }
+            self.at(r - 13, r - 14, 0).house(10, 11, 17, White, Flat);
+            if n > 2 {
+                for i in (-r + 18..r - 17).step_by(11) {
+                    let (x, y) = self.point(r - 8, i, 0);
+                    self.p.line(x - 4, y - 2, x + 3, y + 2, 0xd0cfae);
+                    if i.rem_euclid(3) != 0 {
+                        let c = [0x994035, 0xf5f1e5, 0x43546b, 0xad7148][i.rem_euclid(4) as usize];
+                        self.p.rect(x - 4, y - 6, 9, 5, INK);
+                        self.p.rect(x - 3, y - 6, 7, 4, c);
+                        self.p.rect(x - 2, y - 7, 4, 3, 0x789bb0);
+                    }
+                }
+                self.at(r - 13, 8, 0).house(9, 13, 11, Steel, Flat);
+                self.at(-r / 3, r - 10, 0).house(13, 7, 14, White, Flat);
+            }
+            for j in (-r + 8..r - 4).step_by(15) {
+                if j.abs() > 15 {
+                    self.at(j, r - 5, 0).tree(4);
+                }
+            }
+        } else {
+            self.at(0, 0, 0).container(0xc74d37);
         }
     }
 
@@ -333,30 +510,50 @@ impl Plot<'_> {
             let (c, d) = self.point(r, j, 0);
             self.p.line(a, b, c, d, INK);
         }
-        self.at(0, -r / 2, 0)
-            .house(r - 10, r / 2 - 7, 21, White, Flat);
+        let len = 3 * r / 5;
+        let radius = (2 * r / 5).min(31);
+        self.at(-r / 8, -r / 2, 0)
+            .house(len, radius, 21, White, Flat);
         // A barrel-vaulted departure hall. Every longitudinal rib is
         // projected independently so the tracks still align after a turn.
-        let radius = (r / 3).min(25);
+
         let side = if self.turn & 1 == 0 { 1 } else { -1 };
-        let (x, y) = self.point(0, -r / 2, 21);
-        let len = r - 9;
+        let (x, y) = self.point(-r / 8, -r / 2, 21);
         for j in -len..=len {
             let (a, b) = (x + side * j, y + j / 2);
             for k in -radius..=radius {
-                let z = (((radius * radius - k * k) as f32).sqrt() * 0.8) as i32;
+                let z = (((radius * radius - k * k) as f32).sqrt() * 0.99) as i32;
                 let c = if j % 11 == 0 || k % 9 == 0 {
-                    0x8da0ad
+                    0xb7ccd2
                 } else if k < 0 {
-                    0xd2e0e3
+                    0xe2ecec
                 } else {
                     0xaec3d1
                 };
+                if j == len {
+                    for i in -20..z {
+                        let bar = k % 6 == 0 || i % 6 == 0;
+                        let lit = self.night && k.rem_euclid(5) < 2;
+                        self.p.pixel(
+                            a - k * side,
+                            b + k / 2 - i,
+                            if bar {
+                                0xe3eee9
+                            } else if lit {
+                                LIGHT
+                            } else {
+                                0x85a9bf
+                            },
+                        );
+                    }
+                }
                 self.p.pixel(a - k * side, b + k / 2 - z, c);
                 self.p.pixel(a - k * side, b + k / 2 - z + 1, c);
             }
         }
-        for track in [4, 22, 40] {
+        self.at(-r / 8, -r / 2 + radius + 8, 0)
+            .house(len - 4, 12, 17, White, Flat);
+        for track in [17, 31, 45] {
             if track >= r - 10 {
                 continue;
             }
@@ -370,7 +567,11 @@ impl Plot<'_> {
                         b - 7,
                         a,
                         b - 5,
-                        if self.night { LIGHT } else { 0x385168 },
+                        if self.night && j % 3 == 0 {
+                            LIGHT
+                        } else {
+                            0x385168
+                        },
                     );
                 }
             }

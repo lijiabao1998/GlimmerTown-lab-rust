@@ -44,6 +44,9 @@ pub fn season(day: u32) -> usize {
     }
 }
 pub fn stars(s: &Stats) -> u8 {
+    if let Some(rating) = s.market.rating {
+        return rating;
+    }
     if s.pop == 0 {
         return 0;
     }

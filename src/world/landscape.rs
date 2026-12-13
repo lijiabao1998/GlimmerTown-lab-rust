@@ -275,6 +275,21 @@ impl Ground {
                 0
             }) + detail.texture as usize
         };
+        if z < 0.5 {
+            // At overview scale the water body and sandbanks read as continuous
+            // bands. Keep the seasonal colour but omit the subpixel stipple.
+            let stamp = &self.atlas[ix - ix % 4];
+            let tint = if water {
+                0x3772b7
+            } else {
+                stamp.pixels.rgb[(stamp.y * stamp.pixels.w + stamp.x) as usize]
+            };
+            diamond(p, x, y, r + 1, tint, 255);
+            if detail.feature > 0 && matches!(k, Grass | Hill) {
+                ornament(p, t, z, detail.feature, seed);
+            }
+            return;
+        }
         self.atlas[ix].paste(p, x, y, z);
         if water {
             let wave = ((s.time % 64 + seed % 64) % 64) as i32;
@@ -411,7 +426,15 @@ impl Ground {
 }
 
 fn ornament(p: &mut Canvas, t: Tile, z: f32, kind: u8, seed: u32) {
-    let (x, y) = (t.x, t.y + scaled(16, z));
+    // Keep the footprint inside the tile. The next pair of foreground
+    // diamonds would otherwise cover the planter and the sides of rocks.
+    let inset = match kind {
+        7 => 7,
+        1 | 3 | 6 | 9 => 5,
+        2 => 4,
+        _ => 2,
+    };
+    let (x, y) = (t.x, t.y + scaled(16 - inset, z));
     let mut rect = |u: i32, v: i32, w: i32, h: i32, c: u32| {
         p.rect(
             x + scaled(u, z),
@@ -423,68 +446,93 @@ fn ornament(p: &mut Canvas, t: Tile, z: f32, kind: u8, seed: u32) {
     };
     match kind {
         1 => {
-            rect(-6, -6, 13, 7, 0x3c4946);
-            rect(-5, -5, 11, 5, 0x737f7f);
-            rect(-2, -10, 7, 6, 0x444b53);
-            rect(-1, -9, 5, 5, 0x8d9694);
-            rect(-1, -9, 3, 2, 0xb9c1b3);
+            rect(-7, -6, 14, 7, 0x303843);
+            rect(-4, -9, 10, 7, 0x303843);
+            rect(-2, -11, 7, 4, 0x303843);
+            rect(-6, -5, 12, 5, 0x636873);
+            rect(-3, -8, 8, 6, 0x808993);
+            rect(-1, -10, 5, 5, 0x848c98);
+            rect(-1, -10, 4, 1, 0xb2b8bb);
+            rect(-5, -5, 4, 1, 0x999fa5);
+            rect(3, -7, 2, 5, 0x5a6574);
         }
         2 => {
-            for k in -4..=4 {
-                let h = 9 + (hash(seed ^ (k as u32)) % 9) as i32;
-                rect(k * 2, -h, 2, h, 0x383c1d);
-                rect(k * 2, -h + 1, 1, h - 1, 0xb3a64d);
+            for i in -3..=3 {
+                let h = 12 + (hash(seed ^ (i as u32)) % 8) as i32;
+                let x = i * 3;
+                rect(x, -h, 2, h, 0x3c3b22);
+                rect(x, -h + 1, 1, h - 1, 0xc3ae4b);
+                rect(x - 1, -h, 3, 4, 0x2d3821);
+                rect(x, -h + 1, 1, 2, 0xb36e31);
             }
         }
         3 => {
-            for u in -2..=2 {
-                let h = 3 + (hash(seed ^ (u as u32)) % 5) as i32;
-                rect(u * 3, -h, 3, h, 0x365734);
-                rect(
-                    u * 3,
-                    -h - 1,
-                    2,
-                    2,
-                    if u == 1 { 0xf7e18b } else { 0xaad771 },
-                );
+            rect(-9, -4, 18, 5, 0x283725);
+            for j in -2i32..=2 {
+                let x = j * 3;
+                let h = 8 - j.abs() + (hash(seed ^ (j as u32)) % 3) as i32;
+                rect(x - 2, -h + 1, 5, h - 1, 0x273e2b);
+                rect(x - 1, -h, 3, h - 2, 0x32532f);
+                rect(x - 1, -h + 1, 3, h - 3, 0x608a36);
+                rect(x - 1, -h + 1, 2, 2, 0xa5c45b);
+                if j.abs() < 2 {
+                    rect(x, -h + 2, 2, 2, if j == 0 { 0xeaaf55 } else { 0xc0da7e });
+                }
             }
         }
         7 => {
-            rect(-11, -5, 23, 6, 0x523c31);
-            rect(-10, -4, 21, 4, 0xbb8463);
-            for k in 0..6 {
+            rect(-12, -6, 25, 7, 0x403329);
+            rect(-11, -5, 23, 5, 0x80563c);
+            rect(-11, -5, 23, 1, 0xd09c6d);
+            rect(-10, -2, 21, 1, 0xa97549);
+            rect(-11, -9, 23, 3, 0x2b4229);
+            for j in 0..7 {
+                let x = j * 3 - 9;
+                let y = -11 - (hash(seed ^ j as u32) % 2) as i32;
+                rect(x - 1, y, 3, 5, 0x243420);
+                rect(x, y + 2, 1, 3, 0x73ae4e);
                 rect(
-                    -9 + k * 3,
-                    -7,
+                    x,
+                    y + 1,
                     2,
                     2,
-                    [0xf39497, 0xffe7b6, 0xe7ab41][k as usize % 3],
+                    [0xeb87a5, 0xf6cf5c, 0xd7c5e9][j as usize % 3],
                 );
             }
         }
         4 | 5 => {
-            rect(-2, -21, 5, 21, 0x454c53);
-            rect(-1, -18, 3, 17, 0x919691);
-            rect(-5, -21, 11, 8, 0x636970);
-            rect(-4, -20, 9, 6, 0xe1d4a0);
-            rect(-7, -23, 15, 3, 0x353c4a);
-            rect(-4, -25, 9, 3, 0x5e6773);
-            rect(-2, -29, 5, 4, 0x545c68);
+            rect(-4, -5, 9, 6, 0x343643);
+            rect(-3, -4, 7, 4, 0x6f7484);
+            rect(-2, -18, 5, 16, 0x313744);
+            rect(-1, -16, 3, 12, 0x93979c);
+            rect(-6, -21, 13, 10, 0x343643);
+            rect(-5, -20, 11, 8, 0x737b8a);
+            rect(-4, -19, 9, 5, 0xdac78b);
+            rect(-8, -23, 17, 5, 0x343643);
+            rect(-7, -22, 15, 3, 0x838994);
+            rect(-6, -26, 13, 4, 0x343643);
+            rect(-5, -26, 11, 4, 0x666d7c);
+            rect(-3, -29, 7, 4, 0x343643);
+            rect(-2, -28, 5, 4, 0x717989);
+            rect(-1, -32, 3, 4, 0x404757);
         }
         6 | 9 => {
-            rect(-9, -3, 19, 4, 0x525e63);
-            rect(-8, -4, 17, 3, 0x9db5bd);
-            rect(-7, -4, 15, 2, 0x5b99b1);
-            rect(-2, -10, 5, 6, 0xa8b9b5);
-            rect(0, -14, 1, 5, 0xe4f0e7);
-            rect(-3, -12, 7, 1, 0xdaece9);
+            rect(-10, -5, 21, 6, 0x303843);
+            rect(-9, -4, 19, 4, 0x9ba5af);
+            rect(-8, -5, 17, 2, 0x629db8);
+            rect(-3, -10, 7, 6, 0x313e52);
+            rect(-2, -9, 5, 5, 0x96a4b5);
+            rect(-1, -15, 3, 6, 0x325067);
+            rect(0, -15, 1, 6, 0x9bddee);
+            rect(-2, -13, 5, 2, 0xe0e9ed);
         }
         _ => {
             rect(-2, -21, 5, 21, 0x55391e);
-            rect(-9, -23, 18, 12, 0x453520);
-            rect(-8, -22, 16, 10, 0x9d794b);
-            rect(-6, -20, 10, 1, 0x543922);
-            rect(-6, -17, 12, 1, 0x543922);
+            rect(-1, -15, 2, 14, 0x906739);
+            rect(-9, -25, 18, 13, 0x453520);
+            rect(-8, -24, 16, 11, 0x9d794b);
+            rect(-6, -21, 10, 1, 0x543922);
+            rect(-6, -18, 12, 1, 0x543922);
         }
     }
 }

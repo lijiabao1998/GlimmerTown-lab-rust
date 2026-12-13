@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod daily;
+mod disasters;
 mod grid;
+mod sequence;
 mod urban;
 pub const DISASTERS: &[&str] = &[
     "地震",
@@ -180,6 +182,14 @@ pub struct Town {
     pub steel: i32,
     pub fuel: i32,
     pub towers: BTreeMap<usize, usize>,
+    pub styles: BTreeMap<usize, u8>,
+    pub(crate) sequence: sequence::Sequence,
+    pub(crate) ailments: BTreeSet<usize>,
+    pub(crate) access_jobs: BTreeMap<usize, f64>,
+    pub(crate) mobility_grace: u8,
+    pub market: daily::MarketState,
+    close: Option<daily::CensusClose>,
+    pub recovery: disasters::Recovery,
     pub hazard_days: [u8; 10],
     #[serde(skip)]
     pub policy: crate::council::Effects,
@@ -216,6 +226,14 @@ impl Default for Town {
             steel: 0,
             fuel: 0,
             towers: BTreeMap::new(),
+            styles: BTreeMap::new(),
+            sequence: Default::default(),
+            ailments: Default::default(),
+            access_jobs: Default::default(),
+            mobility_grace: 14,
+            market: Default::default(),
+            close: None,
+            recovery: Default::default(),
             hazard_days: [0; 10],
             policy: Default::default(),
             events: Vec::new(),
@@ -236,6 +254,7 @@ impl Default for Town {
 }
 
 pub struct Stats {
+    pub market: daily::MarketReport,
     pub pop: i32,
     pub jobs: i32,
     pub happy: i32,
@@ -287,11 +306,12 @@ impl Town {
     pub fn generate(n: usize, seed: u32, difficulty: u8) -> Self {
         let n = n.clamp(N, 1000);
         let difficulty = difficulty.min(3);
-        let (cells, seed) = crate::terrain::generate_with_seed(n, seed);
+        let (cells, seed, stream) = crate::terrain::generate_with_seed(n, seed);
         let resources = crate::terrain::resources(n, seed, &cells);
         Self {
             n,
             seed,
+            sequence: sequence::Sequence::new(stream),
             difficulty,
             sandbox: difficulty == 3,
             cells,
@@ -439,7 +459,28 @@ impl Town {
             || (self.debt == 0 && self.installment != 0)
             || (self.installment > 0 && self.debt % self.installment != 0)
             || !self.valid_towers()
-            || self.hazard_days.iter().any(|&d| d > 30)
+            || self.hazard_days.iter().any(|&d| d > 100)
+            || self
+                .styles
+                .iter()
+                .any(|(&i, &v)| i >= self.cells.len() || v >= 12)
+            || self
+                .close
+                .as_ref()
+                .is_some_and(|q| !q.valid(self.day, self.cells.len()))
+            || self.mobility_grace > 14
+            || self
+                .access_jobs
+                .iter()
+                .any(|(&i, &v)| i >= self.cells.len() || !(0.0..=1.).contains(&v))
+            || !self.sequence.valid()
+            || self
+                .ailments
+                .iter()
+                .chain(self.market.plots.keys())
+                .any(|&i| i >= self.cells.len())
+            || !self.market.valid()
+            || !self.valid_recovery()
             || [self.food, self.goods, self.waste, self.steel, self.fuel]
                 .iter()
                 .any(|v| !(0..=100_000_000).contains(v))
@@ -524,7 +565,23 @@ impl Town {
     }
 
     pub fn cost_at(&self, i: usize, k: Kind) -> i32 {
-        (self.base_cost(i, k) as f32 * self.policy.build).round() as i32
+        if k == Clear
+            && !self.sandbox
+            && let Some(cost) = self.cleanup_cost(i)
+        {
+            return cost;
+        }
+        let tree_fee = if !self.sandbox
+            && self.n != N
+            && self.cells.get(i).is_some_and(|c| c.kind == Tree)
+            && !matches!(k, Clear | Dig | Land | Raise)
+            && k.id() != "stad"
+        {
+            Clear.cost()
+        } else {
+            0
+        };
+        ((self.base_cost(i, k) + tree_fee) as f32 * self.policy.build).round() as i32
     }
     fn base_cost(&self, i: usize, k: Kind) -> i32 {
         if self.sandbox {
@@ -702,6 +759,14 @@ impl Town {
 
     pub fn can_place(&self, i: usize, k: Kind) -> Result<(), &'static str> {
         let c = *self.cells.get(i).ok_or("請選擇地圖內的格子")?;
+        if k == Clear && self.cleanup_cost(i).is_some() {
+            return if self.sandbox || self.cash >= self.cost_at(i, k) {
+                Ok(())
+            } else {
+                Err("預算不足")
+            };
+        }
+        self.check_debris(i, k)?;
         if let Project(_) = k {
             let e = k.entry().ok_or("找不到這項建設")?;
             if !self.sandbox && self.high_rank < e.rank {
@@ -760,8 +825,13 @@ impl Town {
 
     pub fn place(&mut self, i: usize, k: Kind) -> Result<(), &'static str> {
         self.can_place(i, k)?;
+        self.close = None;
         let c = self.cells[i];
         let cost = self.cost_at(i, k);
+        if k == Clear && self.clear_crater(i) {
+            self.cash = self.cash.saturating_sub(cost);
+            return Ok(());
+        }
         match k {
             Clear => {
                 if let Some(ids) = self
@@ -779,7 +849,12 @@ impl Town {
                     let root = self.anchor(i);
                     self.sites.remove(&root);
                     self.incidents.remove(&root);
+                    self.forget_damage(root);
+                    self.styles.remove(&root);
                     self.established.remove(&root);
+                    self.market.plots.remove(&root);
+                    self.ailments.remove(&root);
+                    self.access_jobs.remove(&root);
                     let size = self.towers.remove(&root).unwrap_or_else(|| c.kind.size());
                     for j in footprint(root, self.n, size) {
                         self.cells[j] = self.ground.remove(&j).unwrap_or_else(|| Cell::flat(Grass));
@@ -812,8 +887,13 @@ impl Town {
                 }
                 if k.zone().is_some() {
                     self.established.remove(&i);
+                    self.market.plots.remove(&i);
+                    self.styles.remove(&i);
                 }
             }
+        }
+        if k == Tower && self.n != N {
+            self.styles.insert(i, (self.sequence.unit() * 5.) as u8);
         }
         self.cash = self.cash.saturating_sub(cost);
         Ok(())

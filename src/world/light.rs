@@ -37,7 +37,18 @@ impl Sky {
     pub(super) fn clear(&self, p: &mut Canvas) {
         for y in 0..p.h {
             let a = (y * 255 / p.h) as u32;
-            p.rect(0, y, p.w, 1, mix(0x10182a, 0x263752, a));
+            let sea = mix(0x407fbf, 0x3770b7, a);
+            p.rect(
+                0,
+                y,
+                p.w,
+                1,
+                if y % 15 == 0 {
+                    mix(sea, 0x8ec5da, 36)
+                } else {
+                    sea
+                },
+            );
         }
     }
     pub(super) fn shadow(&self, p: &mut Canvas, x: i32, y: i32, size: i32, c: Cell, z: f32) {
@@ -123,7 +134,11 @@ impl Sky {
         let b = table(shade(172.), twilight * colour[2], 0);
         if self.sun < 0.999 || weather != 0 {
             for c in &mut p.rgb {
-                if *c == 0xffdc83 || *c == 0xffb865 || *c == 0xffd693 {
+                if *c == 0xffdc83 {
+                    *c = mix(0xb29876, *c, (to_day * 255.) as u32);
+                    continue;
+                }
+                if matches!(*c, 0xffb865 | 0xffd693 | 0x78d5da | 0xc96091 | 0x9483ce) {
                     continue;
                 }
                 *c = r[(*c >> 16 & 255) as usize]

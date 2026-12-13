@@ -9,9 +9,11 @@ impl Plot<'_> {
         }
         match self.season {
             0 if self.seed.is_multiple_of(43) => (0x764c55, 0xb0767f, 0xeeabb0, 0xffd6ca),
-            0 if self.seed % 11 == 3 => (0x3a5433, 0x607f55, 0x96ac71, 0xc0c58b),
-            0 if self.seed % 11 == 4 && n < 3 => (0x542f29, 0x913e32, 0xbb5941, 0xd59960),
-            0 if n < 4 => (0x29452b, 0x3d6831, 0x58853c, 0x83a85a),
+            0 if self.seed % 11 == 3 => (0x415b3a, 0x789566, 0x9eae7a, 0xc7d58f),
+            0 if self.seed % 11 == 4 && n < 5 => (0x542f29, 0x913e32, 0xbb5941, 0xd59960),
+            0 if self.seed % 11 == 8 && n <= 1 => (0x584130, 0xbd8439, 0xd7b541, 0xf6da7a),
+            0 if self.seed % 11 == 9 => (0x38582d, 0x60933b, 0x82b34b, 0xc0d471),
+            0 if n < 4 => (0x29452b, 0x3d6831, 0x58853c, 0x93ad61),
             0 => (0x31542e, 0x4a7733, 0x68923e, 0x9eb558),
             2 if n < 3 => (0x674639, 0xae5334, 0xd87531, 0xf3a854),
             2 => (0x6e5432, 0xb58431, 0xd9a33a, 0xf6d067),
@@ -55,9 +57,9 @@ impl Plot<'_> {
         self.p.rect(x - 2, y - h, 1, h - 2, 0x95744c);
         if species < 2 {
             for tier in 0..4 {
-                let w = (r - tier * 2).max(3);
+                let w = (r - tier * 3).max(3);
                 let b = y - r / 2 - tier * r * 2 / 3;
-                let top = b - w - r / 2;
+                let top = b - w - r * 2 / 3;
                 self.p.poly(
                     &[
                         (x - w, b),
@@ -109,20 +111,42 @@ impl Plot<'_> {
             return;
         }
         let (shade, leaf, lit, rim) = self.foliage();
-        let w = if species == 2 || species == 3 {
-            r + 3
-        } else {
-            r
+        let w = match species {
+            2 => r + 5,
+            3 | 9 => r + 3,
+            4 | 8 => r,
+            _ => r + 1,
         };
-        let height = if species == 3 { r - 2 } else { r + 3 };
-        let base = y - h + 3;
+        let height = match species {
+            2 => r + 7,
+            3 => r + 5,
+            4 | 8 => r + 11,
+            _ => r + 9,
+        };
+        let base = y - h + 4;
+        // Opaque outer limbs and a forked central stem give the larger
+        // canopies a readable junction with the trunk at normal zoom.
+        for d in [-1, 1] {
+            self.p.line(x, base + 6, x + 6 * d, base - 2, 0x332a25);
+            self.p.line(x, base + 5, x + 5 * d, base - 2, 0x785938);
+        }
+        self.p.rect(x - 3, base, 7, h - 5, 0x332a25);
+        self.p.rect(x - 2, base, 3, h - 6, 0x765135);
+        self.p.rect(x - 2, base + 2, 1, h - 9, 0x997554);
         for j in 0..height {
-            let taper = if j < 2 {
-                2 - j
+            let taper = if j < 3 {
+                (3 - j).pow(2) / 2
             } else {
-                ((j * 4 - height * 2).max(0)).pow(2) / (height * 6)
+                ((j * 4 - height * 2).max(0)).pow(2) / (height * 7)
             };
-            let span = w - taper;
+            let scallop = if species == 2 || species == 3 {
+                0
+            } else if j > height / 2 && j % 6 == 2 {
+                1
+            } else {
+                0
+            };
+            let span = (w - taper - scallop).max(2);
             self.p.rect(x - span, base - j, span * 2 + 1, 1, 0x1e3825);
             if j > 0 && j < height - 1 {
                 self.p.rect(
@@ -133,7 +157,13 @@ impl Plot<'_> {
                     if j < height / 3 { shade } else { leaf },
                 );
                 if j > height / 3 {
-                    self.p.rect(x - span + 2, base - j, span, 1, lit);
+                    let edge = span + ((j / 3) % 3) - 1;
+                    self.p
+                        .rect(x - span + 2, base - j, edge.min(2 * span - 2), 1, lit);
+                    if j > height * 2 / 3 && span > 5 {
+                        self.p
+                            .rect(x + 1, base - j, (span - 3) / 2, 1, mix(lit, leaf, 100));
+                    }
                 }
             }
         }
@@ -153,9 +183,42 @@ impl Plot<'_> {
                 },
             );
         }
+        // Broken patches of foliage and spring blossom. The seed determines
+        // both colour and location so individual trees never flicker.
+        for j in 0..w + 4 {
+            let h = self.seed.wrapping_add(j as u32).wrapping_mul(0xa5f75c3d);
+            let dx = (h % (2 * w - 8) as u32) as i32 - w + 4;
+            let dy = ((h >> 10) % (height - 8) as u32) as i32 + 3;
+            let flower = self.season == 0 && !self.snow && (h >> 27) == 0;
+            let c = if flower {
+                0xfbb1bd
+            } else if dy < height / 3 {
+                leaf
+            } else if dx < 0 {
+                rim
+            } else {
+                lit
+            };
+            self.p
+                .rect(x + dx, base - dy, if flower { 2 } else { 1 }, 2, c);
+            if flower {
+                self.p.pixel(x + dx + 1, base - dy, 0xffddd2);
+            }
+        }
+        // Bright, broken leaf clusters keep the crown legible at low zoom.
+        let spot = if self.snow { SNOW } else { rim };
+        for (a, b) in [
+            (-w / 2, height * 2 / 3),
+            (-w / 4, height - 4),
+            (w / 3, height / 2),
+        ] {
+            self.p.rect(x + a - 1, base - b, 3, 2, spot);
+            self.p.pixel(x + a - 2, base - b + 2, lit);
+            self.p.pixel(x + a + 3, base - b - 1, spot);
+        }
         if species == 2 {
             for dx in (-w + 1..w).step_by(3) {
-                let l = 5 + ((dx * dx + 7) % 9);
+                let l = 8 + ((dx * dx + 7) % 9);
                 self.p.rect(x + dx, base, 2, l, shade);
                 self.p.rect(x + dx, base, 1, l - 1, lit);
             }

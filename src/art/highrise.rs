@@ -31,43 +31,93 @@ pub fn tower(
     s.diamond(r + 2, 0x858277);
     s.diamond(r, if snow { SNOW } else { 0xc5bba2 });
     let homes = kind == Kind::Home;
-    let height = 66 + n * 19 + ((seed >> 8) % 8) as i32 * 6;
-    // Common plinth, then side wings and roof gardens in back-to-front order.
-    if homes {
-        s.house(r - 3, r - 3, 10, Cream, Flat);
-        let d = if n == 3 { 19 } else { 12 };
-        let b = if n == 3 { 14 } else { 10 };
-        let mut blocks = [
-            (-d, -d, height),
-            (d, -d, height - 32),
-            (-d, d, height - 48),
-            (d, d, if n == 3 { height - 59 } else { 0 }),
-        ];
-        blocks.sort_by_key(|&(a, b, _)| s.point(a, b, 0).1);
-        for (u, v, h) in blocks {
-            let mut wing = s.at(u, v, 10);
-            wing.seed = wing.seed.wrapping_add((u * 11 + v) as u32);
-            if h > 0 {
-                wing.slab(b, h, true);
-                wing.at(-3, 2, h).shrub(3);
-                wing.at(4, -2, h).shrub(2);
-            } else {
-                wing.tree(6);
+    // The shallow common plinth leaves room for a promenade at the edges.
+    let plinth = if n == 3 { 20 } else { 16 };
+    s.house(
+        r - 3,
+        r - 3,
+        plinth,
+        if homes { Cream } else { Steel },
+        Flat,
+    );
+    if !homes {
+        s.awning(r - 3, r - 3);
+    }
+    if n == 3 && homes {
+        let mut wings = [(-20, -20, 255), (-20, 20, 193), (20, -20, 132)];
+        wings.sort_by_key(|&(u, v, _)| s.point(u, v, 0).1);
+        // Each bridge starts at a wall and ends at the adjacent wall.
+        // Its near end gets clipped by the next shaft, even after a turn.
+        for (i, (u, v, h)) in wings.into_iter().enumerate() {
+            for &(a, b, _) in &wings[..i] {
+                let diagonal = a != u && b != v;
+                let deck = plinth + if diagonal { 94 } else { 74 };
+                let (from, fy) = s.point(a, b, deck);
+                let (to, ty) = s.point(u, v, deck);
+                let span = (to - from).abs();
+                let start = if diagonal { 23 } else { 12 };
+                for k in start..span {
+                    let x = from + (to - from).signum() * k;
+                    let y = fy + (ty - fy) * k / span;
+                    s.p.rect(x, y - 3, 1, 7, 0x794c3f);
+                    s.p.rect(x, y - 2, 1, 5, IVORY);
+                    if k % 5 != 0 {
+                        s.p.rect(x, y - 1, 1, 3, if night { LIGHT } else { 0x587986 });
+                    }
+                }
+            }
+            let mut wing = s.at(u, v, plinth);
+            wing.seed = seed.wrapping_add(3 * (i as u32 + 3));
+            wing.slab(12, h, true);
+            for (a, b) in [(4, -2), (-5, 0), (1, 5)] {
+                let mut roof = wing.at(a, b, h);
+                roof.p.rect(roof.x - 1, roof.y - 2, 2, 4, 0x80513e);
+                roof.at(0, 0, 3).shrub(2);
             }
         }
+    } else if n == 3 {
+        // Twin office buildings face a glazed winter garden.
+        for (u, v, h) in [(-14, -14, 230), (-14, 19, 153)] {
+            let mut wing = s.at(u, v, plinth);
+            wing.slab(13, h, false);
+            wing.at(0, 0, h).slab(9, 12, false);
+            wing.at(3, -3, h + 12).mast(22);
+        }
+        s.at(17, 0, plinth).house(11, 32, 22, Glass, Hip);
     } else {
-        // A retail gallery below a tower with offset glass setbacks.
-        s.house(r - 2, r - 3, 14, White, Flat);
-        s.awning(r - 2, r - 3);
-        let base = if n == 3 { 26 } else { 19 };
-        s.at(0, 0, 14).slab(base, height / 2, false);
-        let top = height / 2 + 14;
-        let dx = if seed & 1 == 0 { 4 } else { -4 };
-        s.at(dx, 0, top)
-            .slab(base - 5, height - height / 2 - 9, false);
-        let z = height + 5;
-        s.at(dx, 0, z).house(base - 10, base - 9, 9, Steel, Flat);
-        s.at(dx + 1, -3, z + 9).mast(14);
+        match seed % 4 {
+            0 => {
+                let mut needle = s.at(0, 0, plinth);
+                needle.slab(4, 274, homes);
+                needle.at(0, 0, 274).mast(32);
+            }
+            2 => {
+                let mut z = plinth;
+                for j in 0..7 {
+                    let rad = 20 - 2 * j;
+                    let height = 21 + j % 3;
+                    s.at(0, 0, z).slab(rad, height, homes);
+                    z += height;
+                }
+                s.at(0, 0, z).house(6, 6, 5, Steel, Hip);
+            }
+            family => {
+                let mut wings = if family == 1 {
+                    [(-17, 16, 76), (17, -16, 263), (0, 0, 0)]
+                } else {
+                    [(-13, 12, 83), (13, -12, 248), (0, 0, 156)]
+                };
+                wings.sort_by_key(|&(u, v, _)| s.point(u, v, 0).1);
+                for (u, v, h) in wings {
+                    if h > 0 {
+                        let mut wing = s.at(u, v, plinth);
+                        wing.slab(if u == 0 { 3 } else { 5 }, h, homes);
+                        wing.at(0, 0, h)
+                            .diamond(3, if snow { SNOW } else { 0x96836a });
+                    }
+                }
+            }
+        }
     }
     for (u, v) in [(-r, r), (r, -r), (-r, -r), (r, r)] {
         let (x, y) = s.point(u, v, 0);
@@ -85,15 +135,16 @@ impl Plot<'_> {
         let front = y + r;
         let roof = y - h;
         let facade = match (homes, self.seed % 3) {
-            (true, 0) => (0xf0e7de, 0x926a5c, 0xb89258),
+            (true, 0) => (0xffeee5, 0x965e53, 0xb7834d),
             (true, 1) => (0xe5dfcf, 0x756c65, 0xc49a61),
             (true, _) => (0xe6e1d5, 0x9a7164, 0xa67d51),
             (_, 0) => (0x87a6c0, 0x445676, 0x455774),
             (_, 1) => (0x849dab, 0x455d72, 0x536978),
             _ => (0x9db8bc, 0x506f7b, 0x486a73),
         };
-        let floors = (h / if homes { 9 } else { 6 }).max(1);
-        let bays = (2 * r / 6).max(2);
+        let homes = homes || r <= 5;
+        let floors = (h / if homes && r > 6 { 11 } else { 7 }).max(1);
+        let bays = (2 * r / if homes && r > 6 { 7 } else { 6 }).max(1);
         let p = &mut self.p;
         for (sign, c) in [(-1, facade.0), (1, facade.1)] {
             let end = x + sign * 2 * r;
@@ -121,23 +172,23 @@ impl Plot<'_> {
                         .seed
                         .wrapping_add((f * 97 + k * 13 + sign * 3) as u32)
                         .wrapping_mul(0x85ebca6b);
-                    let lit = self.night && hash >> 29 > 4;
+                    let lit = self.night && (hash ^ (hash >> 11)) % 10 < if homes { 6 } else { 4 };
                     if homes {
-                        p.rect(a - 1, b - fh + 4, 3, fh - 3, 0x202b44);
-                        p.rect(
-                            a - 1,
-                            b - fh + 5,
-                            2,
-                            fh - 5,
-                            if lit {
-                                LIGHT
-                            } else if sign < 0 {
-                                0x455973
-                            } else {
-                                0x384462
-                            },
-                        );
-                        p.pixel(a, b, if sign < 0 { 0xd3b7a0 } else { 0xb98f7a });
+                        let top = b - fh + 4;
+                        let height = if r > 6 { 5 } else { (fh - 3).clamp(4, 5) };
+                        let glass = if lit {
+                            LIGHT
+                        } else if sign < 0 {
+                            0x273952
+                        } else {
+                            0x313448
+                        };
+                        p.rect(a - 1, top, 3, height, if lit { 0xb98756 } else { 0x202b44 });
+                        p.rect(a - 1, top + 1, if r > 6 { 3 } else { 2 }, height - 2, glass);
+                        if !lit {
+                            p.pixel(a - 1, top + 1, 0x607082);
+                        }
+                        p.rect(a - 1, top + height, 3, 1, mix(c, INK, 43));
                     } else {
                         let tint = if lit {
                             LIGHT
@@ -182,13 +233,13 @@ mod tests {
         let key = 0x1000000;
         for n in [2, 3] {
             let x = n * 32 + 8;
-            let y = n * 16 + 225;
+            let y = n * 16 + 405;
             let mut p = Canvas::new(2 * x + 1, y + 16 * n + 9);
             for kind in [Kind::Home, Kind::Shop] {
-                for angle in 0..4 {
+                for (angle, seed) in (0..4).flat_map(|turn| (0..4).map(move |v| (turn, v))) {
                     p.rgb.fill(key);
                     tower(
-                        &mut p, x, y, kind, n as usize, 0x7ff, 3, true, 142, angle, false,
+                        &mut p, x, y, kind, n as usize, seed, 3, true, 142, angle, false,
                     );
                     assert!(p.rgb.contains(&LIGHT));
                     assert!(

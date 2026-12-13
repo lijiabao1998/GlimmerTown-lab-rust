@@ -95,6 +95,12 @@ fn slot_replay() -> io::Result<()> {
     let mut g = Game::desktop();
     assert!(!g.active);
     assert_eq!(g.slot_ready, [false; 3]);
+    for mode in [2, 0, 1] {
+        g.apply(Action::Sound);
+        g = Game::desktop();
+        assert_eq!(g.prefs.sound, mode);
+    }
+    println!("Preferences: sound 1 -> 2 -> 0 -> 1 across three fresh sessions");
     click(&mut g, Action::Open(Page::New));
     click(&mut g, Action::Start(Mode::Free));
     for _ in 0..26 {

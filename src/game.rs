@@ -288,6 +288,7 @@ pub enum Action {
     Tax(i32),
     Ledger(u8),
     Follow(usize),
+    RestoreSite(u8),
     Target(i32),
     Days(i32),
     PlayGoal,
@@ -434,7 +435,7 @@ impl Game {
                         "{} {}日 {}人{}",
                         s.name,
                         s.town.day,
-                        s.town.stats().pop,
+                        s.town.reported_stats().pop,
                         if bak { " 備份" } else { "" }
                     ),
                     Err(_) => "無法讀取".into(),
@@ -443,7 +444,7 @@ impl Game {
         }
     }
     fn sound(&mut self, cue: u8) {
-        self.seq = self.seq.wrapping_add(1);
+        self.seq = self.seq.wrapping_add(1).max(1);
         self.cue = cue;
     }
     pub fn say(&mut self, s: impl Into<String>) {
@@ -455,7 +456,7 @@ impl Game {
         self.say(e);
     }
     pub fn refresh(&mut self) {
-        self.stats = self.state.town.stats();
+        self.stats = self.state.town.reported_stats();
         self.state.life.refresh(&self.state.town, &self.stats);
         self.dirty = true;
     }
@@ -770,12 +771,23 @@ impl Game {
         self.state
             .council
             .set_trade(self.stats.food_sales, self.stats.steel_used);
+        let pop = self.stats.pop;
         self.state.town.tick();
         if self.mayor && self.state.town.day.is_multiple_of(self.pace) {
             self.mayor_step();
         }
-        self.stats = self.state.town.stats();
+        self.stats = self.state.town.reported_stats();
+        if self.state.town.sequence.thunder {
+            self.sound(6);
+        } else if self.stats.pop > pop {
+            self.sound(5);
+        }
         self.state.life.tick(&self.state.town, &self.stats);
+        if self.state.town.n != 20 {
+            let t = &mut self.state.town;
+            t.access_jobs = self.state.life.labor_access(t, &self.stats);
+            t.mobility_grace = t.mobility_grace.saturating_sub(1);
+        }
         self.state.council.set_riders(self.state.life.riders());
         self.state.council.tick(&mut self.state.town, &self.stats);
         let t = &mut self.state.town;
@@ -817,7 +829,7 @@ impl Game {
         if self.page != Page::City || !self.active {
             return;
         }
-        self.state.hour = (self.state.hour + dt * 24. / 110.) % 24.;
+        self.state.hour = (self.state.hour + dt.min(2.) * 24. / 110.) % 24.;
         if self.stroke.is_none() {
             self.state.elapsed_day =
                 (self.state.elapsed_day + dt * SPEEDS[self.speed] as f32).min(7.2);
@@ -829,6 +841,7 @@ impl Game {
                 self.auto();
             }
         }
+        self.state.life.advance(dt, self.state.hour);
     }
 
     pub fn apply(&mut self, a: Action) {
@@ -1097,6 +1110,29 @@ impl Game {
                     },
                 );
                 self.change_page(Page::Ledger);
+            }
+            RestoreSite(action) => {
+                if self.page != Page::Inspect {
+                    return;
+                }
+                let Some(i) = self.selected else {
+                    return;
+                };
+                let idx = self.state.town.anchor(i);
+                let before = self.state.clone();
+                let (ok, name) = match action {
+                    0 => (self.state.town.repair(idx), "建物修復"),
+                    1 => (self.state.town.import_parts(idx), "進口零件"),
+                    _ => (self.state.town.temporary(idx), "臨時搶修"),
+                };
+                if ok {
+                    self.snapshot(before, format!("第 {} 天 · {name}", self.state.town.day));
+                    self.say(format!("已執行{name}"));
+                    self.sound(2);
+                } else {
+                    self.state = before;
+                    self.error("目前無法施工，請檢查資金、零件及損壞情況");
+                }
             }
             Follow(i) => {
                 self.view.center_on(i);

@@ -1,6 +1,10 @@
 use super::programs::{PROGRAMS, Program};
 use super::*;
 
+#[path = "reviews.rs"]
+mod reviews;
+use reviews::{Baseline, family, shock_observed};
+
 /// A pending change retains the previous setting until work has finished.
 /// Daily work is recorded in thousandths to avoid save/load rounding drift.
 #[derive(Clone, Serialize, Deserialize)]
@@ -17,6 +21,14 @@ pub(super) struct Plan {
     pub verdict: u8,
     pub shock: bool,
     pub retained: bool,
+    #[serde(default)]
+    sample: Option<Baseline>,
+    #[serde(default)]
+    pub confidence: u8,
+    #[serde(default)]
+    pub score: i16,
+    #[serde(default)]
+    pub breached: bool,
 }
 
 impl Plan {
@@ -62,25 +74,38 @@ fn has_junction(t: &Town) -> bool {
 
 impl Council {
     pub(super) fn valid_plans(&self) -> bool {
-        self.plans.iter().all(|(&key, p)| {
-            let Some(spec) = PROGRAMS.get(usize::from(key)) else {
-                return false;
-            };
-            let valid = |v: i32| {
-                if key < 3 {
-                    (50..=200).contains(&v) && v % 10 == 0
-                } else {
-                    matches!(v, 0 | 1)
-                }
-            };
-            valid(p.old)
-                && valid(p.target)
-                && p.work <= spec.days * 1000
-                && p.started > 0
-                && p.verdict <= 4
-                && (p.live == 0 || (p.live >= p.started && p.work == spec.days * 1000))
-                && (p.next == 0 || (p.live > 0 && p.next >= p.live))
-        })
+        self.last_changes
+            .iter()
+            .all(|(&key, &day)| key < 29 && day > 0)
+            && self.plans.iter().all(|(&key, p)| {
+                let Some(spec) = PROGRAMS.get(usize::from(key)) else {
+                    return false;
+                };
+                let valid = |v: i32| {
+                    if key < 3 {
+                        (50..=200).contains(&v) && v % 10 == 0
+                    } else {
+                        matches!(v, 0 | 1)
+                    }
+                };
+                valid(p.old)
+                    && valid(p.target)
+                    && p.target != p.old
+                    && (key < 29 || (p.old == 0 && p.target == 1))
+                    && p.confidence <= 100
+                    && (-200..=200).contains(&p.score)
+                    && (!p.retained || p.next == 0)
+                    && (p.live > 0
+                        || (p.work < spec.days * 1000
+                            && p.verdict == 0
+                            && p.reviews == 0
+                            && !p.retained))
+                    && p.work <= spec.days * 1000
+                    && p.started > 0
+                    && p.verdict <= 4
+                    && (p.live == 0 || (p.live >= p.started && p.work == spec.days * 1000))
+                    && (p.next == 0 || (p.live > 0 && p.next >= p.live))
+            })
     }
 
     pub(super) fn setting(&self, key: u8) -> i32 {
@@ -94,21 +119,25 @@ impl Council {
     pub(super) fn commission_plan(&mut self, key: u8, change: i32, t: &mut Town, s: &Stats) {
         let spec = &PROGRAMS[usize::from(key)];
         let old = self.setting(key);
-        if let Some(p) = self.plans.get(&key) {
-            if p.live == 0 {
-                self.decide(key, 2, t.day);
-                return;
-            }
-            let remaining = p
-                .started
-                .saturating_add(spec.cooldown)
-                .saturating_sub(t.day);
+        if self
+            .plans
+            .get(&key)
+            .is_some_and(|p| p.live == 0 || key >= 29)
+        {
+            self.decide(key, 2, t.day);
+            return;
+        }
+        // Changing a setting starts the cooldown. Merely proposing an
+        // implementation does not. Older saves only have an activation day.
+        let changed = self
+            .last_changes
+            .get(&key)
+            .copied()
+            .or_else(|| self.plans.get(&key).map(|p| p.live));
+        if let Some(day) = changed {
+            let remaining = day.saturating_add(spec.cooldown).saturating_sub(t.day);
             if remaining > 0 {
                 self.ui.note = format!("冷卻中，還需等候 {remaining} 天");
-                return;
-            }
-            if key >= 29 {
-                self.decide(key, 2, t.day);
                 return;
             }
         }
@@ -151,6 +180,10 @@ impl Council {
                 verdict: 0,
                 shock: false,
                 retained: false,
+                sample: Some(Baseline::capture(t, s, self.riders)),
+                confidence: 0,
+                score: 0,
+                breached: false,
             },
         );
         self.record(
@@ -172,47 +205,53 @@ impl Council {
                 60
             };
         let mut messages = Vec::new();
+        // Reuse the city snapshot if several programmes are reviewed together.
+        let mut current = None;
+        let mut families = [0_u8; 32];
+        for &key in self.plans.keys() {
+            families[family(key)] += 1;
+        }
         for (&key, p) in &mut self.plans {
             let spec = &PROGRAMS[usize::from(key)];
             if p.retained || t.day <= p.started {
                 continue;
             }
-            p.shock |= match spec.id {
-                "insurance" => !t.incidents.is_empty(),
-                "emergencyStockpile492" => t.food <= 0 || t.fuel <= 0,
-                _ => true,
-            };
+            p.shock |= shock_observed(spec.id, t);
             if p.live == 0 {
-                let needed = spec.days * 1000;
-                p.work = (p.work + capacity).min(needed);
-                if p.work == needed {
+                p.work += capacity;
+                // T793 accepts a programme when it reaches 99.9% progress.
+                if p.work >= spec.days * 999 {
+                    p.work = spec.days * 1000;
                     p.live = t.day;
                     p.next = t.day.saturating_add(spec.checks[0]);
+                    if key < 29 {
+                        self.last_changes.insert(key, t.day);
+                    }
                     messages.push(format!("{}　調整生效", spec.name));
                 }
             } else if p.next != 0 && t.day >= p.next {
+                let sample = current.get_or_insert_with(|| Baseline::capture(t, s, self.riders));
                 p.delta = spec.metric.read(s, self.riders).saturating_sub(p.baseline);
-                let margin = (p.baseline.saturating_abs() / 50).max(1);
-                p.verdict = if !p.shock {
-                    4
-                } else if p.delta >= margin {
-                    1
-                } else if p.delta <= -margin {
-                    3
-                } else {
-                    2
-                };
+                p.review(key, sample, t.day, capacity, families[family(key)] - 1);
                 p.reviews = p.reviews.saturating_add(1);
                 p.next = spec
                     .checks
                     .get(usize::from(p.reviews))
                     .map_or(0, |d| p.live.saturating_add(*d));
+                if p.next == 0 && p.verdict == 4 {
+                    p.next = t.day.saturating_add(30);
+                }
                 messages.push(format!(
-                    "覆核　{}　{} {:+}　{}",
+                    "覆核　{}　{}　分數 {:+.2}　信心 {}%{}",
                     spec.name,
-                    spec.metric.label(),
-                    p.delta,
-                    p.status(spec)
+                    p.status(spec),
+                    f32::from(p.score) / 100.,
+                    p.confidence,
+                    if p.breached {
+                        "　超過風險門檻"
+                    } else {
+                        ""
+                    }
                 ));
             }
         }
@@ -229,24 +268,30 @@ impl Council {
         let note = match action {
             0 if p.live != 0 => {
                 p.retained = true;
+                p.verdict = 0;
                 p.next = 0;
                 "保留現況"
             }
             1 if p.live != 0 => {
                 p.retained = false;
+                p.verdict = 0;
                 p.next = day.saturating_add(30);
-                p.reviews = spec.checks.len() as u8;
                 "延長觀察 30 天"
             }
             2 => {
                 let pending = p.live == 0;
+                if !pending && key < 29 {
+                    self.last_changes.insert(key, day);
+                }
                 if p.old == if key < 3 { 100 } else { 0 } {
                     self.plans.remove(&key);
                 } else {
                     p.target = p.old;
                     p.old = if key < 3 { 100 } else { 0 };
                     p.retained = true;
-                    p.live = day;
+                    p.live = self.last_changes.get(&key).copied().unwrap_or(day);
+                    p.started = p.live;
+                    p.verdict = 0;
                     p.work = spec.days * 1000;
                     p.next = 0;
                 }
@@ -262,7 +307,9 @@ impl Council {
     }
 
     pub(super) fn apply_plans(&self, e: &mut Effects) {
-        let mut fees = 0.0_f32;
+        // Package fees are rounded once per programme group. City toggles
+        // have a flat daily cost and keep their old state while changing.
+        let mut fees = [0.0_f64; 10];
         for (&key, p) in &self.plans {
             let spec = &PROGRAMS[usize::from(key)];
             let current = self.setting(key);
@@ -270,17 +317,23 @@ impl Council {
                 0 => e.tax_r *= current as f32 / 100.0,
                 1 => e.tax_c *= current as f32 / 100.0,
                 2 => e.tax_i *= current as f32 / 100.0,
-                _ if current != 0 => {
-                    (spec.apply)(e);
-                    fees += spec.daily as f32;
+                3..=28 => {
+                    if current == 1 {
+                        (spec.apply)(e);
+                        e.daily_cost += spec.daily;
+                    }
                 }
-                _ if key >= 29 && p.live == 0 => {
-                    let progress = p.work as f32 / (spec.days * 1000) as f32;
-                    fees += spec.daily as f32 * (0.35 + 0.65 * progress);
+                _ => {
+                    let group = [35, 41, 50, 60, 70, 80, 90, 96, 102]
+                        .partition_point(|&start| key >= start);
+                    let progress = f64::from(p.work) / f64::from(spec.days * 1000);
+                    fees[group] += f64::from(spec.daily) * (0.35 + 0.65 * progress);
+                    if p.live > 0 {
+                        (spec.apply)(e);
+                    }
                 }
-                _ => {}
             }
         }
-        e.daily_cost += fees.round() as i32;
+        e.daily_cost += fees.iter().map(|v| v.round() as i32).sum::<i32>();
     }
 }

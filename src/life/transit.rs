@@ -67,7 +67,7 @@ impl Mode {
         }
         match self {
             Metro => town.cells[i].kind != Kind::Water && town.under(i).kind != Kind::Water,
-            Bus => has(town, i, "bus") && town.cells[i].kind.is_road(),
+            Bus => has(town, i, "bus") && town.cells[i].kind.is_road() && !town.road_closed(i),
             Tram => has(town, i, "tramStation"),
             Rail => ["station", "grandStation", "hsrStation"]
                 .iter()
@@ -76,7 +76,7 @@ impl Mode {
     }
     fn track(self, town: &Town, i: usize) -> bool {
         match self {
-            Bus => town.cells[i].kind.is_road(),
+            Bus => town.cells[i].kind.is_road() && !town.road_closed(i),
             Tram => has(town, i, "tram"),
             Rail => has(town, i, "rail"),
             Metro => true,
@@ -319,7 +319,14 @@ impl Line {
             "正常"
         }
     }
-    fn ready(&self) -> bool {
+    pub(in crate::life) fn serves(&self, j: usize) -> bool {
+        match self.pattern {
+            1 => j.is_multiple_of(2) || j + 1 == self.stations.len(),
+            2 => j != 0 && j + 1 < self.stations.len(),
+            _ => true,
+        }
+    }
+    pub(in crate::life) fn ready(&self) -> bool {
         self.stops.len() >= 2
             && self.built
             && !self.path.is_empty()
@@ -366,17 +373,17 @@ impl Line {
         let mut worst = (0, 1);
         for (j, &i) in self.stations.iter().enumerate() {
             let prior = homes + jobs;
-            if self.pattern == 1 && j % 2 == 1 && j + 1 != self.stations.len() {
-                continue;
-            }
-            if self.pattern == 2 && (j == 0 || j + 1 == self.stations.len()) {
+            if !self.serves(j) {
                 continue;
             }
             let (x, y) = (i % t.n, i / t.n);
             for v in y.saturating_sub(rad)..=(y + rad).min(t.n - 1) {
                 for u in x.saturating_sub(rad)..=(x + rad).min(t.n - 1) {
                     let p = v * t.n + u;
-                    if distance(i, p, t.n) > rad || !s.served[p] || !covered.insert(p) {
+                    if distance(i, p, t.n) > rad
+                        || !super::active_site(t, s, p)
+                        || !covered.insert(p)
+                    {
                         continue;
                     }
                     let cell = t.cells[p];
@@ -607,6 +614,79 @@ impl Network {
                 t,
             );
         }
+    }
+}
+
+pub(crate) struct RouteImport {
+    pub mode: u8,
+    pub slot: usize,
+    pub stops: Vec<usize>,
+    pub built: bool,
+    pub grade: usize,
+    pub schedule: usize,
+    pub pattern: usize,
+    pub fleet: i32,
+    pub policy: usize,
+    pub fare: usize,
+    pub upgrade: u8,
+    pub paused: bool,
+    pub bends: Vec<bool>,
+    pub grades: Vec<u8>,
+    pub halls: std::collections::BTreeMap<usize, u8>,
+}
+impl super::Life {
+    pub(crate) fn restore_routes(
+        &mut self,
+        t: &Town,
+        routes: Vec<RouteImport>,
+    ) -> Result<(), String> {
+        let mut net = Network::default();
+        if routes.len() > 32 {
+            return Err("路線數量超限".into());
+        }
+        for data in routes {
+            let mode = *Mode::ALL.get(data.mode as usize).ok_or("未知交通模式")?;
+            let mut l = Line::new(mode, data.slot);
+            l.stops = data.stops;
+            l.built = data.built;
+            l.grade = data.grade;
+            l.schedule = data.schedule;
+            l.pattern = data.pattern;
+            l.fleet = data.fleet;
+            l.policy = data.policy;
+            l.fare = data.fare;
+            l.upgrade = data.upgrade;
+            l.paused = data.paused;
+            if !l.valid(t.cells.len()) {
+                return Err("無效的站點或營運欄位".into());
+            }
+            if mode == Metro && l.built && data.bends.len() + 1 == l.stops.len() {
+                l.bends = data.bends;
+            }
+            l.pathfind(t);
+            if l.stations.len() >= 3 + data.pattern {
+                l.pattern = data.pattern;
+            }
+            if mode == Metro && !l.path.is_empty() {
+                if data.grades.len() == l.path.len()
+                    && data.grades.iter().all(|c| matches!(c, b'u' | b'e'))
+                {
+                    l.under = data.grades.iter().filter(|&&c| c == b'u').count();
+                }
+                l.halls = data
+                    .halls
+                    .into_iter()
+                    .filter(|(i, level)| *level <= 2 && l.stations.contains(i))
+                    .collect();
+            }
+            net.lines.push(l);
+        }
+        if !net.validate(t.cells.len()) {
+            return Err("路線編號重複或超限".into());
+        }
+        net.update(t, &t.stats());
+        self.network = net;
+        Ok(())
     }
 }
 

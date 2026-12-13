@@ -6,13 +6,94 @@ const SCHOOL: u8 = 4;
 pub(super) const CLINIC: u8 = 8;
 const GREEN: u8 = 16;
 
+// L92863 and L93229: the HUD reports the census taken before new
+// construction. Keep that report through a native save and reload. The
+// utility maps and job sites used by the next simulation step remain live.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CensusClose {
+    day: u32,
+    pop: i32,
+    jobs: i32,
+    shops: i32,
+    happy: i32,
+    demand: [i32; 3],
+    workers: i32,
+    employed: f64,
+    vacancies: f64,
+    employment: f64,
+    wage: f64,
+    retail: f64,
+    purchasing: f64,
+    rating: Option<u8>,
+    #[serde(default)]
+    finance: Option<(i32, [f64; 3])>,
+    #[serde(default)]
+    active_positions: BTreeMap<usize, f64>,
+    #[serde(default)]
+    residents: BTreeMap<usize, i32>,
+}
+impl CensusClose {
+    pub(super) fn valid(&self, day: u32, area: usize) -> bool {
+        self.finance
+            .is_none_or(|(_, tax)| tax.iter().all(|v| v.abs() <= 1e12))
+            && self
+                .active_positions
+                .iter()
+                .all(|(&i, &n)| i < area && (0.0..=1e7).contains(&n))
+            && self
+                .residents
+                .iter()
+                .all(|(&i, &n)| i < area && (0..=1_000_000).contains(&n))
+            && self.day <= day
+            && [self.pop, self.jobs, self.shops, self.workers]
+                .iter()
+                .all(|i| (0..=1_000_000_000).contains(i))
+            && self
+                .demand
+                .iter()
+                .chain([&self.happy])
+                .all(|i| (0..=100).contains(i))
+            && self.rating.is_none_or(|v| v <= 5)
+            && [self.employed, self.vacancies, self.retail]
+                .iter()
+                .all(|v| (0.0..=1e10).contains(v))
+            && [self.employment, self.wage, self.purchasing]
+                .iter()
+                .all(|v| (0.0..=10.).contains(v))
+    }
+    fn new(day: u32, s: &Stats) -> Self {
+        let m = &s.market;
+        Self {
+            day,
+            pop: s.pop,
+            jobs: s.jobs,
+            shops: s.shops,
+            happy: s.happy,
+            demand: s.demand,
+            workers: m.workers,
+            employed: m.employed,
+            vacancies: m.vacancies,
+            employment: m.employment,
+            wage: m.wage,
+            retail: m.retail_capacity,
+            purchasing: m.purchasing,
+            rating: m.rating,
+            finance: Some((s.income, m.taxes)),
+            active_positions: m.active_positions.clone(),
+            residents: m.residents.clone(),
+        }
+    }
+}
 struct Day {
+    opening_rates: [f64; 3],
     stats: Stats,
     food: i32,
     goods: i32,
     waste: i32,
     fuel: i32,
     steel: i32,
+    market: MarketState,
+    accelerated: Vec<usize>,
 }
 
 fn percent(x: i32, y: i32) -> i32 {
@@ -34,80 +115,11 @@ pub(super) fn roll(seed: u32, day: u32, i: usize) -> u32 {
     h ^ (h >> 16)
 }
 
-// D07 / T481. Compute the commercial bar independently of the other two
-// demand channels. The native economy keeps daily aggregates rather than
-// web enterprise payrolls, wealth tiers or a separate commodity price ledger.
-struct RetailMarket {
-    units: f64,
-    population: i32,
-    jobs: i32,
-    visitors: i32,
-    happiness: i32,
-    tax: f64,
-    food_price: f64,
-    goods_available: i32,
-    stock_share: f64,
-    import_room: i32,
-}
-
-fn active_commerce(legacy: f64, purchasing: f64, utilization: f64, shortage: f64) -> i32 {
-    let signal = |change: f64, band: f64| (change / band).clamp(-1., 1.);
-    let signed = legacy * 0.18
-        + signal(purchasing - 1., 0.35) * 0.34
-        + signal(utilization - 0.72, 0.45) * 0.62
-        - shortage * 0.22;
-    (50. + 50. * signed.clamp(-1., 1.)).round() as i32
-}
-
-impl RetailMarket {
-    fn demand(&self, stores: i32) -> i32 {
-        // The source uses actual assigned retail staff. Estimate each sector's
-        // staffing proportionately from the local working population and jobs.
-        let workers = (f64::from(self.population) * 0.60).round();
-        let jobs = f64::from(self.jobs);
-        let units = self.units * (workers / jobs.max(1.)).min(1.);
-        if units <= 0. || jobs <= 0. {
-            // T793. Preserve the native integer conversion on the original
-            // no-capacity path, including empty lots and unstaffed buildings.
-            return 50
-                + (((i64::from(self.population) * 50) / i64::from(stores.max(1)) - 150) / 6)
-                    .clamp(-50, 50) as i32;
-        }
-        let population = f64::from(self.population);
-        let legacy = ((population / f64::from(stores.max(1)) - 3.) / 6.).clamp(-1., 1.);
-        let employment = (jobs / workers).min(1.);
-        let wage = (jobs / workers).clamp(0.55, 1.55);
-        // Neutral wealth and business-cycle multipliers. Use this day's
-        // happiness and food price, with a neutral base goods price for
-        // purchases and a local stock/shortage quote for the closing signal.
-        let purchasing = |goods_price: f64| {
-            let living = self.food_price * 0.55 + goods_price * 0.45;
-            let mood = 0.92 + 0.08 * f64::from(self.happiness) / 100.;
-            let tax = (1. - (self.tax - 1.).max(0.) * 0.18).clamp(0.82, 1.06);
-            let prices = (1.12 - living * 0.12).clamp(0.82, 1.08);
-            ((0.55 + 0.45 * employment) * (0.82 + 0.18 * wage) * mood * tax * prices)
-                .clamp(0.45, 1.45)
-        };
-        let capacity = (0.80 * units).max(1.);
-        let wanted = (population / 180. * purchasing(1.) + f64::from(self.visitors) / 320.)
-            .max(0.12 * units);
-        let need = wanted.min(capacity).ceil();
-        let domestic = f64::from(self.goods_available).min(need);
-        let imports = f64::from(self.import_room).min(need - domestic);
-        let supplied = domestic + imports;
-        let shortage = 1. - supplied / need;
-        let goods_price = (1. + shortage * 0.18 + imports / supplied.max(1.) * 0.05
-            - self.stock_share * 0.06)
-            .clamp(0.82, 1.32);
-        let sample = |n: f64| (n * 1000.).round() / 1000.;
-        active_commerce(
-            legacy,
-            sample(purchasing(goods_price)),
-            sample(wanted / capacity),
-            sample(shortage),
-        )
-    }
-}
+#[path = "market.rs"]
+mod market;
+#[cfg(test)]
+use market::active_commerce;
+pub use market::{MarketReport, MarketState};
 
 impl Town {
     pub fn season(&self) -> usize {
@@ -119,8 +131,45 @@ impl Town {
         }
     }
 
+    pub(crate) fn reported_stats(&self) -> Stats {
+        let mut s = self.stats();
+        if let Some(c) = self.close.as_ref().filter(|c| c.day == self.day) {
+            s.pop = c.pop;
+            s.jobs = c.jobs;
+            s.shops = c.shops;
+            s.happy = c.happy;
+            s.demand = c.demand;
+            let m = &mut s.market;
+            m.workers = c.workers;
+            m.employed = c.employed;
+            m.vacancies = c.vacancies;
+            m.employment = c.employment;
+            m.wage = c.wage;
+            m.retail_capacity = c.retail;
+            m.purchasing = c.purchasing;
+            m.rating = c.rating;
+            if let Some((income, taxes)) = c.finance {
+                s.income = income;
+                m.taxes = taxes;
+            }
+            m.active_positions.clone_from(&c.active_positions);
+            m.residents.clone_from(&c.residents);
+        }
+        s
+    }
+
     pub fn stats(&self) -> Stats {
-        self.evaluate().stats
+        let mut view = self.evaluate().stats;
+        // L75131–35: the untouched market is neutral before the first
+        // settlement. Do not leak the next payroll into this preview.
+        if self.n != N && self.day == 1 && !self.market.ready && view.pop == 0 && view.jobs == 0 {
+            view.market.workers = 0;
+            view.market.employment = 1.;
+            view.market.wage = 1.;
+            view.market.purchasing = 1.;
+            view.market.living = 1.;
+        }
+        view
     }
 
     fn evaluate(&self) -> Day {
@@ -131,19 +180,9 @@ impl Town {
             (0, 0, 0, 0, 0, 0, 0);
         let (mut health, mut safety, mut schooling, mut covered, mut homes, mut seats) =
             (0, 0, 0, 0, 0, 0);
-        let (
-            mut trade,
-            mut tourists,
-            mut beds,
-            mut harvest,
-            mut disposal,
-            mut mobility,
-            mut storage,
-        ) = (0, 0, 0, 0, 0, grid.transport, 0);
+        let (mut tourists, mut beds, mut disposal, mut mobility) = (0, 0, 0, grid.transport);
         let policy = &self.policy;
-        let (mut oil, mut ore, mut refinery, mut mills, mut shipyards, mut ports) =
-            (0, 0, 0, 0, 0, 0);
-        let mut retail_units = 0.0;
+        let mut census = market::Census::default();
         let mut cost = 0_i64; // hundredths of a coin
         let mut coverage: HashMap<usize, u8> = HashMap::new();
         let mut fumes: HashMap<usize, u8> = HashMap::new();
@@ -151,6 +190,9 @@ impl Town {
         for i in self.occupied() {
             let Cell { kind: k, level } = self.cells[i];
             let lv = level as usize;
+            if !classic {
+                census.record(self, i, grid.powered.contains(&i), grid.served[i]);
+            }
             if k.is_road() {
                 cost += if classic {
                     100
@@ -171,7 +213,7 @@ impl Town {
             if k == Home {
                 residential.push(i);
             }
-            if k.zone().is_some() && !grid.served[i] {
+            if k.zone().is_some() && (classic || level > 0) && !grid.served[i] {
                 outages += 1;
             }
             if k.zone().is_some() && !grid.powered.contains(&i) {
@@ -182,7 +224,7 @@ impl Town {
             let mut pollution = 0;
             match k {
                 Home => {
-                    pop += if let Some(&size) = self.towers.get(&i) {
+                    let cap = if let Some(&size) = self.towers.get(&i) {
                         if !grid.served[i] {
                             0
                         } else if size == 2 {
@@ -193,8 +235,14 @@ impl Town {
                     } else if classic {
                         level as i32 * 4
                     } else {
-                        [0, 8, 22, 54][lv] / if grid.served[i] { 1 } else { 2 }
-                    }
+                        // L76386–89, L92863: a basic home only requires power for occupancy.
+                        [0, 8, 22, 54][lv]
+                    };
+                    pop += if classic {
+                        cap
+                    } else {
+                        census.residents(self, i, cap)
+                    };
                 }
                 Shop | Office if level > 0 => {
                     let jobs = if let Some(&size) = self.towers.get(&i) {
@@ -212,9 +260,6 @@ impl Town {
                     };
                     retail += if k == Office { jobs * 3 / 2 } else { jobs };
                     if k == Shop && jobs > 0 {
-                        if level >= 2 {
-                            retail_units += 1.;
-                        }
                         shops += 1;
                     }
                 }
@@ -267,7 +312,11 @@ impl Town {
                             radius = v;
                         }
                         Class::Education => {
-                            seats += v;
+                            seats += if policy.school_lunch && e.id == "school" {
+                                v * 5 / 4
+                            } else {
+                                v
+                            };
                             radius = if e.id == "library" { 6 } else { 8 };
                             mask = SCHOOL;
                         }
@@ -275,18 +324,15 @@ impl Town {
                             disposal += v
                         }
                         Class::Housing => {
-                            pop += v;
+                            pop += if classic {
+                                v
+                            } else {
+                                census.residents(self, i, v)
+                            };
                             residential.push(i);
                         }
                         Class::Office => retail += v,
                         Class::Commerce => {
-                            // A mall contributes three units. For other retail projects
-                            // use listed job capacity at 14 staff per unit.
-                            retail_units += if e.id == "grandMall" {
-                                3.
-                            } else {
-                                f64::from(v) / 14.
-                            };
                             retail += v;
                             shops += 1;
                         }
@@ -310,32 +356,6 @@ impl Town {
                                 tourists += v;
                             }
                         }
-                        Class::Food => {
-                            harvest += if e.id == "greenhouse" {
-                                v
-                            } else {
-                                scale(v, [100, 115, 130, 50][season])
-                            };
-                        }
-                        _ => {}
-                    }
-                    match e.id {
-                        "oilwell" | "gaswell" => oil += 3,
-                        "mine" => ore += 2,
-                        "steelMill" => mills += 1,
-                        "refinery" => refinery += 1,
-                        "shipyard" => shipyards += 1,
-                        "tradepost" | "port" | "megaport" | "containerPort" | "bulkTerminal"
-                        | "freight" => {
-                            trade += 15;
-                            if matches!(
-                                e.id,
-                                "port" | "megaport" | "containerPort" | "bulkTerminal"
-                            ) {
-                                ports += 1;
-                            }
-                        }
-                        "warehouse" | "grainSilo" | "coldStorage" => storage += 150,
                         _ => {}
                     }
                 }
@@ -367,6 +387,10 @@ impl Town {
                 }
             }
         }
+        for i in self.recovery.leaks.keys() {
+            let entry = fumes.entry(*i).or_default();
+            *entry = entry.saturating_add(60);
+        }
         let mut exposure = 0;
         for &i in &residential {
             homes += 1;
@@ -386,9 +410,6 @@ impl Town {
         if self.hazard_days[8] > 0 {
             mobility /= 2;
         }
-        if self.hazard_days[7] > 0 {
-            harvest /= 2;
-        }
         let education = percent(schooling, homes).min(percent(seats, pop / 5 + 1));
         let jobs = retail + industry;
         let traffic = percent(pop.min(jobs) + tourists / 4, (grid.roads + mobility) * 8);
@@ -398,43 +419,190 @@ impl Town {
         if self.weather == 3 {
             tourists /= 2;
         }
-        let food_need = (pop + 9) / 10 + (tourists + 159) / 160;
-        let goods_need = (retail + 9) / 10;
-        let food_balance = self.food + harvest - food_need;
-        // District trade brings in feedstock when local extraction falls short.
-        let fuel_feed = (3 * refinery).min(oil + trade);
-        let steel_feed = (2 * mills).min(ore + (trade - (fuel_feed - oil).max(0)).max(0));
-        let feed_cost = (fuel_feed - oil).max(0) + (steel_feed - ore).max(0);
-        let fuel_used = (self.fuel + fuel_feed).min(industry / 25 + mobility / 30);
-        let fuel = (self.fuel + fuel_feed - fuel_used).min(120);
-        let steel_used = (self.steel + steel_feed).min(shipyards);
-        let steel = (self.steel + steel_feed - steel_used).min(120);
-        let ship_gold = (ports as f32 * steel_used as f32 * 5.0 * policy.shipyard)
-            .round()
-            .min(100_000_000.0) as i32;
-        let goods_balance = self.goods + industry / 5 + fuel_used - goods_need;
-        cost += feed_cost as i64 * 100;
-        let imports = (-food_balance).max(0).min(3 + trade);
-        let sales = (food_balance.max(0) + goods_balance.max(0)).min(trade);
-        let food_sales = food_balance.max(0).min(sales);
-        let food = (food_balance - food_sales + imports).clamp(0, 100 + storage);
-        let goods = (goods_balance - (sales - food_sales)).clamp(0, 100 + storage);
-        let waste = (self.waste + (pop + 49) / 50 + industry / 20 - disposal).clamp(0, 100_000_000);
-        let pollution = (exposure / homes.max(1) + waste / 15 - parks).clamp(0, 100);
+
+        census.land_taxes(self, &coverage, &fumes);
         let coverage_score = percent(covered, homes * 5);
+        // L92784–92863. Evaluate occupied dwellings individually. Grid service
+        // has no intermediate water quality codes, so an unconnected water
+        // consumer receives the disconnected penalty. Vacant lots do not vote.
+        let mut sum = 0.;
+        let mut occupied = 0;
+        let mut school_homes = 0;
+        let mut fire_cover = 0;
+        let mut developed = 0;
+        let mut touched = 0;
+        let mut thermal: f64 = 0.;
+        if !classic {
+            for i in self.occupied() {
+                let c = self.cells[i];
+                let mask = coverage.get(&i).copied().unwrap_or_default();
+                if c.kind.zone().is_some() && c.level > 0 {
+                    developed += 1;
+                    if mask & FIRE != 0 {
+                        fire_cover += 1;
+                    }
+                    if grid.powered.contains(&i) {
+                        let lv = c.level as usize;
+                        thermal += match c.kind {
+                            Home => [0., 1., 1.55, 2.25][lv] * (0.68 + 1.36 + 0.88),
+                            Shop | Office => [0., 1.25, 2.15, 3.70][lv] * (1.28 + 0.84 + 0.34),
+                            Factory => [0., 1.6, 3.1, 5.2][lv] * (1.02 + 1. + 0.82),
+                            _ => 0.,
+                        };
+                    }
+                }
+                if c.kind == Power && grid.served[i] {
+                    touched += 1;
+                }
+                if c.kind != Home || c.level == 0 || self.towers.contains_key(&i) {
+                    continue;
+                }
+                occupied += 1;
+                school_homes += i32::from(mask & SCHOOL != 0);
+                let road = market::road_class(self, i, 1) as usize;
+                let mut mood = 0.62 + [0., 0.05, 0.02, 0., -0.05, -0.12][road];
+                if mask & GREEN != 0 {
+                    mood += 0.16;
+                }
+                if !grid.powered.contains(&i) {
+                    mood -= 0.30;
+                }
+                if !grid.served[i] {
+                    // L90506–08: disconnected is D quality. 0.16 + 0.06 caps at 0.20.
+                    mood -= 0.20;
+                }
+                if c.level == 3 && pop >= 500 && !grid.sewer.contains(&i) {
+                    mood -= 0.04;
+                }
+                if season == 3 {
+                    mood -= 0.02;
+                }
+                mood -= match self.weather {
+                    1 => 0.02,
+                    2 => 0.05,
+                    _ => 0.,
+                };
+                let we = self.market.plots.get(&i).map_or(1, |q| q.1 as usize);
+                let sensitivity = [0.5, 1., 2.][we];
+                let band = match self.market.plots.get(&i).map_or(3, |q| q.0) {
+                    1 | 2 => 0,
+                    3 => 1,
+                    _ => 2,
+                };
+                // L76415, L92857: private housing cost pressure.
+                mood -= ((0.92 - self.market.affordability[band]) * 0.065).clamp(0., 0.065);
+                // L95392–95408: no disposal site means no address can be
+                // reached, in addition to the citywide overload penalty.
+                if disposal == 0 {
+                    mood -= if pop < 500 { 0.045 } else { 0.06 };
+                }
+                mood -= sensitivity * 0.006 * f64::from(fumes.get(&i).copied().unwrap_or_default());
+                for j in around(i, self.n, 1, 4) {
+                    let dist = (i % self.n)
+                        .abs_diff(j % self.n)
+                        .max((i / self.n).abs_diff(j / self.n));
+                    let c = self.cells[j];
+                    if c.kind == Factory && c.level > 0 && dist <= 3 {
+                        mood -= 0.09;
+                    }
+                    if c.kind == Power {
+                        mood -= 0.18;
+                    }
+                    if self.recovery.crime.contains(&j) {
+                        mood -= 0.05 * sensitivity;
+                    }
+                }
+                sum += mood.clamp(0.05, 1.);
+            }
+        }
+        // L90273, L90306–08, L90319 and L90421. Charge thermal operation
+        // for the known RCI dispatch, separate from fixed plant maintenance.
+        if touched > 0 {
+            cost += (thermal * 0.10 * 0.12 * 100.).round() as i64;
+        }
+        let mood = if occupied == 0 {
+            60
+        } else {
+            (sum * 100. / occupied as f64).round() as i32
+        };
+        let garbage_ratio = if disposal > 0 {
+            (pop as f64 * 0.05 / disposal as f64).min(2.)
+        } else {
+            2.
+        };
+        let garbage_penalty = if pop > 0 {
+            ((garbage_ratio - 1.).max(0.) * 15.).round() as i32
+        } else {
+            0
+        };
+        let morning = (mood - garbage_penalty - (self.tax - 100) / 4).clamp(5, 100);
+        let mut close = census.settle(
+            self,
+            pop,
+            tourists,
+            morning,
+            (traffic, education, grid.power),
+        );
+        let jobs = if classic { jobs } else { close.jobs };
+        let (food, goods, steel, fuel, steel_used) = if classic {
+            let food = (self.food - (pop + 9) / 10 + 3).min(self.food).max(0);
+            let goods = (self.goods + industry / 5 - (retail + 9) / 10).clamp(0, 100);
+            (food, goods, self.steel, self.fuel, 0)
+        } else {
+            (
+                close.food,
+                close.goods,
+                close.steel,
+                close.fuel,
+                close.steel_used,
+            )
+        };
+        let sales = close.report.exports.iter().sum();
+        let food_sales = close.report.exports[0];
+        let generated = if classic {
+            (pop + 49) / 50 + industry / 20
+        } else {
+            ((pop as f64 * 0.05 + close.industrial_employed * 0.08) * f64::from(policy.garbage))
+                .round() as i32
+        };
+        let waste = (self.waste + generated - disposal).clamp(0, 100_000_000);
+        let pollution = (exposure / homes.max(1) + waste / 15 - parks).clamp(0, 100);
         let happy = if classic {
             (60 + (parks * 5).min(20) + (shops * 3).min(12) - (pop - jobs).max(0) - outages * 4)
                 .clamp(0, 100)
         } else {
-            (60 + coverage_score / 4 + (shops * 2).min(6) + health / 20 + education / 20
-                - pollution / 4
-                - traffic / 10
-                - (self.tax - 100) / 4
-                - (outages * 2).min(18)
-                - if food_balance + imports < 0 { 6 } else { 0 })
-            .clamp(0, 100)
+            let food_happiness = if occupied == 0 {
+                0
+            } else {
+                ((close.report.supply[0] - 0.50) * 11.)
+                    .clamp(-6., 5.)
+                    .round() as i32
+            };
+            (morning + food_happiness).clamp(5, 100)
         };
         let happy = (happy + policy.happy).clamp(0, 100);
+        if !classic {
+            // L93747–76. The grade is shared with goals and the HUD.
+            let fire = if developed == 0 {
+                1.
+            } else {
+                fire_cover as f64 / developed as f64
+            };
+            let school = if occupied == 0 {
+                1.
+            } else {
+                school_homes as f64 / occupied as f64
+            };
+            let employment = (jobs as f64 / (pop as f64 * 0.60).max(1.)).min(1.);
+            let sanitation = (10. - (garbage_ratio - 1.).max(0.) * 20.).max(0.);
+            let score =
+                happy as f64 * 0.4 + employment * 25. + fire * 15. + sanitation + school * 10.;
+            close.report.rating = Some(if pop < 50 {
+                0
+            } else {
+                ((score / 18.).floor() as u8).min(5)
+            });
+        }
         let points =
             ((pop + (happy - 60) * 4 + coverage_score * 8) as f32 * policy.points).round() as i32;
         let rank = self
@@ -443,55 +611,30 @@ impl Town {
         let income = if classic {
             scale(pop + 2 * pop.min(jobs) + 2 * shops, self.tax) - (cost / 100) as i32
         } else {
-            // 12% residential, 18% commercial, 15% industrial at neutral tax.
-            let taxes = (12.0 * pop as f64 * policy.tax_r as f64
-                + (if goods_balance < 0 { 15.0 } else { 18.0 })
-                    * retail as f64
-                    * policy.tax_c as f64
-                + 15.0 * industry as f64 * policy.tax_i as f64)
-                .round() as i64;
-            let revenue = taxes * self.tax as i64 / 100
-                + tourists as i64 * 12
-                + (sales + ship_gold) as i64 * 100;
-            ((revenue - cost - imports as i64 * 25) / 100).clamp(-1_000_000_000, 1_000_000_000)
-                as i32
+            // L93700: carry fractions across days; round the displayed balance.
+            let cents = close.revenue - cost + i64::from(self.market.remainder);
+            let whole = (cents + 50).div_euclid(100);
+            close.state.remainder = (cents - whole * 100) as i32;
+            whole.clamp(-1_000_000_000, 1_000_000_000) as i32
         } - self.installment.min(self.debt)
             - policy.daily_cost;
         // Display range 0..100 represents -1..1 in the demand model.
-        let mut demand = if classic {
+        let demand = if classic {
             [
                 (32 + jobs * 3 - pop * 2 + parks * 2).clamp(0, 100),
                 (pop * 5 - shops * 15).clamp(0, 100),
                 (15 + pop * 3 - jobs * 2).clamp(0, 100),
             ]
         } else {
-            let worker_signal = (scale(jobs, 120) + 25 - scale(pop, 60)).clamp(-70, 70);
-            // Approximate the T482 price and delivery inputs without
-            // charging imports a second time or changing the goods ledger.
-            let food_ratio = f64::from(food_balance + imports) / f64::from(food_need.max(1));
-            let commercial = RetailMarket {
-                units: retail_units,
-                population: pop,
-                jobs,
-                visitors: tourists,
-                happiness: happy,
-                tax: f64::from(self.tax) * f64::from(policy.tax_r) / 100.,
-                food_price: 1. + (-food_ratio).clamp(0., 1.) * 0.32
-                    - food_ratio.clamp(0., 1.) * 0.08,
-                goods_available: (goods_balance + goods_need).max(0),
-                stock_share: f64::from(goods) / f64::from(100 + storage),
-                import_room: (3 + trade - imports - feed_cost).max(0),
-            }
-            .demand(stores);
-            [
-                (50 + worker_signal / 2 + (happy - 60) * 18 / 100).clamp(0, 100),
-                commercial,
-                (50 + (retail * 4 / 5 - industry).clamp(-40, 40) * 5 / 4).clamp(0, 100),
-            ]
+            close.demand(self, pop, happy, stores)
         };
-        demand[2] = (demand[2] + policy.industry_demand).clamp(0, 100);
+        close.cycle(income);
         Day {
+            opening_rates: close.opening_rates,
+            market: close.state,
+            accelerated: close.accelerated,
             stats: Stats {
+                market: close.report,
                 export: sales,
                 food_sales,
                 steel_used,
@@ -557,7 +700,7 @@ impl Town {
         self.note("已提前清償貸款");
         true
     }
-    fn growth(&mut self, d: &Day) {
+    fn growth(&mut self, d: &Day) -> Vec<usize> {
         let classic = self.n == N;
         let s = &d.stats;
         let mut zones: Vec<_> = self
@@ -565,12 +708,25 @@ impl Town {
             .filter(|&i| self.cells[i].kind.zone().is_some())
             .collect();
         if !classic {
+            let mut developed = Vec::new();
+            zones.retain(|&i| {
+                if self.cells[i].level > 0 {
+                    developed.push(i);
+                    return false;
+                }
+                !self.recovery.ruins.contains(&i)
+                    && !self.recovery.craters.contains(&i)
+                    && around(i, self.n, 1, 2)
+                        .any(|j| self.cells[j].kind.is_road() && self.cells[j].kind.id() != "hwy")
+            });
+            // Empty sites shuffle independently of the row-ordered upgrade pass.
             for i in (1..zones.len()).rev() {
-                let j = roll(self.seed, self.day, i) as usize % (i + 1);
+                let j = (self.sequence.unit() * (i + 1) as f64) as usize;
                 zones.swap(i, j);
             }
+            zones.extend(developed);
         }
-        let mut new = 0;
+        let mut new = Vec::with_capacity(3);
         for i in zones {
             let c = &mut self.cells[i];
             let z = c.kind.zone().unwrap_or(0);
@@ -585,30 +741,50 @@ impl Town {
                 }
                 continue;
             }
-            if !s.powered.contains(&i) || c.level >= 3 {
+            if c.level >= 3
+                || self.recovery.fires.contains_key(&i)
+                || (c.level > 0 && !s.powered.contains(&i))
+            {
                 continue;
             }
-            let chance = (roll(self.seed ^ 0x789a, self.day, i) % 10000) as i32;
+
             let flags = d.stats.coverage.get(&i).copied().unwrap_or(0);
             if c.level == 0 {
-                if new >= 3 || demand < 25 {
+                if new.len() >= 3 {
                     continue;
                 }
-                let mut p = 1000 + 12 * (demand - 50);
-                if c.kind == Home {
-                    if s.happy < 40 {
-                        p /= 2;
-                    }
-                    if flags & GREEN != 0 {
-                        p = p * 6 / 5;
-                    }
-                } else if c.kind == Office {
-                    p = p * 135 / 100;
+                let chance = self.sequence.unit() * 10000.;
+                if demand < 25 {
+                    continue;
                 }
+                // L93228–49. Apply the housing demographic and happiness
+                // modifiers before the low-happiness threshold.
+                let mood = f64::from(s.happy) / 100.;
+                let home = c.kind == Home;
+                let office = c.kind == Office;
+                let hf = if home {
+                    (mood + 0.25).clamp(0.30, 1.)
+                } else {
+                    1.
+                };
+                let mut p = 1000. * (1. + 0.60 * (demand as f64 / 50. - 1.) * hf);
+                if home {
+                    p *= (1. + (mood - 0.62) * 0.55).clamp(0.60, 1.60);
+                    if mood < 0.40 {
+                        p *= 0.50;
+                    }
+                }
+                if office {
+                    p *= 1.35;
+                }
+                let land = (128. + f64::from(flags.count_ones()) * 8.
+                    - f64::from(s.fumes.get(&i).copied().unwrap_or_default()) * 1.20)
+                    .clamp(0., 255.);
+                p *= 1. + (land - 128.) / 128. * 0.40;
                 if chance >= p {
                     continue;
                 }
-                new += 1;
+                new.push(i);
             } else {
                 let old = self.established.get(&i).copied().unwrap_or(0);
                 if self.day.saturating_sub(old) <= 14
@@ -633,17 +809,27 @@ impl Town {
                 } else {
                     350
                 };
-                if chance >= (p as f32 * self.policy.growth).round() as i32 {
+                let land_boost = 1.
+                    + (f64::from(flags.count_ones()) * 8.
+                        - 1.2 * f64::from(s.fumes.get(&i).copied().unwrap_or(0)))
+                        / 128.
+                        * if c.level == 2 { 0.8 } else { 0.4 };
+                if self.sequence.unit() * 10000.
+                    >= f64::from(p as f32 * self.policy.growth) * land_boost.clamp(0.2, 1.8)
+                {
                     continue;
                 }
             }
+            self.styles.insert(i, (self.sequence.unit() * 12.) as u8);
             c.level += 1;
             self.established.insert(i, self.day);
         }
+        new
     }
 
     pub fn tick(&mut self) {
-        let d = self.evaluate();
+        self.repair_step();
+        let mut d = self.evaluate();
         let s = &d.stats;
         self.cash = self.cash.saturating_add(s.income);
         if self.n == N {
@@ -656,12 +842,30 @@ impl Town {
                 self.note("貸款已還清");
             }
         }
+        if self.n != N && !self.sandbox {
+            let rating = s.market.rating.unwrap_or_default();
+            let (milestone, stars) = d.market.awards(s.pop, rating);
+            if milestone > 0 {
+                self.note(&format!("人口里程碑獎勵 ${milestone}"));
+            }
+            if stars > 0 {
+                self.note(&format!("城市評鑑升至 {rating} 星，獎勵 ${stars}"));
+            }
+            self.cash = self.cash.saturating_add(milestone + stars);
+        }
         if self.cash < 20 && s.income <= 0 && self.day.saturating_sub(self.relief) > 60 {
             self.cash += 250;
             self.relief = self.day;
             self.note("銀行提供 250 紓困金");
         }
         self.food = d.food;
+        if self.n != N {
+            for i in &d.accelerated {
+                if let Some(age) = self.established.get_mut(i) {
+                    *age = age.saturating_sub(1);
+                }
+            }
+        }
         self.goods = d.goods;
         self.waste = d.waste;
         self.fuel = d.fuel;
@@ -687,9 +891,84 @@ impl Town {
             }
         }
         self.day = self.day.saturating_add(1);
-        self.growth(&d);
-        self.redevelop(s);
         self.weather_step(s);
+        let opened = self.growth(&d);
+        self.redevelop(s);
+        self.daily_risks(s);
+        if self.n != N {
+            // L76413, L90805–16 and L93311–20. Wealth changes at birth,
+            // on upgrade and by at most one band on the monthly review.
+            let m = &mut d.market;
+            m.plots.retain(|&i, _| {
+                self.cells
+                    .get(i)
+                    .is_some_and(|c| c.kind == Home && c.level > 0)
+                    && !self.towers.contains_key(&i)
+            });
+            for i in self.occupied() {
+                if self.cells[i].kind != Home
+                    || self.cells[i].level == 0
+                    || self.towers.contains_key(&i)
+                {
+                    continue;
+                }
+                let born = self.established.get(&i) == Some(&self.day);
+                if !born && !self.day.is_multiple_of(30) && m.plots.contains_key(&i) {
+                    continue;
+                }
+                let mask = s.coverage.get(&i).copied().unwrap_or_default();
+                let level = market::land_at(self, i, &s.coverage, &s.fumes);
+                let score = f64::from((mask & (GREEN | POLICE | SCHOOL | CLINIC)).count_ones())
+                    - 0.05 * f64::from(s.fumes.get(&i).copied().unwrap_or_default())
+                    + (level - 128.) / 256.;
+                let target = if score >= 2. {
+                    2
+                } else if score > 0. {
+                    1
+                } else {
+                    0
+                };
+                let [low, mid, high, _] = m.housing_demands;
+                let road = market::road_class(self, i, 3).max(1);
+                let density =
+                    if high + if level > 170. { 0.12 } else { 0. } >= low.max(mid) && road >= 3 {
+                        if road == 5 { 5 } else { 4 }
+                    } else if mid >= low && road >= 2 {
+                        3
+                    } else {
+                        road.min(2)
+                    };
+                let profile = m
+                    .plots
+                    .entry(i)
+                    .or_insert((if born { density } else { 3 }, target));
+                if born {
+                    if self.cells[i].level == 1 {
+                        profile.0 = density;
+                    }
+                    profile.1 = target;
+                } else {
+                    profile.1 = target.clamp(profile.1.saturating_sub(1), profile.1 + 1);
+                }
+            }
+            self.market = d.market;
+            if !opened.is_empty() {
+                let tax = market::Census::opening_tax(self, s, &opened, d.opening_rates);
+                let ledger = &mut d.stats;
+                let before = ledger.market.taxes.iter().sum::<f64>();
+                for (total, added) in ledger.market.taxes.iter_mut().zip(tax) {
+                    *total += added;
+                }
+                let after = ledger.market.taxes.iter().sum::<f64>();
+                let cents = self.market.remainder + (after * 100.).round() as i32
+                    - (before * 100.).round() as i32;
+                let extra = (cents + 50).div_euclid(100);
+                self.market.remainder = cents - extra * 100;
+                self.cash = self.cash.saturating_add(extra);
+                ledger.income = ledger.income.saturating_add(extra);
+            }
+            self.close = Some(CensusClose::new(self.day, &d.stats));
+        }
     }
 
     /// A single affordable action per call. Reinforce the main grid before
@@ -835,6 +1114,45 @@ impl Town {
 mod commercial_tests {
     use super::*;
     #[test]
+    fn t793_settlement_uses_rating_and_keeps_rewards_out_of_operating_income() {
+        let mut t = Town::generate(72, 777, 1);
+        t.cells.fill(Cell {
+            kind: Grass,
+            level: 0,
+        });
+        let i = 36 * t.n + 36;
+        t.place(i, Road).unwrap();
+        t.place(i + 1, Power).unwrap();
+        t.place(i - t.n, Home).unwrap();
+        t.cells[i - t.n].level = 3;
+        let s = t.stats();
+        assert_eq!(s.pop, 54);
+        assert_eq!(s.market.rating, Some(0));
+        t.place(i + t.n, Factory).unwrap();
+        t.cells[i + t.n].level = 3;
+        let s = t.stats();
+        assert!(s.jobs > 0);
+        let rating = s.market.rating.unwrap();
+        assert!(rating > 0);
+        assert_eq!(crate::goals::stars(&s), rating);
+        let cash = t.cash;
+        t.tick();
+        assert_eq!(t.cash - cash - s.income, 300 + 500 * i32::from(rating));
+        assert_eq!((t.market.milestones, t.market.best_stars), (1, rating));
+    }
+
+    #[test]
+    fn t481_opening_view_precedes_first_labor_settlement() {
+        let mut t = Town::generate(72, 777, 1);
+        let first = t.stats().market;
+        assert_eq!((first.workers, first.employment, first.wage), (0, 1., 1.));
+        let close = t.evaluate().stats.market;
+        assert_eq!((close.workers, close.employment, close.wage), (1, 0., 0.55));
+        t.tick();
+        assert_eq!(t.stats().market.workers, 1);
+    }
+
+    #[test]
     fn d07_t481_weights_and_saturation() {
         // T793 reference inputs, with the commercial result mapped to 0..100.
         assert_eq!(active_commerce(0.5, 0.8, 0.9, 0.1), 56);
@@ -854,7 +1172,10 @@ mod commercial_tests {
         let street = t.n * 36 + 36;
         let home = street - t.n;
         let store = street + t.n;
-        t.place(street, Road).unwrap();
+        // Set up enough lighting demand for both shop levels to be powered.
+        for dx in 0..5 {
+            t.place(street - dx, Road).unwrap();
+        }
         t.place(street + 1, Power).unwrap();
         t.place(home, Home).unwrap();
         t.place(store, Shop).unwrap();
@@ -863,12 +1184,14 @@ mod commercial_tests {
         t.cells[home].level = 1;
         t.cells[store].level = 1;
         let boot = t.stats();
-        assert_eq!(boot.pop, 4);
+        assert_eq!(boot.pop, 8);
         assert_eq!(
-            boot.demand[1], 58,
+            boot.demand[1], 92,
             "first tier has jobs but no retail capacity"
         );
         t.cells[store].level = 2;
+        assert!(t.stats().market.retail_capacity > 0.);
+        t.tick();
         let active = t.stats();
         assert_eq!(active.pop, boot.pop);
         assert!(
@@ -876,6 +1199,8 @@ mod commercial_tests {
             "unused shelves lower commercial pressure"
         );
         t.place(street + 1, Clear).unwrap();
+        assert_eq!(t.stats().market.retail_capacity, 0.);
+        t.tick();
         assert_eq!(
             t.stats().demand[1],
             25,

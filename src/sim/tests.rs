@@ -245,12 +245,13 @@ fn power_and_water_are_separate_and_sector_has_two_tile_reach() {
     t.cells[i].level = 1;
     assert_eq!(
         (t.stats().pop, t.stats().power, t.stats().water),
-        (8, 74, 79)
+        (8, 64, 79)
     );
     t.place(site(10, 10), Clear).unwrap();
     assert!(t.cells[site(10, 10)].kind.is_road());
     assert!(!t.stats().served[i]);
-    assert_eq!(t.stats().pop, 4);
+    // L76387, L92863: basic housing needs electricity, not a water connection, for occupancy.
+    assert_eq!(t.stats().pop, 8);
     t.place(site(10, 10), Clear).unwrap();
     assert_eq!(t.stats().pop, 0);
 }
@@ -293,6 +294,25 @@ fn services_cover_residents_and_unlock_vertical_growth() {
     assert!(s.jobs > 0);
     t.place(site(9, 11), Factory).unwrap();
     t.cells[site(9, 11)].level = 3;
+    // L92834–36, L93282: pollution from a plant and factory blocks
+    // residential upgrades even when every service reaches this house.
+    let polluted = t.stats();
+    assert!(polluted.happy <= 45);
+    for _ in 0..30 {
+        t.tick();
+    }
+    assert_eq!(t.cells[i].level, 1);
+    // Keep the same industrial capacity, but outside the residential radius.
+    t.place(site(9, 11), Clear).unwrap();
+    t.place(site(17, 11), Factory).unwrap();
+    t.cells[site(17, 11)].level = 3;
+    t.place(site(10, 11), Park).unwrap();
+    let clean = t.stats();
+    assert!(clean.happy > 45 && clean.happy > polluted.happy);
+    assert_eq!(
+        (clean.health, clean.safety, clean.education),
+        (100, 100, 100)
+    );
     for _ in 0..250 {
         t.tick();
     }
@@ -358,7 +378,7 @@ fn seasonal_output_food_and_visitor_income_respond_to_buildings() {
     t.day = 101;
     assert!(t.stats().tourists > spring.tourists);
     t.day = 301;
-    assert!(t.stats().power < spring.power);
+    assert_eq!(t.stats().power, spring.power);
     assert!(t.stats().tourists < spring.tourists);
 }
 #[test]
@@ -413,7 +433,8 @@ fn power_reaches_ninety_hops_and_relays_require_a_source() {
     t.place(5 * n + 81, tool("substation")).unwrap();
     assert_eq!(t.stats().pop, 0);
     t.place(3 * n + 1, Power).unwrap();
-    assert_eq!(t.stats().pop, 4);
+    // L76387, L92863: basic housing needs electricity, not a water connection, for occupancy.
+    assert_eq!(t.stats().pop, 8);
     t.place(5 * n + 81, Clear).unwrap();
     assert_eq!(t.stats().pop, 0);
 }
@@ -461,6 +482,10 @@ fn giant_blank_map_has_only_new_construction_in_its_index() {
 fn plots_merge_at_their_anchor_and_demolish_as_one() {
     for size in [2, 3] {
         let mut t = paved();
+        // Keep the merged tower powered after dispatch is rounded.
+        for x in 22..=23 {
+            t.place(site(x, 10), Road).unwrap();
+        }
         let root = site(9, 8);
         // A third row of empty plots can be incorporated into a large block.
         for i in footprint(root, SIDE, 2) {
@@ -500,6 +525,9 @@ fn plots_merge_at_their_anchor_and_demolish_as_one() {
 #[test]
 fn tower_merge_respects_roads_and_the_large_city_sewer_gate() {
     let mut t = paved();
+    for x in 22..=25 {
+        t.place(site(x, 10), Road).unwrap();
+    }
     let root = site(8, 8);
     for i in footprint(root, SIDE, 2) {
         t.place(i, Shop).unwrap();
@@ -523,31 +551,312 @@ fn tower_merge_respects_roads_and_the_large_city_sewer_gate() {
 #[test]
 fn sandbox_hazards_hit_eligible_targets_and_recover() {
     let mut t = paved();
-    t.place(site(8, 9), Home).unwrap();
-    t.cells[site(8, 9)].level = 1;
-    t.place(site(12, 9), Factory).unwrap();
-    t.cells[site(12, 9)].level = 1;
-    t.place(site(8, 8), Dig).unwrap();
     assert!(!t.trigger(0));
     t.sandbox = true;
     assert!(!t.trigger(DISASTERS.len()));
-    for hazard in 0..DISASTERS.len() {
-        let mut copy = t.clone();
-        let s = copy.stats();
-        assert!(copy.trigger(hazard), "{}", DISASTERS[hazard]);
-        match hazard {
-            7 => assert!(copy.stats().water < s.water),
-            8 => assert!(copy.stats().power < s.power),
-            _ => assert!(!copy.incidents.is_empty()),
+    for hazard in [0, 1, 3, 4, 5, 6, 7, 8, 9] {
+        assert!(!t.trigger(hazard));
+    }
+    t.disasters = true;
+    for hazard in [1, 2, 5, 6, 7, 9] {
+        assert!(!t.trigger(hazard));
+    }
+    t.place(site(8, 8), Dig).unwrap();
+    assert!(t.trigger(1));
+    assert_eq!(t.recovery.flood.len(), 8);
+    assert!(t.trigger(0));
+    assert_eq!(t.hazard_days[0], 20);
+    assert_eq!(t.recovery.repairs.len(), 2);
+    assert!(t.trigger(3));
+    assert!((18..=35).contains(&t.hazard_days[3]));
+    assert!(t.trigger(8));
+    assert!((4..=7).contains(&t.hazard_days[8]));
+    t.day = 101;
+    assert!(t.trigger(7));
+    assert_eq!(t.hazard_days[7], 100);
+    assert!(t.validate());
+}
+
+fn save_recovery(t: &Town) -> Town {
+    let city: Town = serde_json::from_slice(&serde_json::to_vec(t).unwrap()).unwrap();
+    assert!(city.validate());
+    city
+}
+
+#[test]
+fn d11_fire_dispatch_uses_real_roads_and_insurance_only_pays_once() {
+    let mut city = paved();
+    let home = site(15, 9);
+    city.sandbox = true;
+    city.place(home, Home).unwrap();
+    city.cells[home].level = 1;
+    city.place(site(11, 9), tool("fire")).unwrap();
+    assert!(city.trigger(2));
+    let mut isolated = save_recovery(&city);
+    city.tick();
+    assert!(city.recovery.fires.is_empty());
+    assert!(city.cells[home].level > 0);
+    // The first demolition removes the pipe, the second severs the road.
+    isolated.place(site(13, 10), Clear).unwrap();
+    isolated.place(site(13, 10), Clear).unwrap();
+    let mut covered = isolated.clone();
+    covered.policy.insurance = true;
+    for _ in 0..6 {
+        isolated.tick();
+        covered.tick();
+    }
+    assert_eq!(covered.cash, isolated.cash + 35);
+    assert_eq!(covered.recovery.claims, 1);
+    assert_eq!(covered.availability(home), 0.0);
+    let mut copy = save_recovery(&covered);
+    assert_eq!(copy.can_place(home, Shop), Err("焦土需先清理"));
+    copy.place(home, Clear).unwrap();
+    copy.place(home, Shop).unwrap();
+    assert!(copy.validate() && !copy.incidents.contains_key(&home));
+}
+
+#[test]
+fn d11_meteor_impacts_a_square_and_cleanup_requires_full_budget() {
+    let mut t = flat();
+    t.sandbox = true;
+    t.disasters = true;
+    let target = loop {
+        let i = super::daily::roll(t.seed, t.day, 854) as usize % t.cells.len();
+        if (2..SIDE - 2).contains(&(i % SIDE)) && (2..SIDE - 2).contains(&(i / SIDE)) {
+            break i;
         }
-        for _ in 0..15 {
-            copy.tick();
+        t.seed += 1;
+    };
+    let corner = target + 2 * SIDE + 2;
+    for i in [target, corner] {
+        t.place(i, Shop).unwrap();
+        t.cells[i].level = 1;
+    }
+    t.place(target - 1, Tree).unwrap();
+    assert!(t.trigger(4));
+    assert!(t.recovery.ruins.contains(&corner));
+    assert_eq!(t.cells[target - 1].kind, Grass);
+    let mut copy = save_recovery(&t);
+    copy.sandbox = false;
+    assert_eq!(copy.can_place(target, Home), Err("隕石坑需先剷除"));
+    copy.cash = 119;
+    assert!(copy.place(target, Clear).is_err());
+    copy.cash = 120;
+    copy.place(target, Clear).unwrap();
+    assert_eq!(copy.cash, 0);
+    assert!(!copy.clear_crater(target));
+    copy.cash = 200;
+    copy.place(target, Home).unwrap();
+    assert!(copy.validate());
+}
+
+#[test]
+fn inspect_damaged_plant_both_layouts_and_undo_approval() {
+    use crate::game::{Action, Game, Page};
+    for narrow in [false, true] {
+        let mut g = Game::default();
+        g.active = true;
+        g.narrow = narrow;
+        g.state.town = paved();
+        let i = site(5, 9);
+        assert!(g.state.town.damage(i, 2));
+        for _ in 0..4 {
+            g.state.town.day += 1;
+            g.state.town.repair_step();
         }
-        assert!(copy.incidents.is_empty());
-        assert_eq!(copy.hazard_days[hazard], 0);
-        assert!(copy.validate());
+        g.refresh();
+        g.page = Page::Inspect;
+        g.selected = Some(i);
+        let b = crate::hud::widgets(&g);
+        for n in 0..3 {
+            let q = b
+                .iter()
+                .find(|q| q.action == Action::RestoreSite(n))
+                .unwrap();
+            assert!(
+                q.x >= 0
+                    && q.y >= 0
+                    && q.x + q.w <= if narrow { 390 } else { 1280 }
+                    && q.y + q.h <= if narrow { 844 } else { 800 }
+            );
+        }
+        crate::click(&mut g, Action::RestoreSite(0));
+        assert!(g.message.contains("已執行"), "{}", g.message);
+        g.page = Page::City;
+        g.apply(Action::Undo);
+        assert!(g.state.town.repair_status(i).unwrap().contains("待批准"));
     }
 }
+
+#[test]
+fn d11_repairs_need_approval_parts_and_access_and_never_rebill_on_load() {
+    let mut t = paved();
+    let plant = site(5, 9);
+    assert!(t.damage(plant, 2));
+    assert_eq!(t.availability(plant), 0.52);
+    let initial = t.cash;
+    for _ in 0..4 {
+        t.day += 1;
+        t.repair_step();
+    }
+    assert_eq!(t.cash, initial);
+    assert!(t.repair_status(plant).unwrap().contains("待批准"));
+    assert!(t.repair(plant));
+    t.day += 1;
+    t.repair_step();
+    assert!(t.repair_status(plant).unwrap().contains("缺材料"));
+    assert!(!t.import_parts(plant));
+    t.market.trade_capacity = 3;
+    assert!(t.import_parts(plant));
+    assert_eq!(
+        (t.market.supplies, t.steel, t.fuel, t.cash),
+        (8.0, 6, 2, initial - 220)
+    );
+    t.place(site(5, 10), Clear).unwrap();
+    t.place(site(5, 10), Clear).unwrap();
+    t.day += 1;
+    t.repair_step();
+    assert!(t.repair_status(plant).unwrap().contains("道路中斷"));
+    t.place(site(5, 10), Road).unwrap();
+    let cash = t.cash;
+    t.day += 1;
+    t.repair_step();
+    assert_eq!(
+        (t.market.supplies, t.steel, t.fuel, t.cash),
+        (0.0, 0, 0, cash - 210)
+    );
+    let mut loaded = save_recovery(&t);
+    let mut saw_testing = false;
+    for _ in 0..20 {
+        loaded.day += 1;
+        loaded.repair_step();
+        saw_testing |= loaded.availability(plant) == 0.92;
+    }
+    assert!(saw_testing);
+    assert_eq!(loaded.availability(plant), 1.0);
+    assert!(!loaded.damaged(plant));
+    assert_eq!(loaded.cash, cash - 210);
+    assert!(loaded.validate());
+}
+
+#[test]
+fn d11_flood_requires_wet_footprints_and_levees_protect_their_own_tile() {
+    let mut t = paved();
+    let plant = site(5, 9);
+    t.place(site(4, 8), Dig).unwrap();
+    t.sandbox = true;
+    t.disasters = true;
+    let mut dry = t.clone();
+    dry.place(site(4, 8), Land).unwrap();
+    assert!(!dry.trigger(1));
+    assert!(t.trigger(1));
+    assert!(t.damaged(plant));
+    assert_eq!(t.availability(plant), 0.12);
+    assert!(!t.damaged(site(5, 11)));
+    let mut protected = flat();
+    protected.place(site(10, 10), Dig).unwrap();
+    protected.sandbox = true;
+    protected.disasters = true;
+    let bank = site(9, 10);
+    protected.place(bank, tool("levee")).unwrap();
+    assert!(protected.trigger(1));
+    assert!(!protected.recovery.flood.contains(&bank));
+    assert_eq!(protected.recovery.flood.len(), 7);
+}
+
+#[test]
+fn d11_tornado_moves_one_square_per_day_and_stops_at_map_edge() {
+    let mut t = flat();
+    t.recovery.tornado = Some((site(SIDE - 3, 6), 1, 0));
+    t.hazard_days[3] = 18;
+    let first = site(SIDE - 2, 6);
+    t.place(first, Home).unwrap();
+    t.cells[first].level = 1;
+    t.place(first + 1, Tree).unwrap();
+    let mut copy = save_recovery(&t);
+    copy.tick();
+    assert!(copy.recovery.ruins.contains(&first));
+    assert_eq!(copy.cells[first + 1].kind, Tree);
+    copy.tick();
+    assert_eq!(copy.cells[first + 1].kind, Grass);
+    copy.tick();
+    assert_eq!(copy.recovery.tornado, None);
+    assert_eq!(copy.hazard_days[3], 0);
+    assert!(copy.validate());
+}
+
+#[test]
+fn d11_temporary_supply_has_a_single_charge_and_reopens_roads() {
+    let mut t = paved();
+    let road = site(9, 10);
+    assert!(t.damage(road, 4));
+    assert!(t.road_closed(road));
+    assert!(!t.temporary(road));
+    t.fuel = 3;
+    let cash = t.cash;
+    assert!(t.temporary(road));
+    assert!(t.temporary(road));
+    assert!(!t.road_closed(road));
+    assert_eq!((t.fuel, t.cash), (0, cash - 160));
+    let mut loaded = save_recovery(&t);
+    assert_eq!(loaded.availability(road), 0.30);
+    loaded.incidents.remove(&road);
+    assert!(!loaded.validate());
+}
+
+#[test]
+fn d11_riot_and_plague_need_hotspots_and_responders_need_frontage() {
+    let mut t = paved();
+    t.sandbox = true;
+    t.disasters = true;
+    for x in 7..13 {
+        let i = site(x, 9);
+        t.place(i, Home).unwrap();
+        t.cells[i].level = 1;
+    }
+    t.policy.happy = -100;
+    assert!(!t.trigger(5));
+    t.recovery.crime.extend([site(7, 9), site(8, 9)]);
+    let mut riot = t.clone();
+    assert!(riot.trigger(5));
+    assert!(riot.road_closed(site(9, 10)));
+    riot.hazard_days[5] = 1;
+    riot.disasters = false;
+    riot.tick();
+    assert!(!riot.road_closed(site(9, 10)));
+    assert!(t.trigger(6));
+    t.place(site(15, 9), tool("police")).unwrap();
+    t.place(site(16, 9), tool("ambulance")).unwrap();
+    let mut copy = save_recovery(&t);
+    let count = copy.recovery.sick.len();
+    copy.dispatch();
+    assert_eq!(copy.recovery.sick.len(), count - 1);
+    assert_eq!(copy.recovery.crime.len(), 1);
+    copy.dispatch();
+    assert!(copy.recovery.crime.is_empty());
+}
+
+#[test]
+fn d11_leak_lasts_six_days_and_cannot_stack() {
+    let mut t = paved();
+    t.sandbox = true;
+    t.disasters = true;
+    let i = site(10, 9);
+    t.place(i, Factory).unwrap();
+    t.cells[i].level = 1;
+    t.place(site(11, 9), tool("fire")).unwrap();
+    assert!(t.trigger(9));
+    assert!(!t.trigger(9));
+    assert!(t.recovery.fires.contains_key(&i));
+    let mut t = save_recovery(&t);
+    t.disasters = false;
+    for day in 1..=6 {
+        t.tick();
+        assert_eq!(t.recovery.leaks.get(&i).copied().unwrap_or(0), 6 - day);
+    }
+    assert!(!t.recovery.ruins.contains(&i));
+}
+
 #[test]
 fn policy_factors_change_costs_and_are_rebuilt_after_load() {
     let mut t = paved();
@@ -571,12 +880,27 @@ fn trade_feeds_a_mill_and_sold_goods_leave_the_inventory() {
     t.place(site(6, 11), tool("steelMill")).unwrap();
     t.place(site(10, 11), tool("tradepost")).unwrap();
     t.goods = 30;
-    let exports = t.stats().export;
-    assert!(exports > 0);
+    let mut staffed = t.clone();
+    assert_eq!(t.stats().market.imports[3], 3);
+    assert_eq!(t.stats().market.exports[1], 0);
+    // A stocked reserve frees the same quota for goods exports.
+    t.steel = 12;
+    assert_eq!(t.stats().market.exports[1], 3);
     t.tick();
-    assert_eq!(t.steel, 2);
-    assert!(t.goods < 30);
+    assert_eq!((t.steel, t.goods), (12, 27));
     assert!(t.validate());
+    staffed.place(site(13, 9), Home).unwrap();
+    staffed.cells[site(13, 9)].level = 3;
+    staffed.place(site(15, 8), tool("greenhouse")).unwrap();
+    let staffed_day = staffed.stats();
+    assert_eq!(staffed_day.pop, 54);
+    assert_eq!(
+        (staffed_day.market.imports[3], staffed_day.market.exports[1]),
+        (3, 0)
+    );
+    staffed.tick();
+    assert_eq!((staffed.steel, staffed.goods), (3, 30));
+    assert!(staffed.validate());
 }
 
 #[test]
@@ -648,6 +972,10 @@ fn d10_loan_is_charged_before_relief_and_cooldown_survives_load() {
 fn a06_save_before_each_season_boundary_replays_production_and_demand() {
     let mut base = paved();
     base.sandbox = true;
+    // 22 lit streets keep the greenhouse powered across all four seasons.
+    for x in 22..=26 {
+        base.place(site(x, 10), Road).unwrap();
+    }
     // A 20-unit outdoor farm makes every seasonal multiplier observable.
     // The greenhouse adds six in all four seasons, and visitors consume one.
     for (x, y, id) in [
@@ -659,9 +987,9 @@ fn a06_save_before_each_season_boundary_replays_production_and_demand() {
         base.place(site(x, y), tool(id)).unwrap();
     }
     // Before and after values use spring, summer, autumn and winter order.
-    let power = [64, 56, 64, 52];
+    let power = [51; 4];
     let visitors = [12, 15, 14, 10];
-    let net_food = [25, 28, 31, 15];
+    let net_food = [25, 28, 33, 13];
     for (from, last_day) in [100, 200, 300, 360].into_iter().enumerate() {
         let to = (from + 1) % 4;
         let mut city = base.clone();
@@ -675,7 +1003,7 @@ fn a06_save_before_each_season_boundary_replays_production_and_demand() {
         let encoded = serde_json::to_vec(&city).unwrap();
         let mut loaded: Town = serde_json::from_slice(&encoded).unwrap();
         assert!(loaded.validate());
-        for expected_food in [net_food[from], net_food[from] + net_food[to]] {
+        for expected_food in [net_food[from], net_food[to]] {
             let cash = loaded.cash;
             let net = loaded.stats().income;
             loaded.tick();
@@ -703,6 +1031,7 @@ fn a06_save_before_each_season_boundary_replays_production_and_demand() {
 fn a06_saved_summer_drought_stops_at_autumn_with_days_remaining() {
     let mut t = paved();
     t.day = 199;
+    t.disasters = true;
     t.sandbox = true;
     assert!(t.trigger(7));
     t.tick();
@@ -714,9 +1043,10 @@ fn a06_saved_summer_drought_stops_at_autumn_with_days_remaining() {
             t.weather,
             t.stats().water
         ),
-        (200, 1, 13, 4, 60)
+        (200, 1, 1, 4, 60)
     );
     let mut copy: Town = serde_json::from_slice(&serde_json::to_vec(&t).unwrap()).unwrap();
+    copy.hazard_days[7] = 13; // Also accept old saves with a fixed countdown.
     copy.tick();
     assert_eq!(
         (

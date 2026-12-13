@@ -2,19 +2,19 @@
 //! Format references in the released index.html: 104002–104037 (sharing),
 //! 105783–105909 (encoding), 106017–106078 (terrain and building roots).
 //!
-//! This is a layout migration. Tree species, decorative/visual variants, named
-//! landmarks with obsolete footprints, non-zone upgrades, individual conditions,
-//! travel schedules, one-way direction, metro lines, custom paths, fiscal and
-//! policy ledgers, statistics, weather, disasters, achievements, scenario goals,
-//! mayor settings, profile, camera and histories are not migrated. Rust rebuilds
-//! residents, resource fields and service coverage. No browser storage is read.
+//! Rebuild the native city, service network and active scenario. Unsupported
+//! data includes personal histories, non-zone upgrades, one-way direction,
+//! economic ledgers, custom paths, camera, achievements and policy records.
+//! Weather expires at load (106096). No browser storage is read.
+mod extras;
+mod transit;
 use crate::{
     archive::State,
     catalog,
     sim::{Cell, Kind, Town},
     terrain,
 };
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use std::{fs, io::Read, path::Path};
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -37,6 +37,36 @@ pub fn read(path: &Path) -> Result<State, String> {
     parse(&raw)
 }
 
+// Enforce collection limits during decoding rather than after allocating an
+// arbitrarily large vector of routes or building records.
+struct Limited<T, const N: usize>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Limited<T, N> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read<T, const N: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for Read<T, N> {
+            type Value = Limited<T, N>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded Lab array")
+            }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: S,
+            ) -> Result<Self::Value, S::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element()? {
+                    if out.len() >= N {
+                        return Err(serde::de::Error::custom("Lab array exceeds limit"));
+                    }
+                    out.push(v);
+                }
+                Ok(Limited(out))
+            }
+        }
+        d.deserialize_seq(Read::<T, N>(std::marker::PhantomData))
+    }
+}
+
 // Read only fields consumed by this migration. Unknown ledgers are discarded
 // by serde rather than materialized as an unbounded tree of JSON values.
 #[derive(Deserialize)]
@@ -56,7 +86,28 @@ struct Lab {
     tre: String,
     rd: String,
     zn: String,
-    bl: Vec<Lot>,
+    bl: Limited<Lot, 1_000_000>,
+    nm: Option<String>,
+    #[serde(rename = "msIdx")]
+    milestones: Option<u8>,
+    star: Option<u8>,
+    fuel364: Option<f64>,
+    steel364: Option<f64>,
+    aim: Option<u8>,
+    aiv470: Option<extras::Mayor>,
+    sc: Option<extras::Campaign>,
+    egoal: Option<extras::Custom>,
+    riot: Option<extras::Exposure>,
+    plague: Option<extras::Exposure>,
+    nl: Option<Limited<extras::Notice, 100>>,
+    bus_rt: Option<Limited<Option<Limited<usize, 12>>, 8>>,
+    bop468: Option<Limited<Option<transit::Bus>, 8>>,
+    #[serde(default)]
+    rln463: transit::Lines,
+    #[serde(default)]
+    tln463: transit::Lines,
+    mln: Option<Limited<transit::Metro, 12>>,
+    ops501: Option<transit::Operations>,
     el: Option<String>,
     rcl: Option<String>,
     of: Option<String>,
@@ -87,22 +138,25 @@ struct Lot {
     tile: usize,
     code: u16,
     level: u8,
-    _artwork: IgnoredAny,
+    artwork: Option<f64>,
     age: Option<u32>,
     #[serde(default)]
-    _fire_or_size: Option<IgnoredAny>,
+    fire_or_size: Option<u8>,
     #[serde(default)]
-    _density: Option<IgnoredAny>,
+    density: Option<u8>,
     #[serde(default)]
-    _wealth: Option<IgnoredAny>,
+    wealth: Option<u8>,
 }
 
-fn parse(raw: &str) -> Result<State, String> {
+pub(crate) fn parse(raw: &str) -> Result<State, String> {
     let text = raw.trim_start_matches('\u{feff}').trim();
     let decoded;
     let json = if text.starts_with('{') {
         text.as_bytes()
     } else {
+        if text.len() > 2_000_000 {
+            return Err("Lab 分享碼超過兩百萬字元，請改用 JSON 匯出檔".into());
+        }
         decoded =
             share_bytes(text.strip_prefix("GVX1:").unwrap_or(text)).ok_or("Lab 分享碼格式錯誤")?;
         &decoded
@@ -155,7 +209,7 @@ fn share_bytes(text: &str) -> Option<Vec<u8>> {
 // A channel consists of single ASCII values, using ':' through '=' for trees
 // 10 through 13. A z=1 run is asterisk + count + comma + one encoded byte.
 // Check each count before extending the output, including the final run.
-fn channel(s: &str, len: usize, packed: bool, max: u8) -> Result<Vec<u8>, &'static str> {
+fn expand(s: &str, len: usize, packed: bool, max: u8) -> Result<Vec<u8>, &'static str> {
     let mut bytes = s.bytes().peekable();
     let mut out = Vec::with_capacity(len);
     while let Some(mut c) = bytes.next() {
@@ -178,6 +232,54 @@ fn channel(s: &str, len: usize, packed: bool, max: u8) -> Result<Vec<u8>, &'stat
         }
         out.resize(out.len() + count, c - b'0');
     }
+    Ok(out)
+}
+
+// T390, index.html 105955–105985: tree 10 used to occupy two bytes. Prefer
+// a single digit where either reading can satisfy all remaining terrain cells.
+// Bound the search independently of compressed input size.
+fn tree_channel(text: &str, ground: &[u8], packed: bool) -> Result<(Vec<u8>, bool), String> {
+    let len = ground.len();
+    let digits = expand(text, len * 2, packed, 13)?;
+    if digits.len() == len {
+        return Ok((digits, false));
+    }
+    let extra = digits.len().checked_sub(len).ok_or("Lab 樹木資料不完整")?;
+    let width = extra + 1;
+    if digits.iter().any(|&x| x > 9) || (len + 1).saturating_mul(width) > 8_000_000 {
+        return Ok((vec![0; len], true));
+    }
+    let mut valid = vec![false; (len + 1) * width];
+    valid[len * width + extra] = true;
+    for i in (0..len).rev() {
+        for offset in 0..width {
+            let pos = i + offset;
+            let next = (i + 1) * width + offset;
+            valid[next - width] = (digits[pos] == 0 || ground[i] == 2) && valid[next]
+                || (ground[i] == 2
+                    && offset < extra
+                    && digits[pos..].starts_with(&[1, 0])
+                    && valid[next + 1]);
+        }
+    }
+    if !valid[0] {
+        return Ok((vec![0; len], true));
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut offset = 0;
+    for i in 0..len {
+        if valid[(i + 1) * width + offset] {
+            out.push(digits[i + offset]);
+        } else {
+            out.push(10);
+            offset += 1;
+        }
+    }
+    Ok((out, false))
+}
+
+fn channel(s: &str, len: usize, packed: bool, max: u8) -> Result<Vec<u8>, &'static str> {
+    let out = expand(s, len, packed, max)?;
     if out.len() != len {
         return Err("Lab 地圖資料不完整");
     }
@@ -200,11 +302,13 @@ impl Lab {
         }
         // Larger than the legacy 20×20 mode. Include the original 36×36
         // evaluation maps as well as the seven sizes on the T793 menu.
-        if !(36..=1000).contains(&n) || self.bl.len() > n * n {
+        if !(36..=1000).contains(&n) || self.bl.0.len() > n * n {
             return Err("地圖尺寸或建築數量不合法".into());
         }
         let goods = self.gds.unwrap_or_default();
-        if difficulty > 3
+        if self.milestones.unwrap_or_default() > 8
+            || self.star.unwrap_or_default() > 5
+            || difficulty > 3
             || self.rk.unwrap_or_default() > 25
             || !(1..=10_000_000).contains(&self.day)
             || !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&self.seed)
@@ -220,7 +324,7 @@ impl Lab {
             None => Ok(vec![0; len]),
         };
         let ground = channel(&self.ter, len, packed, 2)?;
-        let trees = channel(&self.tre, len, packed, 13)?;
+        let (trees, tree_reset) = tree_channel(&self.tre, &ground, packed)?;
         let roads = channel(&self.rd, len, packed, 4)?;
         let zones = channel(&self.zn, len, packed, 3)?;
         let elevation = optional(&self.el, 1)?;
@@ -232,6 +336,7 @@ impl Lab {
         // chosen by the terrain generator's dry/wet map retry loop.
         town.seed = seed;
         town.day = self.day;
+        town.resume_lab();
         town.sandbox = true; // Placement rebuilds indexes, without charging twice.
         for (i, cell) in town.cells.iter_mut().enumerate() {
             let (kind, level) = match ground[i] {
@@ -277,8 +382,11 @@ impl Lab {
             code,
             level,
             age,
+            artwork,
+            density,
+            wealth,
             ..
-        } in &self.bl
+        } in &self.bl.0
         {
             if i >= len || level == 0 || level > 15 || (code <= 3 && level > 3) {
                 return Err("Lab 建築座標或等級不合法".into());
@@ -338,6 +446,24 @@ impl Lab {
                 town.restore_zone_age(i, age.unwrap_or_default());
                 towers += 1;
             }
+            // T793 105843–105854, 106060–106064. The sixth element is
+            // fire (or stadium size), never density. Only placed k=1 homes
+            // carry the two optional housing values, including zero wealth.
+            if code == 1 && skipped == before {
+                let plot = (density.unwrap_or(3), wealth.unwrap_or(1));
+                if !(1..=5).contains(&plot.0) || plot.1 > 2 {
+                    return Err("Lab 住宅密度或財富級別超出範圍".into());
+                }
+                town.market.plots.insert(i, plot);
+            }
+            if zone
+                && skipped == before
+                && let Some(v) = artwork
+                && (0.0..12.0).contains(&v)
+                && v.fract() == 0.0
+            {
+                town.styles.insert(i, v as u8);
+            }
         }
         for (i, &z) in zones.iter().enumerate() {
             if taken[i] || z == 0 {
@@ -356,6 +482,10 @@ impl Lab {
         town.sandbox = difficulty == 3;
         town.cash = self.money;
         town.goods = goods.round() as i32;
+        // T793 105858–105860 and 106088–106090. These are payout cursors,
+        // not current population or rating. Keep them even after a decline.
+        town.market.milestones = self.milestones.unwrap_or_default();
+        town.market.best_stars = self.star.unwrap_or_default();
         town.restore_rank(i32::from(self.rk.unwrap_or_default()) + 1);
         if let Some([days, amount]) = self.ln {
             if matches!((days, amount), (1..=20, 120) | (1..=40, 150)) {
@@ -367,12 +497,22 @@ impl Lab {
         town.events.push(format!(
             "Lab 配置匯入：還原高樓 {towers} 棟，略過建設 {skipped} 項、附屬設施 {skipped_layers} 項"
         ));
+        if tree_reset {
+            town.events
+                .push("歷史樹木欄位錯位且無法安全修復，已清除樹木。".into());
+        }
         town.events
-            .push("居民和服務重新計算，路線、政策、歷史與目標未匯入".into());
+            .push("居民及服務重算，天氣重置。政策帳冊、成就與履歷未匯入。".into());
         if !town.validate() {
             return Err("匯入後的城市未通過驗證".into());
         }
-        Ok(State::new(town))
+        let mut state = State::new(town);
+        extras::restore(self, &mut state)?;
+        transit::restore(self, &mut state)?;
+        if !state.valid() {
+            return Err("Lab 城市重建後驗證未通過".into());
+        }
+        Ok(state)
     }
 
     fn place_layers(&self, town: &mut Town) -> Result<usize, String> {
@@ -640,6 +780,11 @@ mod tests {
             ("v", json!(2)),
             ("day", json!(0)),
             ("df", json!(4)),
+            ("msIdx", json!(9)),
+            ("star", json!(6)),
+            ("bl", json!([[3, 1, 1, 0, 1, 0, 0]])),
+            ("bl", json!([[3, 1, 1, 0, 1, 0, 6]])),
+            ("bl", json!([[3, 1, 1, 0, 1, 0, 3, 3]])),
             ("bl", json!([[5184, 1, 1, 0, 0]])),
             ("bl", json!([[71, 19, 1, 0, 0]])),
             ("bl", json!([[3, 1, 4, 1, 0]])),
@@ -652,6 +797,49 @@ mod tests {
             value_to_import[field] = value;
             assert!(parse(&value_to_import.to_string()).is_err(), "{field}");
         }
+    }
+
+    #[test]
+    fn lab_reward_cursors_survive_city_decline_and_reload() {
+        let mut raw = city();
+        let old = parse(&raw.to_string()).unwrap();
+        assert_eq!(
+            (old.town.market.milestones, old.town.market.best_stars),
+            (0, 0)
+        );
+        for (milestones, best) in [(1, 1), (4, 3), (8, 5)] {
+            raw["msIdx"] = json!(milestones);
+            raw["star"] = json!(best);
+            let state = parse(&raw.to_string()).unwrap();
+            assert_eq!(state.town.cash, 3210);
+            assert_eq!(state.goal.best, best);
+            let bytes = serde_json::to_vec(&state).unwrap();
+            let saved: State = serde_json::from_slice(&bytes).unwrap();
+            assert!(saved.valid());
+            assert_eq!(saved.town.market.milestones, milestones);
+            assert_eq!(saved.town.market.best_stars, best);
+        }
+    }
+
+    #[test]
+    fn lab_housing_preserves_density_wealth_and_fire_positions() {
+        let raw = json!({
+            "v":1, "n":36, "z":1, "day":90, "money":500, "seed":17,
+            "ter":"*7,20*1288,2", "tre":"*1296,0", "rd":"*1296,0", "zn":"*1296,0",
+            "bl":[[1,1,1,0,4,0,1,0],[2,1,1,0,4,0,5,2],[3,1,1,0,4],
+                  [4,1,1,0,4,2,2],[5,2,1,0,4],[7,1,1,0,4,0,2,2],[36,33,1,0,4]]
+        });
+        let town = parse(&raw.to_string()).unwrap().town;
+        let plots = &town.market.plots;
+        assert_eq!(plots.get(&1), Some(&(1, 0)));
+        assert_eq!(plots.get(&2), Some(&(5, 2)));
+        assert_eq!(plots.get(&3), Some(&(3, 1)));
+        assert_eq!(plots.get(&4), Some(&(2, 1)));
+        assert_eq!(town.incidents.get(&4), Some(&3));
+        // A shop, an impossible site on water and a merged tower have no plot.
+        assert_eq!(plots.len(), 4);
+        assert_eq!(town.cells[7].kind, Kind::Water);
+        assert!(town.validate());
     }
 
     #[test]

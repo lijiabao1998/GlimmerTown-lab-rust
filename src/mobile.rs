@@ -33,7 +33,7 @@ pub(super) fn place(g: &Game, buttons: &mut [Button]) {
         Page::Goals => (2, 250, 76),
         Page::Stats => (1, 585, 80),
         Page::Disaster => (2, 105, 110),
-        Page::Inspect => (1, 391, 94),
+        Page::Inspect => (1, 349, 66),
         Page::Slots => (2, 488, 74),
         _ => (1, 100, 73),
     };
@@ -167,7 +167,8 @@ pub(super) fn notes(p: &mut Canvas, f: &mut Type, g: &Game) {
                         .collect::<Vec<_>>()
                         .join("、")
                 ),
-                format!("修復剩餘 {} 天", t.incidents.get(&i).copied().unwrap_or(0)),
+                t.repair_status(t.anchor(i))
+                    .unwrap_or_else(|| "無待修項目".to_owned()),
             ]
         }
         Page::Stats => {
@@ -230,9 +231,274 @@ pub(super) fn notes(p: &mut Canvas, f: &mut Type, g: &Game) {
         );
     }
 }
+// Five equal columns on a 390 px portrait canvas. The date and demand
+// indicator each span two columns below the four statistics.
+const CHIP: u32 = 0x141d32;
+const INSET: u32 = 0x0b1120;
+
+fn amount(value: i32) -> String {
+    let n = value.unsigned_abs();
+    let sign = if value < 0 { "-" } else { "" };
+    match n {
+        0..=999 => value.to_string(),
+        1000..=999_999 => format!("{sign}{},{:03}", n / 1000, n % 1000),
+        1_000_000..=999_999_999 => format!("{sign}{:.1}M", n as f64 / 1e6),
+        _ => format!("{sign}{:.1}B", n as f64 / 1e9),
+    }
+}
+
+fn counter_icon(p: &mut Canvas, x: i32, i: usize, happiness: i32) {
+    let y = 16;
+    match i {
+        0 => {
+            p.rect(x - 2, y - 5, 5, 2, GOLD);
+            p.rect(x - 2, y - 3, 5, 1, 0xa8662d);
+            p.ellipse(x, y + 1, 5, 4, 0xde9137);
+            p.ellipse(x, y, 4, 3, 0xffcc61);
+            p.rect(x, y - 2, 1, 6, 0x946019);
+            p.rect(x - 1, y - 1, 3, 1, 0x946019);
+            p.rect(x - 1, y + 2, 3, 1, 0x946019);
+        }
+        1 => {
+            for (dx, color) in [(3, 0x65538f), (-2, 0xb294ee)] {
+                p.ellipse(x + dx, y - 2, 2, 2, color);
+                p.ellipse(x + dx, y + 3, 3, 2, color);
+            }
+        }
+        2 => {
+            let c = if happiness < 40 { 0xff916d } else { 0xffc35c };
+            p.ellipse(x, y, 5, 5, c);
+            for dx in [-2, 2] {
+                p.rect(x + dx, y - 2, 1, 2, INSET);
+            }
+            let lip = if happiness < 40 { 1 } else { 3 };
+            p.rect(x - 1, y + lip, 3, 1, INSET);
+            if happiness >= 40 {
+                p.rect(x - 1, y + 2, 3, 1, PAPER);
+            }
+            for dx in [-2, 2] {
+                p.pixel(x + dx, y + 2, INSET);
+            }
+        }
+        _ => {
+            for (dy, half) in [0, 1, 1, 5, 4, 3, 2, 3, 3].into_iter().enumerate() {
+                p.rect(x - half, y - 5 + dy as i32, half * 2 + 1, 1, 0xd4ae48);
+            }
+            p.rect(x - 1, y + 3, 3, 1, CHIP);
+            p.pixel(x, y + 2, CHIP);
+        }
+    }
+}
+
+fn season_icon(p: &mut Canvas, x: i32, season: usize, weather: u8, hour: i32) {
+    let leaves = [0x82d57c, 0x3db685, 0xeaa349, 0xc6dff8][season];
+    p.line(x, 49, x, 43, 0x9bba68);
+    p.ellipse(x - 2, 42, 3, 1, leaves);
+    p.ellipse(x + 2, 44, 2, 1, leaves);
+    p.rect(x - 2, 49, 5, 1, 0xca9859);
+    let x = x + 16;
+    if matches!(weather, 1..=3) {
+        p.ellipse(x, 43, 4, 3, 0xe1ecf9);
+        p.rect(x - 6, 43, 12, 3, 0x9cafc9);
+        for dx in [-3, 0, 3] {
+            if weather == 2 {
+                p.pixel(x + dx, 48, PAPER);
+            } else {
+                p.line(x + dx, 47, x + dx - 1, 49, 0x65b9f1);
+            }
+        }
+    } else if (6..18).contains(&hour) {
+        p.ellipse(x, 45, 4, 4, 0xffc54f);
+        p.rect(x - 5, 45, 11, 1, GOLD);
+        p.rect(x, 40, 1, 11, GOLD);
+        p.ellipse(x, 45, 3, 3, GOLD);
+    } else {
+        p.ellipse(x, 45, 4, 5, 0xe1dcaa);
+        p.ellipse(x + 2, 43, 3, 4, CHIP);
+    }
+}
+
+pub(super) fn status(p: &mut Canvas, f: &mut Type, g: &Game, cash: &str, _calendar: &str) {
+    let t = &g.state.town;
+    let stats = &g.stats;
+    p.rect(0, 0, p.w, 61, INSET);
+    p.rect(0, 61, p.w, 1, LINE);
+    let rating = goals::stars(stats);
+    let bank = if t.sandbox {
+        cash.to_owned()
+    } else {
+        amount(t.cash)
+    };
+    for (i, (label, color)) in [
+        (bank, if t.cash < 0 { RED } else { GOLD }),
+        (amount(stats.pop), PAPER),
+        (format!("{}%", stats.happy), PAPER),
+        (
+            if stats.pop < 50 {
+                "–".to_owned()
+            } else {
+                rating.to_string()
+            },
+            SOFT,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 4 + i as i32 * 77;
+        p.panel(x, 4, 74, 24, CHIP);
+        let mut size = 12;
+        while size > 9 && text_width(&label, size) > 52 {
+            size -= 1;
+        }
+        let left = x + (74 - text_width(&label, size) - 15) / 2;
+        counter_icon(p, left + 5, i, stats.happy);
+        f.draw(p, left + 15, 15 - size / 2, size as u16, color, &label);
+    }
+
+    p.panel(4, 33, 151, 24, CHIP);
+    let day = t.day.saturating_sub(1);
+    let hour = g.state.hour as i32;
+    let date = format!("第{}年 第{}天", day / 360 + 1, day % 360 + 1);
+    season_icon(p, 16, goals::season(t.day), t.weather, hour);
+    f.draw(p, 42, 39, 10, PAPER, &date);
+    if text_width(&date, 10) < 80 {
+        f.draw(p, 123, 39, 10, SOFT, &format!("{hour:02}時"));
+    }
+    p.panel(158, 33, 151, 24, 0x334263);
+    p.panel(159, 34, 149, 22, 0x182137);
+    for (i, color) in [0x58c470, 0x559be6, 0xe9b74e].into_iter().enumerate() {
+        let x = 226 + i as i32 * 6;
+        p.rect(x, 35, 4, 18, INSET);
+        let fill = (stats.demand[i].clamp(0, 100) * 18 + 50) / 100;
+        p.rect(x, 53 - fill, 4, fill, color);
+    }
+    // Keep the selected tool visible while placing. Inspect mode leaves
+    // just the compact demand bars, as in the portrait reference.
+    if g.tool.is_some() {
+        f.draw(p, 164, 39, 10, GOLD, &shorten(name(g.tool), 5));
+    }
+}
+
+fn zoom_button(p: &mut Canvas, b: &Button, direction: i32, hot: bool) {
+    // Keep a little of the map visible beneath the two zoom controls.
+    for dy in 0..b.h {
+        let edge = dy.min(b.h - 1 - dy);
+        let gap = [7, 4, 2, 1, 1].get(edge as usize).copied().unwrap_or(0);
+        let y = b.y + dy;
+        if !(0..p.h).contains(&y) {
+            continue;
+        }
+        for x in (b.x + gap).max(0)..(b.x + b.w - gap).min(p.w) {
+            let pixel = &mut p.rgb[(y * p.w + x) as usize];
+            *pixel = mix(*pixel, 0x10192d, if hot { 215 } else { 153 });
+        }
+    }
+    let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
+    p.rect(x - 7, y, 15, 2, 0xe3eaf6);
+    if direction > 0 {
+        p.rect(x, y - 7, 2, 15, 0xe3eaf6);
+    }
+}
+
+/// Keep actions and bounds from the common widget list. Only the artwork changes.
+pub(super) fn city_button(p: &mut Canvas, f: &mut Type, g: &Game, b: &Button) -> bool {
+    let hot = g.pointer.is_some_and(|(x, y)| b.contains(x, y));
+    let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
+    match b.action {
+        Zoom(direction) => zoom_button(p, b, direction, hot),
+        Speed | Open(Page::More) => {
+            p.panel(b.x, b.y, b.w, b.h, if hot { SOFT } else { 0x3d4e76 });
+            p.panel(
+                b.x + 1,
+                b.y + 1,
+                b.w - 2,
+                b.h - 2,
+                if hot { 0x354564 } else { 0x232f4c },
+            );
+            if b.action == Speed {
+                if g.speed == 0 {
+                    for dx in [-17, -12] {
+                        p.rect(x + dx, y - 4, 3, 9, GOLD);
+                    }
+                } else {
+                    p.poly(&[(x - 12, y - 5), (x - 12, y + 6), (x - 3, y)], PAPER);
+                }
+                center(p, f, x + 9, y - 7, 12, PAPER, &b.label);
+            } else {
+                for dx in [-7, 0, 7] {
+                    p.ellipse(x + dx, y, 2, 1, PAPER);
+                }
+                let alerts = g.state.town.incidents.len();
+                if alerts > 0 {
+                    p.ellipse(b.x + b.w - 9, b.y + 5, 10, 8, 0xd94e4e);
+                    center(
+                        p,
+                        f,
+                        b.x + b.w - 9,
+                        b.y,
+                        10,
+                        PAPER,
+                        &alerts.min(99).to_string(),
+                    );
+                }
+            }
+        }
+        Open(Page::Layers) => {
+            p.panel(b.x, b.y, b.w, b.h, if hot { BUTTON_BG } else { TILE });
+            crate::icons::icon(p, b.x + 14, y, b.action);
+            center(p, f, x + 10, y - 7, 12, PAPER, &shorten(&b.label, 4));
+        }
+        Select(None) | Select(Some(Clear)) | Undo | Rotate | Open(Page::Catalog) => {
+            let build = b.action == Open(Page::Catalog);
+            let selected = match b.action {
+                Select(k) => k == g.tool,
+                _ => build && g.tool.is_some() && g.tool != Some(Clear),
+            };
+            let accent = if build {
+                GOLD
+            } else if selected {
+                GREEN
+            } else {
+                PAPER
+            };
+            let active = hot || selected || build;
+            let w = if build { 60 } else { 56 };
+            let bg = if active { BUTTON_BG } else { 0x1b263d };
+            if build || selected {
+                p.panel(x - w / 2 - 1, y - 27, w + 2, 54, mix(NAVY, accent, 145));
+            }
+            p.panel(x - w / 2, y - 26, w, 52, bg);
+            if build {
+                p.rect(x - 7, y - 11, 15, 3, GOLD);
+                p.rect(x - 1, y - 17, 3, 15, GOLD);
+            } else {
+                crate::icons::icon(p, x, y - 9, b.action);
+            }
+            center(p, f, x, y + 5, 12, accent, &b.label);
+        }
+        _ => return false,
+    }
+    true
+}
+
+const BUTTON_BG: u32 = 0x2d3956;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portrait_prices_fit_four_stat_columns() {
+        assert_eq!(amount(3000), "3,000");
+        assert_eq!(amount(-12345), "-12,345");
+        assert_eq!(amount(1_000_000), "1.0M");
+        assert_eq!(amount(i32::MIN), "-2.1B");
+        for n in [0, 390, 3_000, -999_999, i32::MAX] {
+            assert!(text_width(&amount(n), 9) + 15 < 74);
+        }
+    }
+
     #[test]
     fn responsive_hit_boxes_fit_without_overlap() {
         let mut g = Game::default();
