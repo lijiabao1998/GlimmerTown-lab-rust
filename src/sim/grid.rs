@@ -77,10 +77,91 @@ impl Grid {
     }
 }
 
+/// The evening dispatch as the mayor reads it (T450, T471), in plant units.
+#[derive(Default)]
+pub(super) struct Feeders {
+    group: HashMap<usize, usize>,
+    live: HashSet<usize>,
+    /// Rated output of the plants beside its lines, and allocated load of
+    /// each separate grid.
+    pub rated: Vec<i32>,
+    pub used: Vec<f64>,
+    pub demand: f64,
+    pub available: f64,
+    pub unserved: f64,
+    pub unserved_by_day: f64,
+    pub reserve: f64,
+    pub curtailed: f64,
+    /// Load without any live line nearby, and load that a full grid refused.
+    pub no_grid: f64,
+    pub no_capacity: f64,
+    /// What each separate grid lacks, and what it could still deliver.
+    pub short: Vec<f64>,
+    pub spare: Vec<f64>,
+    /// Evening output of the largest plant, and the part of the evening load
+    /// that sun, wind, water, ground heat and biomass can carry.
+    pub largest: f64,
+    pub renewable: f64,
+    /// The least share of the vital load that a grid still carries when its
+    /// largest plant stops.
+    pub backup: f64,
+    pub online: usize,
+    pub offline: Vec<usize>,
+    /// What the gas turbines burn for over the whole day.
+    pub gas: f64,
+    /// Charge of each battery when the night ends.
+    pub charge: BTreeMap<usize, f64>,
+}
+impl Feeders {
+    pub fn lit(&self, i: usize) -> bool {
+        self.live.contains(&i)
+    }
+    /// The separate grids around a one-cell site, nearest first.
+    pub fn near(&self, i: usize, n: usize, r: usize) -> Vec<usize> {
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for j in around(i, n, 1, r) {
+            if !self.live.contains(&j) {
+                continue;
+            }
+            let Some(&g) = self.group.get(&j) else {
+                continue;
+            };
+            let d = (i % n).abs_diff(j % n).max((i / n).abs_diff(j / n));
+            match found.iter_mut().find(|q| q.1 == g) {
+                Some(q) => q.0 = q.0.min(d),
+                None => found.push((d, g)),
+            }
+        }
+        found.sort_unstable();
+        found.into_iter().map(|q| q.1).collect()
+    }
+    pub fn grid_of(&self, i: usize) -> Option<usize> {
+        self.group
+            .get(&i)
+            .copied()
+            .filter(|_| self.live.contains(&i))
+    }
+}
+
+/// Water and sewage mains (T449, T451), one unit for each building.
+#[derive(Default)]
+pub(super) struct Mains {
+    pub sources: usize,
+    pub offline: Vec<usize>,
+    pub capacity: f64,
+    pub used: f64,
+    pub missed: f64,
+}
+
 pub(super) struct Supply {
+    pub feeders: Feeders,
+    pub mains: Mains,
+    pub sewers: Mains,
     pub served: Vec<bool>,
     pub powered: HashSet<usize>,
     pub sewer: HashSet<usize>,
+    /// Buildings with running water whose sewage no plant takes.
+    pub untreated: usize,
     pub power: i32,
     pub operating_cents: i64,
     pub night_coverage: f64,
@@ -139,68 +220,80 @@ fn priority(k: Kind) -> usize {
         },
     }
 }
+/// Load before the time of day is applied (T475 ranks dark buildings by it).
+pub(super) fn base_load(c: Cell, size: usize) -> f32 {
+    let level = usize::from(c.level.clamp(1, 3)) - 1;
+    match c.kind {
+        Home if size == 1 => [1., 1.55, 2.25][level],
+        Shop if size == 1 => [1.25, 2.15, 3.70][level],
+        Home if size == 3 => 12.,
+        Shop if size == 3 => 14.,
+        Factory => [1.6, 3.1, 5.2][level],
+        Tower => 1.6,
+        Park => 0.2,
+        k => match k.id() {
+            "bess" | "pumpedStorage" | "hvSubstation" => 0.,
+            "fire" | "police" | "parking" | "serviceReservoir" => 1.2,
+            "school" | "wstation" => 1.5,
+            "dump" | "library" => 1.,
+            "stad" | "hospital" | "sewage" | "aquarium" | "institute" | "fireHQ" | "market"
+            | "tradepost" | "brewery" | "centralpark" | "disasterCenter" | "gridControl"
+            | "boosterStation" | "sewerLift" => 4.,
+            "clinic" => 1.6,
+            "post" | "policeBox" | "detentionBasin" => 0.8,
+            "station" | "britishTerrace" | "socialHousing" => 2.4,
+            "foxFinchPub" => 2.15,
+            "port" | "prison" | "museum" | "theater" | "grandlib" | "civichall" | "botanical"
+            | "greenhouse" | "marina" | "skyrest" | "grandPark" | "riverIntake" | "grainSilo"
+            | "edwardianLibrary" => 3.,
+            "airport" | "megaproject" | "civiccenter" | "fuelDepot" => 8.,
+            "tramStation" | "fireStation2" => 1.8,
+            "ambulance" => 1.4,
+            "recycling" | "cinema" | "faithCenter" | "observatory" | "tvtower" | "pool"
+            | "disasterRadar" | "groundwater" => 2.,
+            "university" | "zoo" | "warehouse" | "highschool" | "pumpStation" | "steelYard" => 5.,
+            "amuse" | "convention" | "hotel" | "waterpark" | "freight" | "upcycle" | "kitchen"
+            | "coldStorage" => 6.,
+            "court" => 2.5,
+            "megahosp" | "resort" | "techpark" | "shipyard" | "desalination" | "waterTreatment" => {
+                10.
+            }
+            "grandStation" | "sportsComplex" | "foodPlant" | "fertplant" | "distributionCenter" => {
+                7.
+            }
+            "grandMall" | "hsrStation" | "reclaimedWater" | "bulkTerminal" => 12.,
+            "unicampus" | "datacenter" | "cultureComplex" | "advancedSewage" => 14.,
+            "megaport" | "grandMedical" | "containerPort" => 18.,
+            "refinery" | "containerLogistics" | "gasDepot" => 9.,
+            "steelMill" => 13.,
+            "adminCampus" => 16.,
+            "researchCampus" => 20.,
+            "intermodalHub" => 11.,
+            "constructedWetland" => 0.5,
+            _ => size as f32 * 0.8,
+        },
+    }
+}
 // T471 L90314–22 and T487 L74100–08. Day, evening peak, night.
 fn load_profile(c: Cell, size: usize, period: usize) -> f32 {
     let value = |d: f32, e: f32, n: f32| [d, e, n][period];
     let k = c.kind;
-    let level = usize::from(c.level.clamp(1, 3)) - 1;
+    let base = base_load(c, size);
     match k {
         Home | Shop if size > 1 => {
-            let base = match (k, size) {
-                (Home, 3) => 12.,
-                (Shop, 3) => 14.,
-                _ => size as f32 * 0.8,
-            };
             return base
                 * value(1.02, 0.88, 0.52)
                 * if k == Shop { value(1., 1.02, 1.05) } else { 1. };
         }
-        Home => return [1., 1.55, 2.25][level] * value(0.68, 1.36, 0.88),
-        Shop => return [1.25, 2.15, 3.70][level] * value(1.28, 0.84, 0.34) * value(1., 1.02, 1.05),
-        Factory => return [1.6, 3.1, 5.2][level] * value(1.02, 1., 0.82) * value(1., 1.03, 1.10),
-        Tower => return 1.6 * value(1., 1., 0.92),
-        Park => return 0.2 * value(1.02, 0.88, 0.52 * 0.78),
-        Office => return 0.8 * value(1.02, 0.88, 0.52),
+        Home => return base * value(0.68, 1.36, 0.88),
+        Shop => return base * value(1.28, 0.84, 0.34) * value(1., 1.02, 1.05),
+        Factory => return base * value(1.02, 1., 0.82) * value(1., 1.03, 1.10),
+        Tower => return base * value(1., 1., 0.92),
+        Park => return base * value(1.02, 0.88, 0.52 * 0.78),
+        Office => return base * value(1.02, 0.88, 0.52),
         _ => {}
     }
     let id = k.id();
-    let base = match id {
-        "bess" | "pumpedStorage" | "hvSubstation" => return 0.,
-        "fire" | "police" | "parking" | "serviceReservoir" => 1.2,
-        "school" | "wstation" => 1.5,
-        "dump" | "library" => 1.,
-        "stad" | "hospital" | "sewage" | "aquarium" | "institute" | "fireHQ" | "market"
-        | "tradepost" | "brewery" | "centralpark" | "disasterCenter" | "gridControl"
-        | "boosterStation" | "sewerLift" => 4.,
-        "clinic" => 1.6,
-        "post" | "policeBox" | "detentionBasin" => 0.8,
-        "station" | "britishTerrace" | "socialHousing" => 2.4,
-        "foxFinchPub" => 2.15,
-        "port" | "prison" | "museum" | "theater" | "grandlib" | "civichall" | "botanical"
-        | "greenhouse" | "marina" | "skyrest" | "grandPark" | "riverIntake" | "grainSilo"
-        | "edwardianLibrary" => 3.,
-        "airport" | "megaproject" | "civiccenter" | "fuelDepot" => 8.,
-        "tramStation" | "fireStation2" => 1.8,
-        "ambulance" => 1.4,
-        "recycling" | "cinema" | "faithCenter" | "observatory" | "tvtower" | "pool"
-        | "disasterRadar" | "groundwater" => 2.,
-        "university" | "zoo" | "warehouse" | "highschool" | "pumpStation" | "steelYard" => 5.,
-        "amuse" | "convention" | "hotel" | "waterpark" | "freight" | "upcycle" | "kitchen"
-        | "coldStorage" => 6.,
-        "court" => 2.5,
-        "megahosp" | "resort" | "techpark" | "shipyard" | "desalination" | "waterTreatment" => 10.,
-        "grandStation" | "sportsComplex" | "foodPlant" | "fertplant" | "distributionCenter" => 7.,
-        "grandMall" | "hsrStation" | "reclaimedWater" | "bulkTerminal" => 12.,
-        "unicampus" | "datacenter" | "cultureComplex" | "advancedSewage" => 14.,
-        "megaport" | "grandMedical" | "containerPort" => 18.,
-        "refinery" | "containerLogistics" | "gasDepot" => 9.,
-        "steelMill" => 13.,
-        "adminCampus" => 16.,
-        "researchCampus" => 20.,
-        "intermodalHub" => 11.,
-        "constructedWetland" => 0.5,
-        _ => size as f32 * 0.8,
-    };
     // T487 (74100–09): evening activity is applied after the time profile.
     let profile = match id {
         "foodPlant" | "warehouse" | "freight" | "datacenter" | "fertplant" | "refinery"
@@ -329,20 +422,14 @@ fn load_profile(c: Cell, size: usize, period: usize) -> f32 {
             _ => 1.,
         };
     }
-    if matches!(
-        id,
-        "desalination"
-            | "pumpStation"
-            | "riverIntake"
-            | "groundwater"
-            | "waterTreatment"
-            | "boosterStation"
-            | "advancedSewage"
-            | "sewerLift"
-            | "reclaimedWater"
-    ) {
-        v *= 0.35 + 0.45 * 0.85;
-    }
+    // L90322, L90503: works on the water draw more when they are busy.
+    v *= match id {
+        "pumpStation" | "riverIntake" | "groundwater" | "boosterStation" => 0.35 + 0.25 * 0.85,
+        "desalination" | "waterTreatment" | "advancedSewage" | "sewerLift" | "reclaimedWater" => {
+            0.35 + 0.45 * 0.85
+        }
+        _ => 1.,
+    };
     v
 }
 
@@ -372,6 +459,47 @@ struct Generator {
     root: usize,
     cost: i64,
     output: [i64; 3],
+    /// Sun, wind and ground heat run whether or not anyone needs them.
+    surplus: bool,
+    /// Counts as renewable: also water and biomass.
+    green: bool,
+    gas: bool,
+}
+/// Batteries, a pumped reservoir and the accumulators of a microgrid (T471):
+/// power, energy and the share of the energy that comes back.
+pub(super) fn battery(k: Kind) -> Option<[f64; 3]> {
+    Some(match k.id() {
+        "bess" => [70., 210., 0.90],
+        "pumpedStorage" => [110., 440., 0.78],
+        "microgrid" => [35., 90., 0.86],
+        _ => return None,
+    })
+}
+struct Store {
+    root: usize,
+    power: f64,
+    energy: f64,
+    yields: f64,
+    charge: f64,
+}
+impl Store {
+    /// What it can deliver at once.
+    fn ready(&self) -> f64 {
+        self.power.min(self.charge * self.yields)
+    }
+}
+#[derive(Default)]
+struct Dispatch {
+    cost: i64,
+    curtailed: i64,
+    /// Evening output of the renewable plants.
+    green: i64,
+    /// Output of the gas turbines in hundredths, all day.
+    gas: i64,
+    /// What the batteries can add to the evening.
+    stored: i64,
+    /// Night output, or the output on offer when nobody wants any.
+    night: i64,
 }
 // T471 L90364. Inputs are thousandths, dispatch is a two-decimal
 // reading, and the delivered district lighting is a three-decimal reading.
@@ -401,45 +529,120 @@ fn night_service(service: i64, demand: i64, available: i64) -> i64 {
     let actual = (available.min(demand) + 5) / 10;
     (service as f64 * (actual as f64 / demand_hundredths as f64)).round() as i64
 }
-fn dispatch_cost(units: &mut [Generator], mut draw: [i64; 3]) -> i64 {
+// L90349–71. Day, evening and night in turn. Batteries take the surplus of
+// the day and the night. They cover the evening and the night after every
+// plant but the peakers and the microgrids.
+fn dispatch(units: &mut [Generator], stores: &mut [Store], draw: [i64; 3]) -> Dispatch {
     units.sort_unstable_by_key(|u| (u.order, u.root));
-    let mut cost = [0i64; 3];
-    for g in units {
-        for period in 0..3 {
-            let take = draw[period].min(g.output[period]);
-            draw[period] -= take;
-            cost[period] += take * g.cost;
+    let late = units.partition_point(|u| u.order < 7);
+    let mut out = Dispatch::default();
+    for (period, &want) in draw.iter().enumerate() {
+        let (mut left, mut surplus, mut cost) = (want, 0, 0);
+        let mut run = |g: &Generator, left: &mut i64| {
+            let take = (*left).min(g.output[period]);
+            *left -= take;
+            cost += take * g.cost;
+            if g.gas {
+                out.gas += (take + 5) / 10;
+            }
+            if g.green && period == 1 {
+                out.green += take;
+            }
+            take
+        };
+        for g in &units[..late] {
+            let take = run(g, &mut left);
+            if g.surplus {
+                surplus += g.output[period] - take;
+            }
+        }
+        let ready = stores.iter().map(Store::ready).sum::<f64>();
+        if period == 1 {
+            out.stored = (ready * 1000.).round() as i64;
+        } else {
+            for s in stores.iter_mut() {
+                let room = (s.energy - s.charge) / s.yields;
+                let take = s.power.min(room).min(surplus as f64 / 1000.);
+                if take > 0. {
+                    s.charge += take * s.yields;
+                    surplus -= (take * 1000.).round() as i64;
+                }
+            }
+        }
+        out.curtailed += surplus.max(0);
+        if period > 0 {
+            for s in stores.iter_mut() {
+                let give = s.ready().min(left as f64 / 1000.);
+                if give > 0. {
+                    s.charge = (s.charge - give / s.yields).max(0.);
+                    left = (left - (give * 1000.).round() as i64).max(0);
+                }
+            }
+        }
+        for g in &units[late..] {
+            run(g, &mut left);
+        }
+        // Each district rounds the cost of each period before the sum.
+        out.cost += (cost + 5000) / 10000;
+        if period == 2 {
+            out.night = if want > 0 {
+                want - left
+            } else {
+                units.iter().map(|g| g.output[2]).sum::<i64>() + (ready * 1000.).round() as i64
+            };
         }
     }
-    // Per-pool, per-period cost is rounded before citywide aggregation.
-    cost.into_iter().map(|q| (q + 5000) / 10000).sum()
+    out
+}
+
+/// Treated water that a plant wants for cooling (T472).
+fn cooling_water(k: Kind) -> f32 {
+    if k == Power {
+        return 5.;
+    }
+    match k.id() {
+        "nuclear" => 20.,
+        "ccgt" => 10.,
+        "smr" => 8.,
+        _ => 0.,
+    }
+}
+
+/// The sky above the plants. Snow and drought come on top of the rain and
+/// do not hide the sun.
+#[derive(Clone, Copy, Default)]
+struct Sky {
+    season: usize,
+    /// 0 clear, 1 rain, 2 storm.
+    code: u8,
+    drought: bool,
 }
 
 // T471 evening availability (90323–39), before incident derating.
-fn generation(k: Kind, season: usize, weather: u8, organic: u32, cooling: f32, waste: bool) -> f32 {
+fn generation(k: Kind, sky: Sky, organic: u32, cooling: f32, waste: bool, gas: f32) -> f32 {
     if k == Power {
         return 0.9 * cooling;
     }
     match k.id() {
-        "solar" | "solarFarm" => 0.10 * [1., 1.08, 1., 0.78][season],
+        "solar" | "solarFarm" => 0.10 * [1., 1.08, 1., 0.78][sky.season],
         "wind" => {
-            (match weather {
+            (match sky.code {
                 2 => 1.05,
                 1 => 0.88,
                 _ => 0.72,
-            }) * [1., 0.82, 1., 1.12][season]
+            }) * [1., 0.82, 1., 1.12][sky.season]
         }
         "offshoreWind" => {
-            (match weather {
+            (match sky.code {
                 2 => 1.08,
                 1 => 0.98,
                 _ => 0.82,
-            }) * [1., 1., 1., 1.10][season]
+            }) * [1., 1., 1., 1.10][sky.season]
         }
         "nuclear" | "smr" => 0.95 * cooling,
         "geo" => 0.96,
         "hydro" => {
-            if weather == 4 {
+            if sky.drought {
                 0.52
             } else {
                 0.88
@@ -452,7 +655,8 @@ fn generation(k: Kind, season: usize, weather: u8, organic: u32, cooling: f32, w
                 0.65
             }
         }
-        "ccgt" => 0.94 * cooling,
+        "ccgt" => 0.94 * cooling * gas.clamp(0.25, 1.),
+        "peaker" => gas.clamp(0.25, 1.),
         "biomass" => (0.45 + organic as f32 * 0.06).min(0.95),
         "microgrid" => 0.75,
         _ => 1.,
@@ -489,9 +693,16 @@ impl Town {
         let mut water = Grid::default();
         let mut sewer = Grid::default();
         let mut s = Supply {
+            feeders: Feeders {
+                backup: 1.,
+                ..Feeders::default()
+            },
+            mains: Mains::default(),
+            sewers: Mains::default(),
             served: vec![false; self.cells.len()],
             powered: HashSet::new(),
             sewer: HashSet::new(),
+            untreated: 0,
             power: 0,
             operating_cents: 0,
             night_coverage: 1.,
@@ -542,25 +753,20 @@ impl Town {
         let mut generators = Vec::new();
         let mut organic = 0;
         let mut cooling_need = 0.;
-        let mut expected_water = 0.;
         let mut nameplate = HashMap::<usize, i64>::new();
         let mut control = HashSet::new();
         let mut raw = HashMap::<usize, i32>::new();
         let mut treatment = HashMap::<usize, i32>::new();
         let mut backup_power = HashMap::<usize, i32>::new();
         let mut backup_water = HashMap::<usize, i32>::new();
+        let mut remote = Vec::new();
         for i in self.occupied() {
             let k = self.cells[i].kind;
             if self.availability(i) <= 0. {
                 continue;
             }
-            if !classic {
-                if matches!(k.id(), "farm" | "bigFarm" | "greenhouse" | "compost") {
-                    organic += 1;
-                }
-                if k.zone().is_some() && self.cells[i].level > 0 {
-                    expected_water += 1.;
-                }
+            if !classic && matches!(k.id(), "farm" | "bigFarm" | "greenhouse" | "compost") {
+                organic += 1;
             }
             let grid = match k.id() {
                 "hvSubstation" | "substation" | "distSubstation" | "switchingStation"
@@ -611,28 +817,37 @@ impl Town {
                 _ => continue,
             };
             sources.insert(i);
+            let station = k == Power
+                || k.entry()
+                    .is_some_and(|e| e.class == Class::Power || e.id == "wasteIncinerator");
+            // T444: sun and wind follow a live grid. They never start one.
+            let follows =
+                !classic && matches!(k.id(), "solar" | "solarFarm" | "wind" | "offshoreWind");
             let near = footprint(i, n, k.size())
                 .flat_map(|a| adjacent(a, n))
                 .chain(footprint(i, n, k.size()))
-                .find(|a| grid.lines.contains(a));
+                .find(|a| grid.lines.contains(a) && !follows);
+            if !station {
+                let works = if matches!(k.id(), "sewage" | "advancedSewage") {
+                    &mut s.sewers
+                } else {
+                    &mut s.mains
+                };
+                works.sources += 1;
+                if near.is_none() {
+                    works.offline.push(i);
+                }
+            } else if near.is_none() {
+                remote.push((i, amount));
+            } else {
+                s.feeders.online += 1;
+            }
             if let Some(line) = near {
                 let delivered = |v: i32| (v as f32 * self.availability(i)).round() as i32;
-                let generator = k == Power
-                    || k.entry()
-                        .is_some_and(|e| e.class == Class::Power || e.id == "wasteIncinerator");
-                let group = grid.connect(n, line, if generator { 0 } else { delivered(amount) });
-                if generator {
+                let group = grid.connect(n, line, if station { 0 } else { delivered(amount) });
+                if station {
                     generators.push((i, group, amount));
-                    cooling_need += if k == Power {
-                        5.
-                    } else {
-                        match k.id() {
-                            "nuclear" => 20.,
-                            "ccgt" => 10.,
-                            "smr" => 8.,
-                            _ => 0.,
-                        }
-                    };
+                    cooling_need += cooling_water(k);
                     s.powered.insert(i);
                 }
                 if let Some(e) = k.entry() {
@@ -649,28 +864,69 @@ impl Town {
                 s.served[i] = true;
             }
         }
+        electric.propagate(n);
+        // T471 (L90229, L90384): off the street a plant or a battery still
+        // joins the nearest live line within two cells. It cannot start a
+        // dark one.
+        let joins = |i: usize| {
+            around(i, n, 1, 2)
+                .filter_map(|j| electric.candidate(i, n, 1, j, 0))
+                .min()
+                .map(|(_, g)| g)
+        };
+        for (i, amount) in remote {
+            let Some(g) = joins(i).filter(|_| !classic) else {
+                s.feeders.offline.push(i);
+                continue;
+            };
+            let k = self.cells[i].kind;
+            s.feeders.online += 1;
+            s.served[i] = true;
+            s.powered.insert(i);
+            cooling_need += cooling_water(k);
+            generators.push((i, g, amount));
+        }
         for (group, amount) in raw {
             water.available[group] +=
                 i64::from(amount.min(treatment.get(&group).copied().unwrap_or_default()));
         }
+        let mut stores: Vec<Vec<Store>> =
+            (0..electric.available.len()).map(|_| Vec::new()).collect();
         for i in self.occupied() {
             let k = self.cells[i].kind;
             let Some(e) = k.entry() else { continue };
+            if !classic && let Some([power, energy, yields]) = battery(k) {
+                let charge = self.batteries.get(&i).copied().unwrap_or(energy * 0.5);
+                let charge = charge.clamp(0., energy);
+                let works = f64::from(self.availability(i));
+                match joins(i).filter(|_| works > 0.02) {
+                    Some(g) => stores[g].push(Store {
+                        root: i,
+                        power: power * works,
+                        energy,
+                        yields,
+                        charge,
+                    }),
+                    None => _ = s.feeders.charge.insert(i, charge),
+                }
+            }
             if e.id == "gridControl"
                 && self.availability(i) > 0.2
                 && let Some(&g) = around(i, n, k.size(), 2).find_map(|j| electric.group.get(&j))
             {
                 control.insert(g);
             }
-            let (network, backup) = match e.id {
-                "bess" | "pumpedStorage" => (&electric, &mut backup_power),
-                "serviceReservoir" => (&water, &mut backup_water),
+            let beside = |network: &Grid| {
+                footprint(i, n, k.size())
+                    .flat_map(|a| adjacent(a, n))
+                    .find_map(|j| network.group.get(&j).copied())
+            };
+            let (group, backup) = match e.id {
+                "bess" | "pumpedStorage" if classic => (beside(&electric), &mut backup_power),
+                "serviceReservoir" => (beside(&water), &mut backup_water),
                 _ => continue,
             };
-            if let Some(&g) = footprint(i, n, k.size())
-                .flat_map(|a| adjacent(a, n))
-                .find_map(|j| network.group.get(&j))
-            {
+            if let Some(g) = group {
                 *backup.entry(g).or_default() +=
                     (e.value as f32 * self.availability(i)).round() as i32;
             }
@@ -682,30 +938,60 @@ impl Town {
                 );
             }
         }
-        electric.propagate(n);
         water.propagate(n);
         sewer.propagate(n);
-        // T472 (90501): cooling water uses a share of spare treated water.
-        // Estimate the spare from the native water graph before evening loads.
-        let spare = (water.available.iter().sum::<i64>() as f32 - expected_water).max(0.);
+        // T472 (L90497, L90501): cooling takes a share of the treated water
+        // that the customers on each main leave in the evening.
+        let mut left: Vec<f64> = water.available.iter().map(|&v| v as f64).collect();
+        if cooling_need > 0. && !classic {
+            for i in self.occupied() {
+                let Some(need) = mayor::evening_draw(self, i) else {
+                    continue;
+                };
+                let k = self.cells[i].kind;
+                let size = self.towers.get(&i).copied().unwrap_or_else(|| k.size());
+                let main = footprint(i, n, size)
+                    .chain(footprint(i, n, size).flat_map(|a| adjacent(a, n)))
+                    .find_map(|j| water.group.get(&j));
+                if let Some(&g) = main {
+                    left[g] -= need;
+                }
+            }
+        }
+        let spare = left.iter().map(|v| v.max(0.)).sum::<f64>();
+        let spare = ((spare * 100.).round() / 100.) as f32;
         let cooling = if cooling_need > 0. {
-            0.78 + 0.22 * (spare * 0.2 / cooling_need).min(1.)
+            let part = 0.78 + 0.22 * (spare * 0.2 / cooling_need).min(1.);
+            (part * 1000.).round() / 1000.
         } else {
             1.
         };
         let mut supply: Vec<Vec<Generator>> =
             (0..electric.available.len()).map(|_| Vec::new()).collect();
+        s.feeders.rated = vec![0; electric.available.len()];
+        let sky = Sky {
+            season: self.season(),
+            code: self.weather_code(),
+            drought: self.weather == 4,
+        };
         for (i, g, v) in generators {
+            // T450 (L90066): only a plant on the line counts for its district.
+            let on_line = footprint(i, n, self.cells[i].kind.size())
+                .flat_map(|a| adjacent(a, n))
+                .any(|j| electric.live.contains(&j));
+            if on_line {
+                s.feeders.rated[g] += v;
+            }
             let factor = if classic {
                 1.
             } else {
                 generation(
                     self.cells[i].kind,
-                    self.season(),
-                    self.weather,
+                    sky,
                     organic,
                     cooling,
                     self.waste > 0,
+                    self.market.gas_supply() as f32,
                 )
             };
             let full = v as f32 * 1000. * self.availability(i);
@@ -718,7 +1004,7 @@ impl Town {
                 let scale = |f: f32| (full * f).round() as i64;
                 let output = match kind.id() {
                     "solar" | "solarFarm" => {
-                        let wx = match self.weather {
+                        let wx = match sky.code {
                             0 => 1.,
                             1 => 0.58,
                             _ => 0.28,
@@ -730,33 +1016,43 @@ impl Town {
                     "microgrid" => [scale(0.20), peak, peak],
                     _ => [peak; 3],
                 };
+                let surplus = matches!(
+                    kind.id(),
+                    "solar" | "solarFarm" | "wind" | "offshoreWind" | "geo"
+                );
+                s.feeders.largest = s.feeders.largest.max(peak as f64 / 1000.);
                 supply[g].push(Generator {
                     root: i,
                     order,
                     cost,
                     output,
+                    surplus,
+                    green: surplus || matches!(kind.id(), "hydro" | "biomass"),
+                    gas: matches!(kind.id(), "ccgt" | "peaker"),
                 });
             }
         }
         for (g, backup) in backup_power {
             let cap = &mut electric.available[g];
-            let before = *cap;
             *cap = (*cap + i64::from(backup) * 1000).min(nameplate[&g].max(*cap));
-            if !classic && *cap > before {
-                supply[g].push(Generator {
-                    root: 0,
-                    order: 6,
-                    cost: 0,
-                    output: [0, *cap - before, *cap - before],
-                });
+        }
+        for (g, list) in stores.iter_mut().enumerate() {
+            // A control centre gets more out of every battery.
+            for s in list.iter_mut().filter(|_| control.contains(&g)) {
+                s.power *= 1.15;
+                s.yields = (s.yields + 0.03).min(0.97);
             }
         }
-        let capacity = electric.available.iter().sum::<i64>();
+        let mut capacity = electric.available.iter().sum::<i64>();
         s.water = water.available.iter().sum::<i64>() as i32;
+        s.mains.capacity = f64::from(s.water);
+        s.sewers.capacity = sewer.available.iter().sum::<i64>() as f64;
         // Reserve in thousandths, rounding the district total only once.
         // A one-unit household must not lose its 10% conservation saving.
         let (mut used_power, mut used_water) = (0i64, 0i64);
-        let power_factor = self.policy.power * if self.hazard_days[8] > 0 { 1.2 } else { 1.0 };
+        // T137: in the web version a blizzard slows the traffic only.
+        let cold = classic && self.hazard_days[8] > 0;
+        let power_factor = self.policy.power * if cold { 1.2 } else { 1.0 };
         let water_factor = self.policy.water;
         for cap in &mut water.available {
             *cap *= 1000;
@@ -772,6 +1068,7 @@ impl Town {
             reserve: bool,
         }
         let mut demand = vec![0i64; electric.available.len()];
+        let mut vital = vec![0i64; electric.available.len()];
         // L90393 and L90364 add individually rounded loads in root order
         // before publishing two decimals. A half-cent can fall on either
         // side of the threshold. Keep the binary sum for those ties.
@@ -893,6 +1190,7 @@ impl Town {
                             p = (p * 97 + 50) / 100;
                         }
                         demand[g] += i64::from(p);
+                        vital[g] += if tier == 0 { i64::from(p) } else { 0 };
                         peak[g] += f64::from(p) / 1000.;
                         for (slot, period) in [0, 2].into_iter().enumerate() {
                             let mut q = self
@@ -913,6 +1211,12 @@ impl Town {
                             k.id(),
                             "britishTerrace" | "foxFinchPub" | "edwardianLibrary"
                         );
+                    } else {
+                        // L90410: a building without any grid lacks its power
+                        // by day as well.
+                        let by_day = load_profile(c, size, 0);
+                        let q = self.policy_demand(k, by_day, 0, power_factor, water_factor);
+                        s.feeders.unserved_by_day += f64::from(q.0) / 1000.;
                     }
                 }
                 used_power += i64::from(p);
@@ -929,6 +1233,7 @@ impl Town {
         let mut operating = 0i64;
         let mut served_lights = 0i64;
         let mut lighting = vec![0; lit.len()];
+        let mut street = vec![0; lit.len()];
         // T487 L74091–97, L90389–91. Count the whole planned network, then
         // allocate its connected share in proportion to each district's roads.
         let light = (road_weight * 14. + 45. * nodes + civic).round();
@@ -946,21 +1251,49 @@ impl Town {
                         late = (late * 97 + 50) / 100;
                     }
                     offpeak[g][1] += late;
-                    // L90406–08: peak priority does not apply at night. Use
-                    // actual pool dispatch and the original service quantity.
-                    let available = supply[g].iter().map(|unit| unit.output[2]).sum::<i64>();
-                    served_lights += night_service(service, offpeak[g][1], available);
                     lighting[g] = amount;
                     demand[g] += amount;
                     peak[g] += amount as f64 / 1000.;
                     used_power += amount;
+                    street[g] = service;
                 }
                 // T471 L90364, L90399, L90403–04. Legacy pools distribute
                 // the two-decimal dispatch, not nameplate or available supply.
                 // Preserve the full physical amount for GPT-004 districts.
                 // L90410: the dispatch is billed before load shedding.
-                operating +=
-                    dispatch_cost(&mut supply[g], [offpeak[g][0], demand[g], offpeak[g][1]]);
+                let draw = [offpeak[g][0], demand[g], offpeak[g][1]];
+                let run = dispatch(&mut supply[g], &mut stores[g], draw);
+                operating += run.cost;
+                *cap += run.stored;
+                capacity += run.stored;
+                // L90406–08: peak priority does not apply at night. Use
+                // actual pool dispatch and the original service quantity.
+                served_lights += night_service(street[g], offpeak[g][1], run.night);
+                let by_day = supply[g].iter().map(|unit| unit.output[0]).sum::<i64>();
+                // L90364: every grid publishes its figures with two decimals.
+                let cents = |units: f64| published_dispatch(units) as f64 / 1000.;
+                let (load, most) = (peak[g], *cap as f64 / 1000.);
+                let (short, spare) = (cents((load - most).max(0.)), cents((most - load).max(0.)));
+                let f = &mut s.feeders;
+                f.curtailed += run.curtailed as f64 / 1000.;
+                f.renewable += run.green as f64 / 1000.;
+                f.gas += run.gas as f64 / 100.;
+                f.unserved_by_day += cents((offpeak[g][0] - by_day).max(0) as f64 / 1000.);
+                f.demand += cents(load);
+                f.unserved += short;
+                f.reserve += spare;
+                f.short.push(short);
+                f.spare.push(spare);
+                f.available += cents(most);
+                if vital[g] > 0 {
+                    let plants = supply[g].iter().map(|unit| unit.output[1]);
+                    let cells = stores[g].iter().map(|s| s.power.min(s.charge) * 1000.);
+                    let most = plants.chain(cells.map(|v| v as i64)).max();
+                    let rest = (*cap - most.unwrap_or(0)).max(0);
+                    f.backup = f.backup.min(rest as f64 / vital[g] as f64);
+                }
+                f.charge
+                    .extend(stores[g].iter().map(|s| (s.root, s.charge)));
                 let dispatched = (*cap).min(demand[g]);
                 *cap = if physical[g] {
                     dispatched
@@ -977,6 +1310,15 @@ impl Town {
         if !classic && night_light > 0. {
             s.night_coverage = (served_lights as f64 / night_light).clamp(0., 1.);
         }
+        if !classic {
+            let f = &mut s.feeders;
+            let carried = (f.demand - f.unserved).max(0.001);
+            f.renewable = (f.renewable / carried).min(1.);
+            let apart = (used_power - demand.iter().sum::<i64>()).max(0) as f64 / 1000.;
+            f.demand += apart;
+            f.unserved += apart;
+        }
+        let dispatched = electric.available.clone();
         // T490 measures unserved evening demand before priority shedding.
         if !classic && used_power > 0 {
             let delivered = electric.available.iter().sum::<i64>();
@@ -988,6 +1330,7 @@ impl Town {
         for (tier, items) in loads.into_iter().enumerate() {
             if tier == 2 && !classic {
                 for (cap, &amount) in electric.available.iter_mut().zip(&lighting) {
+                    s.feeders.no_capacity += (amount - *cap).max(0) as f64 / 1000.;
                     *cap = (*cap - amount).max(0);
                 }
             }
@@ -1016,17 +1359,37 @@ impl Town {
                     s.served[i] = nearby().any(street);
                     continue;
                 }
+                let pole = |j: &usize| {
+                    street(*j) || (!classic && k.zone().is_none() && electric.live.contains(j))
+                };
+                let b = nearby().find_map(|j| water.capacity(j, w));
+                // T449, T451: only homes, shops and works count as customers,
+                // and also while they are dark.
+                let customer = reserve
+                    && (k.zone().is_some() || k.entry().is_some_and(|e| e.class == Class::Housing));
+                if customer && b.is_some() {
+                    s.mains.used += 1.;
+                }
                 let Some(a) = nearby()
-                    .filter(|&j| {
-                        street(j) || (!classic && k.zone().is_none() && electric.live.contains(&j))
-                    })
+                    .filter(pole)
                     .filter_map(|j| electric.candidate(i, n, size, j, if reserve { p } else { 0 }))
                     .min()
                     .map(|(_, g)| g)
                 else {
+                    if reserve && !classic {
+                        let missing = f64::from(p) / 1000.;
+                        if nearby()
+                            .filter(pole)
+                            .any(|j| electric.capacity(j, 0).is_some())
+                        {
+                            s.feeders.no_capacity += missing;
+                        } else {
+                            s.feeders.no_grid += missing;
+                        }
+                        s.mains.missed += f64::from(w) / 1000.;
+                    }
                     continue;
                 };
-                let b = nearby().find_map(|j| water.capacity(j, w));
                 if classic && b.is_none() {
                     continue;
                 }
@@ -1037,6 +1400,9 @@ impl Town {
                 if !needs || sources.contains(&i) {
                     s.served[i] = true;
                     continue;
+                }
+                if b.is_none() && reserve {
+                    s.mains.missed += f64::from(w) / 1000.;
                 }
                 if let Some(b) = b {
                     if reserve {
@@ -1049,13 +1415,23 @@ impl Town {
                         s.sewer.insert(i);
                         if reserve {
                             sewer.available[d] -= 1;
+                            s.sewers.used += f64::from(u8::from(customer));
                         }
+                    } else if reserve && w > 0 {
+                        s.untreated += 1;
                     }
                 }
             }
         }
         s.power = ((capacity - used_power) as f64 / 1000.).round() as i32;
         s.water -= ((used_water + 999) / 1000) as i32;
+        s.feeders.used = dispatched
+            .iter()
+            .zip(&electric.available)
+            .map(|(&all, &left)| (all - left) as f64 / 1000.)
+            .collect();
+        s.feeders.group = electric.group;
+        s.feeders.live = electric.live;
         s
     }
 }
@@ -1137,23 +1513,64 @@ mod policy_cases {
 
     #[test]
     fn dispatch_respects_merit_order_and_cannot_charge_unserved_load() {
+        let plant = |root, order, cost, output, surplus| Generator {
+            root,
+            order,
+            cost,
+            output,
+            surplus,
+            green: surplus,
+            gas: order == 7,
+        };
         let mut units = [
-            Generator {
-                root: 0,
-                order: 4,
-                cost: 100,
-                output: [2000; 3],
-            },
-            Generator {
-                root: 1,
-                order: 0,
-                cost: 10,
-                output: [2000, 1000, 0],
-            },
+            plant(0, 4, 100, [2000; 3], false),
+            plant(1, 0, 10, [2000, 1000, 0], true),
         ];
         // Day all solar, evening 1 solar + 1 thermal, night capped at 2.
-        assert_eq!(dispatch_cost(&mut units, [2000, 2000, 8000]), 2 + 11 + 20);
-        assert_eq!(dispatch_cost(&mut [], [2500; 3]), 0);
+        let run = dispatch(&mut units, &mut [], [2000, 2000, 8000]);
+        assert_eq!((run.cost, run.curtailed), (2 + 11 + 20, 0));
+        assert_eq!((run.green, run.gas, run.night), (1000, 0, 2000));
+        let run = dispatch(&mut units, &mut [], [500, 2000, 0]);
+        assert_eq!((run.curtailed, run.night), (1500, 2000));
+        let run = dispatch(&mut [], &mut [], [2500; 3]);
+        assert_eq!((run.cost, run.curtailed, run.night), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_battery_keeps_the_sun_for_the_evening_before_the_peaker_starts() {
+        let plant = |root, order, cost, output, surplus| Generator {
+            root,
+            order,
+            cost,
+            output,
+            surplus,
+            green: surplus,
+            gas: order == 7,
+        };
+        let mut units = [
+            plant(0, 0, 10, [50_000, 5_000, 0], true),
+            plant(1, 7, 160, [7_000, 20_000, 20_000], false),
+        ];
+        let store = |charge| Store {
+            root: 2,
+            power: 30.,
+            energy: 210.,
+            yields: 0.9,
+            charge,
+        };
+        // The day leaves 40 units. The battery takes 30 and keeps 27.
+        let mut empty = [store(0.)];
+        let run = dispatch(&mut units, &mut empty, [10_000, 35_000, 10_000]);
+        assert_eq!(run.stored, 24_300);
+        assert_eq!(run.curtailed, 10_000);
+        // Evening: 5 sun, 24.3 stored, 5.7 gas. Night: 10 gas.
+        assert!(empty[0].charge < 1e-9);
+        assert_eq!((run.green, run.gas, run.night), (5_000, 1_570, 10_000));
+        // A full battery serves the whole evening and half of the night.
+        let mut full = [store(210.)];
+        let run = dispatch(&mut units, &mut full, [50_000, 35_000, 10_000]);
+        assert_eq!((run.stored, run.gas, run.night), (30_000, 0, 10_000));
+        assert!((full[0].charge - (210. - 40. / 0.9)).abs() < 1e-9);
     }
     // Two homes share one radial feeder, with the utility sources at the far end.
     // A riot isolates the first home from traffic but not from either utility.
@@ -1185,6 +1602,63 @@ mod policy_cases {
             t.market.plots.insert(i, (3, 1));
         }
         (t, home, neighbor)
+    }
+
+    #[test]
+    fn a_house_without_a_grid_lacks_its_power_by_day_as_well() {
+        let (mut t, _, _) = occupied_block();
+        let short = |t: &Town| {
+            let f = t.supply().feeders;
+            (f.unserved, f.unserved_by_day)
+        };
+        let before = short(&t);
+        let far = 25 * t.n + 25;
+        t.place(far, Home).unwrap();
+        t.cells[far].level = 1;
+        let after = short(&t);
+        assert!(after.0 > before.0 + 0.5 && after.1 > before.1 + 0.3);
+        // L90364: a grid publishes its figures with two decimals.
+        let f = t.supply().feeders;
+        for v in f.short.iter().chain(&f.spare) {
+            assert!((v * 100. - (v * 100.).round()).abs() < 1e-9, "{v}");
+        }
+    }
+
+    #[test]
+    fn plants_follow_the_sky_and_not_the_snow_or_the_heat() {
+        let project = |id: &str| Project(catalog::find(id).unwrap());
+        let (mut t, _, _) = occupied_block();
+        t.place(11 * t.n + 15, project("solar")).unwrap();
+        let mut day = |weather: u8, hazard: Option<usize>| {
+            t.weather = weather;
+            t.hazard_days = Default::default();
+            if let Some(h) = hazard {
+                t.hazard_days[h] = 5;
+            }
+            let f = t.supply().feeders;
+            (f.demand, f.renewable + f.curtailed)
+        };
+        let clear = day(0, None);
+        assert!(clear.1 > day(3, None).1);
+        // Snow and drought lie over a clear sky here.
+        assert_eq!([day(2, Some(8)), day(4, Some(7))], [clear; 2]);
+        let wind = |code, season| {
+            let sky = Sky {
+                season,
+                code,
+                drought: false,
+            };
+            generation(project("wind"), sky, 0, 1., false, 1.)
+        };
+        assert_eq!([wind(0, 0), wind(1, 0), wind(2, 0)], [0.72, 0.88, 1.05]);
+        let river = |drought| {
+            let sky = Sky {
+                drought,
+                ..Sky::default()
+            };
+            generation(project("hydro"), sky, 0, 1., false, 1.)
+        };
+        assert_eq!([river(false), river(true)], [0.88, 0.52]);
     }
 
     #[test]
@@ -1259,7 +1733,13 @@ mod policy_cases {
             [1648, 3193, 5356]
         );
         let solar = Project(catalog::find("solar").unwrap());
-        let source = |k, season, cooling| generation(k, season, 0, 0, cooling, false);
+        let source = |k, season, cooling| {
+            let sky = Sky {
+                season,
+                ..Sky::default()
+            };
+            generation(k, sky, 0, cooling, false, 1.)
+        };
         assert!(source(solar, 3, 1.) < source(solar, 0, 1.));
         assert_eq!(75. * source(Power, 0, 1.), 67.5);
         assert!(source(Power, 0, 0.78) < source(Power, 0, 1.));
@@ -1281,18 +1761,24 @@ mod policy_cases {
         }
         t.place(7 * n + 1, Power).unwrap();
         t.place(9 * n + 1, Tower).unwrap();
-        // Earlier rows of industrial lots must yield to later homes.
+        // Earlier rows of industrial lots must yield to later homes. The
+        // lots drink all the water, so the plant runs short of cooling (T472)
+        // and carries sixteen of these homes.
         for x in 2..=21 {
             for (row, k) in [(7, Factory), (9, Home)] {
-                let i = row * n + x;
-                t.place(i, k).unwrap();
-                t.cells[i].level = 3;
+                if k == Factory || x <= 17 {
+                    let i = row * n + x;
+                    t.place(i, k).unwrap();
+                    t.cells[i].level = 3;
+                }
             }
         }
         let s = t.supply();
-        assert!((2..=21).all(|x| s.powered.contains(&(9 * n + x))));
+        assert!((2..=17).all(|x| s.powered.contains(&(9 * n + x))));
         assert!((2..=21).all(|x| !s.powered.contains(&(7 * n + x))));
-        t.place(9 * n + 21, Clear).unwrap();
+        for x in [16, 17] {
+            t.place(9 * n + x, Clear).unwrap();
+        }
         let reduced = t.supply();
         assert!(reduced.powered.contains(&(7 * n + 2)));
         assert!(!reduced.powered.contains(&(7 * n + 3)));

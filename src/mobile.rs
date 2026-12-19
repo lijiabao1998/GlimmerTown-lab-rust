@@ -26,7 +26,9 @@ pub(super) fn place(g: &Game, buttons: &mut [Button]) {
         Page::Campaign => (1, 85, 90),
         Page::Challenge => (1, 160, 130),
         Page::Settings => (1, 98, 75),
+        Page::Mayor if office::open(g) => (2, 410, 70),
         Page::Mayor => (2, 302, 92),
+        Page::Budget if office::open(g) => (2, 340, 70),
         Page::Budget => (2, 334, 93),
         Page::Achievements | Page::History => (2, 717, 70),
         Page::Layers => (3, 114, 97),
@@ -129,6 +131,10 @@ pub(super) fn notes(p: &mut Canvas, f: &mut Type, g: &Game) {
             .take(11)
             .map(|(n, b)| format!("{}  {n}", if b { "達成" } else { "未達成" }))
             .collect(),
+        Page::Mayor if office::open(g) => {
+            office::draw_phone(p, f, g);
+            return;
+        }
         Page::Mayor => vec![
             format!("自治 {}    每 {} 日一次", on(g.mayor), g.pace),
             format!("預備金 ${}", g.reserve),
@@ -137,12 +143,18 @@ pub(super) fn notes(p: &mut Canvas, f: &mut Type, g: &Game) {
                 s.demand[0], s.demand[1], s.demand[2]
             ),
         ],
-        Page::Budget => vec![
-            format!("金庫 ${}   日收支 {:+}", t.cash, s.income),
-            format!("稅率倍率 {}%    債務 ${}", t.tax, t.debt),
-            format!("交通收支 {:+}", g.state.life.revenue()),
-            "一般貸款分 20 天償還。".into(),
-        ],
+        Page::Budget => {
+            if office::open(g) {
+                // Four services fit the width, but not the length of a note.
+                f.draw(p, 18, 298, 16, PAPER, &office::budget_line(g));
+            }
+            vec![
+                format!("金庫 ${}   日收支 {:+}", t.cash, s.income),
+                format!("稅率倍率 {}%    債務 ${}", t.tax, t.debt),
+                format!("交通收支 {:+}", g.state.life.revenue()),
+                "一般貸款分 20 天償還。".into(),
+            ]
+        }
         Page::Inspect => {
             let Some(i) = g.selected else {
                 return;
@@ -540,6 +552,13 @@ mod tests {
         let mut g = Game::default();
         g.narrow = true;
         g.apply(Start(Mode::Editor));
+        hit_boxes(g);
+        // A mapped town whose mayor waits for an answer.
+        let mut g = office::asking();
+        g.narrow = true;
+        hit_boxes(g);
+    }
+    fn hit_boxes(mut g: Game) {
         g.slot_ready = [true; 3];
         g.legacy = true;
         for page in [

@@ -317,6 +317,13 @@ pub(super) fn restore(src: &Lab, s: &mut State) -> Result<(), String> {
             }
         }
     }
+    // L105875 and L106129. Funding between half and one and a half.
+    if let Some(sb) = &src.sb {
+        data["budget"] = json!(super::SERVICES.map(|id| {
+            let level = sb.0.get(id).copied().unwrap_or(1.).clamp(0.5, 1.5);
+            ((level - 1.) * 10.).round() as i8
+        }));
+    }
     data["plans"] = json!(plans);
     data["last_changes"] = json!(changed);
     s.council = serde_json::from_value(data).map_err(|_| "Lab 市政欄位無法還原")?;

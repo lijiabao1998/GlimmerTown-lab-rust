@@ -22,6 +22,8 @@ pub(super) struct Report {
     fare_trips: f64,
     space: f32,
     cars: f32,
+    /// Walks, drives and lost trips before the T502 bicycles.
+    plain: [f64; 3],
     // L103311 is the provisional price used by same-day T491 dispatch.
     parking_cost: Vec<f32>,
     // L106488–492 replaces that price after the T502 mode split.
@@ -54,8 +56,9 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
     // A blackout can leave a populated census with no powered firms.
     // L103263: each existing commercial zone still supplies max(8, 2.15*jobs)
     // shopping places. Empty test/legacy stats instead use tile estimates.
-    let census =
-        !s.market.active_positions.is_empty() || (s.jobs == 0 && !s.market.residents.is_empty());
+    let census = !s.market.active_positions.is_empty()
+        || !s.market.public_posts.is_empty()
+        || (s.jobs == 0 && !s.market.residents.is_empty());
     // L92909 takes the mobility census before L93392 fire damage. Read
     // those heads and jobs even when their tile was lost before presentation.
     let add = |blocks: &mut BTreeMap<usize, Block>, i: usize, people: f32, jobs: f32| {
@@ -71,7 +74,12 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
     for (&i, &people) in &s.market.residents {
         add(&mut blocks, i, people as f32, 0.);
     }
-    for (&i, &jobs) in &s.market.active_positions {
+    for (&i, &jobs) in s
+        .market
+        .active_positions
+        .iter()
+        .chain(&s.market.public_posts)
+    {
         add(&mut blocks, i, 0., jobs as f32);
     }
     for i in t.occupied().chain(t.layered_sites().filter(|&j| {
@@ -146,6 +154,20 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
             }
         } else if tile.kind == Kind::Park {
             jobs[4] = 45.;
+        } else if n != 20
+            && let Some([pupils, visitors, guests]) = entry.and_then(|e| capacity(e.id))
+        {
+            // Seats and beds need staff: last night's, or all of them where
+            // none were counted yet. A sight needs only its upkeep.
+            let open = f64::from(t.availability(i));
+            let staff = s.market.civic_places.get(&i).copied().unwrap_or_else(|| {
+                let light = if s.powered.contains(&i) { 1. } else { 0.3 };
+                let places = entry.map_or(1., |e| t.service_places(e.id));
+                open * light * t.street_share(i) * places
+            }) as f32;
+            jobs[2] = pupils * staff;
+            jobs[3] = visitors * staff;
+            jobs[4] = guests * open as f32;
         } else if crate::life::active_site(t, s, i) {
             match class(tile.kind) {
                 Some(Class::Office | Class::Commerce) => {
@@ -234,6 +256,47 @@ fn parcels(t: &Town, s: &Stats, g: &Graph) -> Vec<Block> {
         block.parking += (block.roads as f32 * 0.55).min(24.);
     }
     parts
+}
+
+// L103234–37 (T491). Daily places for lessons, appointments and outings.
+fn capacity(id: &str) -> Option<[f32; 3]> {
+    let (pupils, visitors, guests) = match id {
+        "kindergarten" => (50., 0., 0.),
+        "library" => (60., 70., 0.),
+        "school" => (90., 0., 0.),
+        "grandlib" | "edwardianLibrary" => (160., 0., 0.),
+        "highschool" => (180., 0., 0.),
+        "university" => (260., 0., 0.),
+        "unicampus" => (520., 0., 0.),
+        "policeBox" => (0., 50., 0.),
+        "post" | "seniorCenter" | "vetclinic" => (0., 70., 0.),
+        "police" | "clinic" | "prison" => (0., 80., 0.),
+        "ambulance" | "court" => (0., 100., 0.),
+        "civichall" | "fireHQ" => (0., 120., 0.),
+        "hospital" => (0., 220., 0.),
+        "civiccenter" => (0., 260., 0.),
+        "megahosp" => (0., 360., 0.),
+        "fire" | "fireStation2" => (0., 0., 0.),
+        "pavilion" => (0., 0., 55.),
+        "windmill" => (0., 0., 60.),
+        "clockTower" | "harborlm" | "dogpark" => (0., 0., 70.),
+        "fishpier" => (0., 0., 75.),
+        "lighthouse" | "monument" | "skatepark" | "chapel" => (0., 0., 80.),
+        "landmark" | "observatory" | "skytower" | "archway" | "ancienttree" | "icerink"
+        | "pool" => (0., 0., 90.),
+        "cinema" | "faithCenter" | "fountain" | "carousel" | "skyrest" => (0., 0., 100.),
+        "museum" => (0., 0., 120.),
+        "theater" | "marina" => (0., 0., 140.),
+        "botanical" => (0., 0., 150.),
+        "stad" | "grandPark" => (0., 0., 160.),
+        "aquarium" | "ferriswheel" | "waterpark" => (0., 0., 180.),
+        "zoo" | "sportsComplex" | "centralpark" | "adminCampus" | "researchCampus" => {
+            (0., 0., 220.)
+        }
+        "amuse" | "grandMedical" | "cultureComplex" => (0., 0., 260.),
+        _ => return None,
+    };
+    Some([pupils, visitors, guests])
 }
 
 // T468 scans Manhattan rings, breaking ties in row-major order. Use this
@@ -489,6 +552,9 @@ impl Report {
                 0.
             };
             let mut unserved = (take - walk - ride - car).max(0.);
+            for (sum, v) in report.plain.iter_mut().zip([walk, car, unserved]) {
+                *sum += f64::from(v);
+            }
             // L103341 publishes a one-decimal OD ledger. T502 parking
             // consumes those rows, not all trips or the aggregate car mode.
             let mut parked = od_tenth(car, take);
@@ -555,6 +621,44 @@ fn od_tenth(amount: f32, total: f32) -> f32 {
         scaled.round()
     };
     (units / 10.) as f32
+}
+impl Life {
+    /// Today's trips as the mayor reads them, before any new construction.
+    pub(crate) fn traffic(&self, t: &Town, s: &Stats) -> crate::sim::mayor::Traffic {
+        let r = Report::read(self, t, s);
+        let lines: Vec<_> = self
+            .network
+            .lines
+            .iter()
+            .filter(|l| l.ready() && l.fleet > 0 && !l.paused)
+            .collect();
+        let load = |n: i32, cap: i32| f64::from(n) / f64::from(cap.max(1));
+        let mut modes: Vec<_> = lines.iter().map(|l| l.mode as u8).collect();
+        modes.sort_unstable();
+        modes.dedup();
+        crate::sim::mayor::Traffic {
+            trips: r.trips,
+            walk: r.plain[0],
+            car: r.plain[1],
+            unserved: r.plain[2],
+            peak: lines
+                .iter()
+                .flat_map(|l| l.demand.iter().zip(l.cap).map(|(&n, c)| load(n, c)))
+                .fold(0., f64::max),
+            station: lines
+                .iter()
+                .filter(|l| l.mode == super::Mode::Metro)
+                .map(|l| {
+                    let room = [260, 650, 1200][usize::from(l.hall_level()).min(2)];
+                    let most = l.demand.iter().copied().max().unwrap_or(0);
+                    load(most, room * l.stations.len() as i32)
+                })
+                .fold(0., f64::max),
+            modes: modes.len(),
+            transfers: r.counts.iter().any(|c| c[4] > 0.),
+            parking: f64::from(r.cars / r.space.max(1.)),
+        }
+    }
 }
 #[cfg(test)]
 impl Life {
@@ -850,6 +954,27 @@ mod tests {
         assert_eq!(l.od_count(&t, &s), 0.);
         t.place(a + 6, Kind::Road).unwrap();
         assert_eq!(Report::read(&l, &t, &s).counts, before.counts);
+    }
+    #[test]
+    fn a_clinic_takes_as_many_visitors_as_last_nights_staff_can_see() {
+        let (mut t, a) = fixture();
+        let clinic = a - t.n;
+        let kind = Kind::Project(catalog::find("clinic").unwrap());
+        t.place(clinic, kind).unwrap();
+        let mut s = t.stats();
+        let visitors = |s: &Stats| {
+            let blocks = parcels(&t, s, &Graph::new(&t, s));
+            blocks.iter().map(|b| b.supply[3]).sum::<f32>()
+        };
+        // Nobody has counted the staff of a building that opens today.
+        s.powered.insert(clinic);
+        assert_eq!(visitors(&s), 80.);
+        s.powered.clear();
+        assert!((visitors(&s) - 24.).abs() < 1e-4);
+        s.market.civic_places.insert(clinic, 0.5);
+        assert_eq!(visitors(&s), 40.);
+        s.market.civic_places.insert(clinic, 0.);
+        assert_eq!(visitors(&s), 0.);
     }
     #[test]
     fn powered_dry_second_row_zones_make_trips_and_respect_cuts() {

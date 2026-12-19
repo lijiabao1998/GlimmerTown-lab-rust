@@ -19,6 +19,8 @@ const GREEN: u32 = 0x87ebc0;
 const RED: u32 = 0xff9984;
 #[path = "mobile.rs"]
 mod mobile;
+#[path = "office.rs"]
+mod office;
 pub fn compact(g: &Game) -> bool {
     g.narrow
 }
@@ -562,7 +564,11 @@ pub fn widgets(g: &Game) -> Vec<Button> {
             btn!(453, 367, 185, 50, "稅率 +5%", Tax(5), false);
             btn!(651, 367, 184, 50, "借貸", Loan, false);
             btn!(848, 367, 183, 50, "清償", Repay, false);
+            if office::open(g) {
+                b.extend(office::budget_buttons());
+            }
         }
+        Page::Mayor if office::open(g) => b.extend(office::buttons(g)),
         Page::Mayor => {
             btn!(
                 223,
@@ -1428,22 +1434,28 @@ fn overlay(p: &mut Canvas, f: &mut Type, g: &Game) {
                 ],
             );
         }
-        Page::Budget => rows(
-            p,
-            f,
-            191,
-            &[
-                format!(
-                    "金庫 ${}     每日預算 {:+}     交通 {:+}",
-                    t.cash,
-                    s.income,
-                    g.state.life.revenue()
-                ),
-                format!("稅率倍率 {}%     未償本息 ${}", t.tax, t.debt),
-                "一般貸款 2,000，每日償還 120，為期 20 天。".into(),
-                "設有銀行可貸 5,000，每日償還 150，為期 40 天。".into(),
-            ],
-        ),
+        Page::Budget => {
+            if office::open(g) {
+                office::draw_budget(p, f, g);
+            }
+            rows(
+                p,
+                f,
+                191,
+                &[
+                    format!(
+                        "金庫 ${}     每日預算 {:+}     交通 {:+}",
+                        t.cash,
+                        s.income,
+                        g.state.life.revenue()
+                    ),
+                    format!("稅率倍率 {}%     未償本息 ${}", t.tax, t.debt),
+                    "一般貸款 2,000，每日償還 120，為期 20 天。".into(),
+                    "設有銀行可貸 5,000，每日償還 150，為期 40 天。".into(),
+                ],
+            );
+        }
+        Page::Mayor if office::open(g) => office::draw(p, f, g),
         Page::Mayor => rows(
             p,
             f,

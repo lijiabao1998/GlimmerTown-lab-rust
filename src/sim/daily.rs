@@ -1,10 +1,196 @@
 use super::*;
 
-pub(super) const POLICE: u8 = 1;
-pub(super) const FIRE: u8 = 2;
-const SCHOOL: u8 = 4;
-pub(super) const CLINIC: u8 = 8;
-const GREEN: u8 = 16;
+/// L93607. The tax of a poor, a middling and a rich home.
+pub(super) const WEALTH: [f64; 3] = [0.60, 1., 1.50];
+// The five basic services of the city report. Any building of the kind
+// counts here: a college teaches, an ambulance station nurses.
+pub(super) const POLICE: u32 = 1;
+pub(super) const FIRE: u32 = 1 << 1;
+const SCHOOL: u32 = 1 << 2;
+pub(super) const CLINIC: u32 = 1 << 3;
+const GREEN: u32 = 1 << 4;
+pub(crate) const BASIC: u32 = POLICE | FIRE | SCHOOL | CLINIC | GREEN;
+// Land value, the wealth of a home, its growth and the care of the sick each
+// ask for certain buildings only, so those have a mark of their own.
+const HOSPITAL: u32 = 1 << 5;
+const LIBRARY: u32 = 1 << 6;
+const POST: u32 = 1 << 7;
+const PRIMARY: u32 = 1 << 8;
+const HIGH: u32 = 1 << 9;
+const UNIVERSITY: u32 = 1 << 10;
+const CAMPUS: u32 = 1 << 11;
+const ARCHIVE: u32 = 1 << 12;
+const SURGERY: u32 = 1 << 13;
+const AMBULANCE: u32 = 1 << 14;
+const INFIRMARY: u32 = 1 << 15;
+const MEDICAL: u32 = 1 << 16;
+const LAWN: u32 = 1 << 17;
+const CENTRAL: u32 = 1 << 18;
+const GRAND: u32 = 1 << 19;
+const DOGS: u32 = 1 << 20;
+const RESEARCH: u32 = 1 << 21;
+/// L93477. Where every patient recovers; a clinic cures one in two.
+pub(super) const WARD: u32 = HOSPITAL | AMBULANCE | INFIRMARY | MEDICAL;
+/// L107250. Lessons, care and green as the district survey counts them.
+pub(super) const TAUGHT: u32 = PRIMARY | HIGH | UNIVERSITY | ARCHIVE;
+pub(super) const NURSED: u32 = HOSPITAL | SURGERY | INFIRMARY;
+pub(super) const STROLL: u32 = LAWN | CENTRAL | DOGS;
+
+/// L90686–91. Six services count once each for land value, parks up to twice.
+pub(super) fn land_services(mask: u32) -> u32 {
+    let has = |bits: u32| u32::from(mask & bits != 0);
+    let parks = has(LAWN) + has(CENTRAL) + 2 * has(GRAND);
+    has(POLICE)
+        + has(FIRE)
+        + has(PRIMARY)
+        + has(HOSPITAL | SURGERY)
+        + has(LIBRARY)
+        + has(POST)
+        + parks.min(2)
+}
+/// L90729–33 (T142, T342, T466). What a home learns from the schools around.
+fn lessons(mask: u32, lunch: bool) -> f64 {
+    [
+        (PRIMARY, if lunch { 63. } else { 50. }),
+        (UNIVERSITY, 90.),
+        (LIBRARY, 35.),
+        (HIGH, 70.),
+        (CAMPUS, 120.),
+    ]
+    .iter()
+    .filter(|(bit, _)| mask & bit != 0)
+    .map(|(_, v)| v)
+    .sum::<f64>()
+    .min(255.)
+}
+
+// L90557–62, L90577–85 (T61, T222, T257). A service is stamped around
+// the root cell when the building opens. Neither power nor water changes
+// the area; staff and equipment limit what it can do inside.
+pub(super) fn service_area(k: Kind) -> Option<(u32, usize)> {
+    if k == Park {
+        return Some((GREEN | LAWN, 4));
+    }
+    let e = k.entry()?;
+    let own = e.value.clamp(1, 20) as usize;
+    Some(match e.id {
+        "police" | "boroughPolice" => (POLICE, 10),
+        "policeBox" => (POLICE, 5),
+        "fire" => (FIRE, 9),
+        "fireStation2" | "edwardianFireStation" | "fireApplianceGarage014" => (FIRE, 12),
+        "fireHQ" | "centralBrigadeHQ014" => (FIRE, 16),
+        "school" | "boardSchool" => (SCHOOL | PRIMARY, 8),
+        "highschool" | "grammarSchool" => (SCHOOL | HIGH, 10),
+        "university" | "technicalInstitute" | "collegiateQuad014" => (SCHOOL | UNIVERSITY, 10),
+        "grandlib" | "edwardianLibrary" | "collegeLibrary014" => (SCHOOL | ARCHIVE, 12),
+        "unicampus" => (SCHOOL | CAMPUS, 12),
+        "library" => (LIBRARY, 6),
+        "post" | "highStreetPost" => (POST, 8),
+        "clinic" | "cottageSurgery" => (CLINIC | SURGERY, 6),
+        "ambulance" => (CLINIC | AMBULANCE, 10),
+        "hospital" => (CLINIC | HOSPITAL, 12),
+        "megahosp" => (CLINIC | INFIRMARY, 18),
+        "grandMedical" => (CLINIC | MEDICAL, 24),
+        "basketballCourt" | "tennisCourt" | "playground" | "shelterPark" | "bowlsClub"
+        | "ironBandstand" => (GREEN | LAWN, 4),
+        "centralpark" | "manorStableCourt014" => (GREEN | CENTRAL, 8),
+        "grandPark" => (GREEN | GRAND, 12),
+        "dogpark" => (GREEN | DOGS, 4),
+        "institute" => (RESEARCH, 8),
+        _ => match e.class {
+            Class::Health => (CLINIC, own),
+            Class::Education => (SCHOOL, 8),
+            Class::Park => (GREEN, own),
+            _ => return None,
+        },
+    })
+}
+
+/// T294 (L90569, L93636). Fire, police, health and schools have a budget each.
+/// It decides how far these buildings reach and, for most, what they cost.
+fn funded(id: &str) -> Option<(usize, bool)> {
+    Some(match id {
+        "fire"
+        | "fireStation2"
+        | "fireHQ"
+        | "edwardianFireStation"
+        | "centralBrigadeHQ014"
+        | "fireApplianceGarage014" => (0, true),
+        "police" | "policeBox" | "court" | "boroughPolice" | "magistratesCourt" => (1, true),
+        "hospital" | "clinic" | "ambulance" | "megahosp" | "cottageSurgery" => (2, true),
+        "grandMedical" => (2, false),
+        "school" | "library" | "university" | "institute" | "boardSchool"
+        | "technicalInstitute" | "grammarSchool" | "collegiateQuad014" | "collegeLibrary014" => {
+            (3, true)
+        }
+        "grandlib" | "edwardianLibrary" | "researchCampus" => (3, false),
+        _ => return None,
+    })
+}
+/// T495 (L103376–78). The budget that pays the staff of a building, as a
+/// share of the normal one.
+fn payroll(t: &Town, id: &str) -> f64 {
+    let service = match id {
+        "fire" | "fireStation2" | "fireHQ" => 0,
+        "police" | "policeBox" => 1,
+        "hospital" | "clinic" | "ambulance" | "megahosp" | "grandMedical" => 2,
+        "school" | "library" | "university" | "grandlib" | "kindergarten" | "highschool"
+        | "unicampus" | "edwardianLibrary" => 3,
+        _ => return 1.,
+    };
+    1. + f64::from(t.policy.budget[service]) / 10.
+}
+impl Town {
+    /// What a service covers under its present budget.
+    pub(super) fn service_reach(&self, k: Kind) -> Option<(u32, usize)> {
+        let (mask, r) = service_area(k)?;
+        let level = funded(k.id()).map_or(0, |q| self.policy.budget[q.0]);
+        let tenths = r * (10 + level).max(0) as usize;
+        Some((mask, ((tenths + 5) / 10).max(1)))
+    }
+    /// L107250. Services that reach the middle of each survey district, be it
+    /// a home, a street or open ground. What was built today counts.
+    pub(crate) fn district_cover(&self) -> BTreeMap<usize, u32> {
+        let mut cover = BTreeMap::new();
+        for i in self.occupied() {
+            let Some((mask, radius)) = self.service_reach(self.cells[i].kind) else {
+                continue;
+            };
+            for j in around(i, self.n, 1, radius) {
+                if Self::mobility_center(j, self.n) == j {
+                    *cover.entry(j).or_default() |= mask;
+                }
+            }
+        }
+        cover
+    }
+    /// L103378. Good pay fills a few more of the public posts.
+    pub(super) fn staff_appeal(&self, id: &str) -> f64 {
+        (0.78 + 0.22 * payroll(self, id)).clamp(0.75, 1.12)
+    }
+    /// L103379. The same staff teaches and treats more people.
+    pub(crate) fn service_places(&self, id: &str) -> f64 {
+        (0.74 + 0.26 * payroll(self, id)).clamp(0.72, 1.14)
+    }
+    fn running_cost(&self, e: &catalog::Entry) -> i64 {
+        let full = upkeep_cents(e);
+        match funded(e.id) {
+            Some((service, true)) => full * i64::from(10 + self.policy.budget[service]) / 10,
+            _ => full,
+        }
+    }
+}
+
+// L93618–22. The catalogue shows whole coins; eight buildings cost a fraction.
+fn upkeep_cents(e: &catalog::Entry) -> i64 {
+    match e.id {
+        "policeBox" | "parking" | "ranch" | "wind" => 150,
+        "clinic" | "school" => 250,
+        "tennisCourt" => 120,
+        "playground" => 80,
+        _ => i64::from(e.upkeep) * 100,
+    }
+}
 
 fn pollution_source(k: Kind, level: u8) -> Option<(usize, f64)> {
     match k {
@@ -28,6 +214,69 @@ fn pollution_source(k: Kind, level: u8) -> Option<(usize, f64)> {
             "biomass" => Some((4, 15.)),
             _ => None,
         },
+    }
+}
+
+impl Town {
+    /// L90591–90612. What a site spreads around it, by Chebyshev distance,
+    /// before trees and policies. A shortage does not stop it.
+    fn spread(&self, i: usize) -> impl Iterator<Item = (usize, u8)> + '_ {
+        let Cell { kind, level } = self.cells[i];
+        let n = self.n;
+        pollution_source(kind, level)
+            .into_iter()
+            .flat_map(move |(radius, strength)| {
+                around(i, n, 1, radius).map(move |j| {
+                    let d = (i % n).abs_diff(j % n).max((i / n).abs_diff(j / n));
+                    let share = 1. - d as f64 / (radius + 1) as f64;
+                    (j, (strength * share).round() as u8)
+                })
+            })
+    }
+    /// Land value of every cell, roads and open ground included, as it stood
+    /// this morning. The daily accounts only ask for plots, the mayor compares
+    /// whole districts.
+    pub(super) fn land_map(&self) -> Vec<f64> {
+        let area = self.n * self.n;
+        let mut masks = vec![0_u32; area];
+        let mut fumes = vec![0_u8; area];
+        for i in self.occupied().filter(|&i| !self.born_today(i)) {
+            for (j, value) in self.spread(i) {
+                fumes[j] = fumes[j].saturating_add(value);
+            }
+            if let Some((mask, radius)) = self.service_reach(self.cells[i].kind) {
+                for j in around(i, self.n, 1, radius) {
+                    masks[j] |= mask;
+                }
+            }
+        }
+        // How many of `marks` lie within `r` of each cell.
+        let near = |marks: &mut dyn Iterator<Item = usize>, r: usize| {
+            let mut count = vec![0_u8; area];
+            for i in marks {
+                for j in around(i, self.n, 1, r) {
+                    count[j] = count[j].saturating_add(1);
+                }
+            }
+            count
+        };
+        let trees = near(&mut (0..area).filter(|&i| self.cells[i].kind == Tree), 2);
+        let crimes = near(&mut self.recovery.crime.iter().copied(), 4);
+        let jams = near(&mut self.jams(), 2);
+        (0..area)
+            .map(|i| {
+                let air = match self.recovery.assessed_pollution.get(&i) {
+                    Some(&v) => v,
+                    None => {
+                        let left = fumes[i].saturating_sub(trees[i].saturating_mul(2));
+                        let clean = (f32::from(left) * self.policy.pollution).round() as u8;
+                        let leak = self.recovery.leaks.contains_key(&i);
+                        clean.saturating_add(if leak { 60 } else { 0 })
+                    }
+                };
+                market::land_value(masks[i], air, crimes[i].into(), jams[i].into())
+            })
+            .collect()
     }
 }
 
@@ -87,6 +336,10 @@ pub(super) struct CensusClose {
     indicators: Option<[f64; 4]>,
     #[serde(default)]
     active_positions: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    public_posts: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    civic_places: BTreeMap<usize, f64>,
     #[serde(default)]
     residents: BTreeMap<usize, i32>,
 }
@@ -102,7 +355,12 @@ impl CensusClose {
             && self
                 .active_positions
                 .iter()
+                .chain(&self.public_posts)
                 .all(|(&i, &n)| i < area && (0.0..=1e7).contains(&n))
+            && self
+                .civic_places
+                .iter()
+                .all(|(&i, n)| i < area && (0.0..=1.14).contains(n))
             && self
                 .residents
                 .iter()
@@ -145,6 +403,8 @@ impl CensusClose {
             staffing: m.public_staff_fill,
             indicators: m.indicators,
             active_positions: m.active_positions.clone(),
+            public_posts: m.public_posts.clone(),
+            civic_places: m.civic_places.clone(),
             residents: m.residents.clone(),
         }
     }
@@ -154,6 +414,8 @@ struct Day {
     accounts: market::Payroll,
     city_happy: f64,
     home_happy: HashMap<usize, f64>,
+    /// Rent pressure in tile order.
+    burdens: Vec<(usize, f64)>,
     pressure: [f64; 3],
     opening_rates: [f64; 3],
     tax_lots: Vec<(usize, usize, f64)>,
@@ -167,6 +429,10 @@ struct Day {
     steel: i32,
     market: MarketState,
     accelerated: Vec<usize>,
+    /// Receipts minus costs, and the refuse made, taken in and its ratio.
+    net: f64,
+    refuse: [f64; 3],
+    evening: night::Evening,
 }
 
 fn percent(x: i32, y: i32) -> i32 {
@@ -191,9 +457,11 @@ pub(super) fn roll(seed: u32, day: u32, i: usize) -> u32 {
 #[path = "comfort.rs"]
 mod comfort;
 #[path = "market.rs"]
-mod market;
+pub(super) mod market;
+pub(super) use comfort::Collection;
 #[cfg(test)]
 use market::active_commerce;
+pub(super) use market::land_at;
 pub use market::{MarketReport, MarketState};
 
 // L93700. Carry fractional cents between settlements. The displayed balance
@@ -217,12 +485,72 @@ fn closing_tax_preserves_subcent_carry_and_negative_ties() {
     assert!((residual + 49.9).abs() < 1e-10);
 }
 
+#[test]
+fn a_service_covers_every_district_whose_middle_it_reaches() {
+    let mut t = Town::generate(72, 777, 3);
+    t.cells.fill(Cell::flat(Grass));
+    t.sites.clear();
+    let middle = Town::mobility_center(12 * t.n + 12, t.n);
+    let covered = |t: &mut Town, id: &str| {
+        t.cells[middle] = Cell::flat(Project(catalog::find(id).unwrap()));
+        t.sites.insert(middle);
+        t.district_cover()
+    };
+    // Neither has power or a street. Five cells stay within the district,
+    // ten reach the middle of each of its neighbours.
+    let small = covered(&mut t, "policeBox");
+    assert_eq!(small, BTreeMap::from([(middle, POLICE)]));
+    let large = covered(&mut t, "police");
+    assert_eq!(large.len(), 9);
+    assert!(large.values().all(|&mask| mask == POLICE));
+}
+
+#[test]
+fn a_service_budget_moves_reach_staff_and_upkeep_together() {
+    let mut t = Town::generate(72, 777, 3);
+    let mut c = crate::council::Council::default();
+    let figures = |t: &Town, id: &str| {
+        let k = Project(catalog::find(id).unwrap());
+        let (_, reach) = t.service_reach(k).unwrap();
+        let places = (t.service_places(id) * 100.).round();
+        let appeal = (t.staff_appeal(id) * 100.).round();
+        (reach, t.running_cost(k.entry().unwrap()), places, appeal)
+    };
+    assert_eq!(figures(&t, "clinic"), (6, 250, 100., 100.));
+    // A budget stops at half as much again, and at half.
+    for _ in 0..6 {
+        c.fund(2, 1, &mut t);
+    }
+    assert_eq!(c.budget(), [0, 0, 5, 0]);
+    assert_eq!(figures(&t, "clinic"), (9, 375, 113., 111.));
+    for _ in 0..12 {
+        c.fund(2, -1, &mut t);
+    }
+    assert_eq!(c.budget(), [0, 0, -5, 0]);
+    assert_eq!(figures(&t, "clinic"), (3, 125, 87., 89.));
+    // The other services keep their own, and the great library pays its
+    // upkeep in full whatever the schools get.
+    assert_eq!(figures(&t, "policeBox"), (5, 150, 100., 100.));
+    let before = figures(&t, "grandlib");
+    c.fund(3, 5, &mut t);
+    let after = figures(&t, "grandlib");
+    assert_eq!((before.0, after.0, before.1), (12, 18, after.1));
+}
+
 pub(crate) struct ClosingSurvey {
     openings: Vec<usize>,
-    accounts: market::Payroll,
-    census: Stats,
-    previous: MarketState,
+    pub(super) accounts: market::Payroll,
+    pub(super) census: Stats,
+    pub(super) previous: MarketState,
     redispatched: bool,
+    pub(crate) brief: mayor::Brief,
+}
+#[cfg(test)]
+impl ClosingSurvey {
+    /// The figures of the day before anything new is built.
+    pub(crate) fn census(&self) -> &Stats {
+        &self.census
+    }
 }
 
 impl Town {
@@ -237,6 +565,10 @@ impl Town {
             self.cash = self.cash.max(0);
         }
         delta
+    }
+    /// Cash with the fraction that the displayed balance rounds away.
+    pub(crate) fn purse(&self) -> f64 {
+        f64::from(self.cash) + self.market.remainder / 100.
     }
     pub(crate) fn opportunity(&self, i: usize) -> f64 {
         f64::from(self.opportunity_scores.get(&i).copied().unwrap_or_default()) / 100.
@@ -277,6 +609,8 @@ impl Town {
             m.public_staff_fill = c.staffing;
             m.indicators = c.indicators;
             m.active_positions.clone_from(&c.active_positions);
+            m.public_posts.clone_from(&c.public_posts);
+            m.civic_places.clone_from(&c.civic_places);
             m.residents.clone_from(&c.residents);
         }
         s
@@ -308,8 +642,9 @@ impl Town {
         let (mut tourists, mut beds, mut disposal, mut mobility) = (0, 0, 0, grid.transport);
         let policy = &self.policy;
         let mut census = market::Census::default();
+        census.burned = grid.feeders.gas;
         let mut cost = 0_i64; // hundredths of a coin
-        let mut coverage: HashMap<usize, u8> = HashMap::new();
+        let mut coverage: HashMap<usize, u32> = HashMap::new();
         let mut fumes: HashMap<usize, u8> = HashMap::new();
         let mut residential = Vec::new();
         for i in self.occupied() {
@@ -341,21 +676,19 @@ impl Town {
             if k.zone().is_some() && (classic || level > 0) && !grid.served[i] {
                 outages += 1;
             }
-            // L90591–90612. Polluting sites keep their footprint even
-            // when a shortage disconnects them. Distance is Chebyshev.
             if !classic {
-                let src = pollution_source(k, level);
-                if let Some((radius, strength)) = src {
-                    for j in around(i, self.n, 1, radius)
-                        .filter(|&j| self.cells[j].kind.zone().is_some())
-                    {
-                        let d = (i % self.n)
-                            .abs_diff(j % self.n)
-                            .max((i / self.n).abs_diff(j / self.n));
-                        let value =
-                            (strength * (1. - d as f64 / (radius + 1) as f64)).round() as u8;
+                for (j, value) in self.spread(i) {
+                    if self.cells[j].kind.zone().is_some() {
                         let f = fumes.entry(j).or_default();
                         *f = f.saturating_add(value);
+                    }
+                }
+            }
+            if !classic && let Some((mask, radius)) = self.service_reach(k) {
+                for j in around(i, self.n, 1, radius) {
+                    let c = self.cells[j].kind;
+                    if c.zone().is_some() || c.entry().is_some_and(|e| e.class == Class::Housing) {
+                        *coverage.entry(j).or_default() |= mask;
                     }
                 }
             }
@@ -421,7 +754,9 @@ impl Town {
                 Tower => cost += if classic { 400 } else { 300 },
                 Park => {
                     cost += if classic { 200 } else { 50 };
-                    if grid.served[i] {
+                    if !classic {
+                        parks += 1;
+                    } else if grid.served[i] {
                         parks += 1;
                         mask = GREEN;
                         radius = 5;
@@ -429,7 +764,11 @@ impl Town {
                 }
                 Project(_) => {
                     let Some(e) = k.entry() else { continue };
-                    cost += e.upkeep as i64 * 100;
+                    cost += if classic {
+                        i64::from(e.upkeep) * 100
+                    } else {
+                        self.running_cost(e)
+                    };
                     if !grid.served[i] {
                         continue;
                     }
@@ -504,7 +843,7 @@ impl Town {
                 }
                 _ => {}
             }
-            if mask != 0 {
+            if classic && mask != 0 {
                 let r = radius.clamp(1, 20) as usize;
                 for j in around(i, self.n, k.size(), r) {
                     if self.cells[j].kind.zone().is_some()
@@ -547,7 +886,7 @@ impl Town {
         for &i in &residential {
             homes += 1;
             let mask = coverage.get(&i).copied().unwrap_or(0);
-            covered += mask.count_ones() as i32;
+            covered += (mask & BASIC).count_ones() as i32;
             safety += (mask & (POLICE | FIRE)).count_ones() as i32;
             health += i32::from(mask & CLINIC != 0);
             schooling += i32::from(mask & SCHOOL != 0);
@@ -568,10 +907,15 @@ impl Town {
         let education = percent(schooling, homes).min(percent(seats, pop / 5 + 1));
         let jobs = retail + industry;
         let traffic = percent(pop.min(jobs) + tourists / 4, (grid.roads + mobility) * 8);
-        tourists =
-            scale(tourists + parks * 2, [100, 130, 120, 85][season]).min(beds + pop / 4 + mobility);
+        // L92925: only sights draw visitors. Beds limit the hotels' takings.
+        let visits = [100, 130, 120, 85][season];
+        tourists = if classic {
+            scale(tourists + parks * 2, visits).min(beds + pop / 4 + mobility)
+        } else {
+            scale(tourists, visits)
+        };
         tourists = (tourists as f32 * policy.tourism).round() as i32;
-        if self.weather == 3 {
+        if classic && self.weather == 3 {
             tourists /= 2;
         }
 
@@ -596,7 +940,7 @@ impl Town {
                     continue;
                 }
                 occupied += 1;
-                school_homes += i32::from(mask & SCHOOL != 0);
+                school_homes += i32::from(mask & PRIMARY != 0);
                 moods.add(
                     i,
                     comfort::HomeInput {
@@ -622,11 +966,11 @@ impl Town {
             },
             (education, grid.power_service, grid.reserve_margin),
         );
-        if closing && !classic {
-            close.state.night_mood =
-                night::feedback(self, &mut close.report, grid.night_coverage, tourists);
-            close.state.safety_last_night = close.report.night_safety;
-        }
+        let evening = if closing && !classic {
+            night::Evening::new(self, grid.night_coverage, tourists)
+        } else {
+            night::Evening::default()
+        };
         let jobs = if classic { jobs } else { close.jobs };
         let (food, goods, steel, fuel, steel_used) = if classic {
             let food = (self.food - (pop + 9) / 10 + 3).min(self.food).max(0);
@@ -651,6 +995,13 @@ impl Town {
         };
         let waste = (self.waste + generated - disposal).clamp(0, 100_000_000);
         let pollution = (exposure / homes.max(1) + waste / 15 - parks).clamp(0, 100);
+        let burdens = moods.burdens();
+        let refuse = [
+            (f64::from(pop) * 0.05 + close.industrial_employed * 0.08)
+                * if policy.garbage < 1. { 0.85 } else { 1. },
+            moods.waste_capacity(),
+            garbage_ratio,
+        ];
         let (city_happy, home_happy) = moods.meals(close.food_served_ratio, tourists);
         let happy = if classic {
             (60 + (parks * 5).min(20) + (shops * 3).min(12) - (pop - jobs).max(0) - outages * 4
@@ -700,6 +1051,10 @@ impl Town {
             whole.clamp(-1_000_000_000, 1_000_000_000)
         } - self.installment.min(self.debt)
             - policy.daily_cost;
+        let net = self.event_income(gross)
+            - f64::from(close.report.import_cost)
+            - cost as f64 / 100.
+            - f64::from(policy.daily_cost);
         // Display range 0..100 represents -1..1 in the demand model.
         let pressure = close.pressure(self, pop, city_happy, stores);
         let demand = if classic {
@@ -719,6 +1074,7 @@ impl Town {
             accounts: close.accounts,
             city_happy,
             home_happy,
+            burdens,
             pressure,
             opening_rates: close.opening_rates,
             tax_lots: close.tax_lots,
@@ -757,6 +1113,9 @@ impl Town {
             waste,
             steel,
             fuel,
+            net,
+            refuse,
+            evening,
         }
     }
 
@@ -768,15 +1127,19 @@ impl Town {
     }
 
     pub fn borrow(&mut self) -> bool {
-        if self.debt != 0 || self.sandbox {
-            return false;
-        }
         let bank = self.occupied().any(|i| self.cells[i].kind.id() == "bank");
         let (principal, days, daily) = if bank {
             (5000, 40, 150)
         } else {
             (2000, 20, 120)
         };
+        self.lend(principal, days, daily)
+    }
+    /// One loan at a time, whoever asks for it.
+    pub(super) fn lend(&mut self, principal: i32, days: i32, daily: i32) -> bool {
+        if self.debt != 0 || self.sandbox {
+            return false;
+        }
         self.cash = self.cash.saturating_add(principal);
         self.debt = days * daily;
         self.installment = daily;
@@ -933,20 +1296,30 @@ impl Town {
                 }
                 if c.level == 2
                     && (!s.served[i]
-                        || flags & SCHOOL == 0
+                        || flags & PRIMARY == 0
                         || s.fumes.get(&i).is_some_and(|&v| v >= 15)
                         || (s.pop >= 500 && !s.sewer.contains(&i)))
                 {
                     continue;
                 }
-                let p = if flags & SCHOOL != 0 && c.kind == Home {
-                    560
+                // L93269–77. The best teacher around counts, a library adds to
+                // it. A research institute helps shops and factories as well.
+                let p = if c.kind == Home {
+                    350. * if flags & UNIVERSITY != 0 {
+                        1.8
+                    } else if flags & ARCHIVE != 0 {
+                        1.5
+                    } else if flags & PRIMARY != 0 {
+                        1.6
+                    } else {
+                        1.
+                    } * if flags & LIBRARY != 0 { 1.25 } else { 1. }
                 } else {
-                    350
-                };
+                    350.
+                } * if flags & RESEARCH != 0 { 1.4 } else { 1. };
                 let land_boost = 1. + (land - 128.) / 128. * if c.level == 2 { 0.8 } else { 0.4 };
                 if self.sequence.unit() * 10000.
-                    >= f64::from(p as f32 * self.policy.growth) * land_boost.clamp(0.2, 1.8)
+                    >= p * f64::from(self.policy.growth) * land_boost.clamp(0.2, 1.8)
                 {
                     continue;
                 }
@@ -960,7 +1333,7 @@ impl Town {
 
     pub fn tick(&mut self) {
         if let Some(survey) = self.tick_before_survey() {
-            self.finish_survey(survey, BTreeMap::new(), BTreeMap::new());
+            self.finish_survey(survey, BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         }
     }
 
@@ -971,9 +1344,11 @@ impl Town {
         mut survey: ClosingSurvey,
         access: BTreeMap<usize, [u8; 5]>,
         parking: BTreeMap<usize, u8>,
+        places: BTreeMap<usize, [f64; 2]>,
     ) {
         survey.census.market.access_snapshot = access;
         survey.census.market.parking_snapshot = parking;
+        survey.census.market.place_snapshot = places;
         let mut next = std::mem::replace(&mut self.market, survey.previous);
         if survey.redispatched {
             let view = &mut survey.census;
@@ -1000,6 +1375,16 @@ impl Town {
     }
 
     pub(crate) fn tick_before_survey(&mut self) -> Option<ClosingSurvey> {
+        // T471: the batteries start the day with what last night left.
+        if self.n != N
+            && self
+                .occupied()
+                .any(|i| grid::battery(self.cells[i].kind).is_some())
+        {
+            self.batteries = self.supply().feeders.charge;
+        } else {
+            self.batteries.clear();
+        }
         // T493 advances work on the incoming day before dispatch.
         self.repair_for_day(self.day.saturating_add(1));
         if self.n != N {
@@ -1031,11 +1416,16 @@ impl Town {
                 let land = market::land_at(self, i, &s.coverage, &s.fumes);
                 Some((
                     i,
-                    f64::from(people)
-                        * [0.60, 1., 1.50][wealth]
-                        * (1. + (land - 128.) / 128. * 0.15),
+                    f64::from(people) * WEALTH[wealth] * (1. + (land - 128.) / 128. * 0.15),
                 ))
             })
+            .collect();
+        // L93481 precedes L93607: a household that gets well today pays today.
+        let ailing: Vec<_> = self
+            .ailments
+            .iter()
+            .copied()
+            .filter(|i| s.powered.contains(i))
             .collect();
         self.cash = self.cash.saturating_add(s.income);
         if self.n == N {
@@ -1059,7 +1449,9 @@ impl Town {
             }
             self.cash = self.cash.saturating_add(milestone + stars);
         }
-        if self.cash < 20 && s.income <= 0 && self.day.saturating_sub(self.relief) > 60 {
+        // L74804: a town that has never had a grant qualifies at once.
+        let waited = self.n != N && self.relief == 0 || self.day.saturating_sub(self.relief) > 60;
+        if self.cash < 20 && s.income <= 0 && waited {
             self.cash += 250;
             self.relief = self.day;
             self.note("銀行提供 250 紓困金");
@@ -1130,11 +1522,17 @@ impl Town {
             d.stats.market.land_snapshot = snapshot;
         }
         let s = &d.stats;
+        // A newborn home is graded before tonight's burglars come (L93311).
+        let crimes = self.recovery.crime.clone();
         self.redevelop(s);
         self.daily_risks(s, &opened);
         #[cfg(test)]
         self.trace_draws(9);
         if self.n != N {
+            d.market.night_mood = d.evening.close(self, &mut d.stats.market);
+            d.market.safety_last_night = d.stats.market.night_safety;
+            let s = &d.stats;
+            let mut reviewed = Vec::new();
             // L76413, L90805–16 and L93311–20. Wealth changes at birth,
             // on upgrade and by at most one band on the monthly review.
             let m = &mut d.market;
@@ -1156,14 +1554,27 @@ impl Town {
                     continue;
                 }
                 let mask = s.coverage.get(&i).copied().unwrap_or_default();
-                let level = market::land_at(self, i, &s.coverage, &s.fumes);
-                let score = f64::from((mask & (GREEN | POLICE | SCHOOL | CLINIC)).count_ones())
+                let level = s.market.land_snapshot.get(&i).copied();
+                let level =
+                    level.unwrap_or_else(|| market::land_at(self, i, &s.coverage, &s.fumes));
+                // L90809–13. Rent that outruns wages holds a home back; a
+                // newborn one has no rent yet. Lessons add a little.
+                let burden = if born && self.cells[i].level == 1 {
+                    0.
+                } else {
+                    d.burdens
+                        .binary_search_by_key(&i, |q| q.0)
+                        .map_or(0., |at| d.burdens[at].1)
+                };
+                let score = f64::from((mask & (LAWN | POLICE | PRIMARY | HOSPITAL)).count_ones())
+                    + lessons(mask, self.policy.school_lunch) / 255. * 0.6
+                    - 6. * burden
                     - 0.05 * f64::from(s.fumes.get(&i).copied().unwrap_or_default())
                     + (level - 128.) / 256.
                     - 3. * self.commute.get(&i).copied().unwrap_or_default()
                     - 0.4
                         * around(i, self.n, 1, 4)
-                            .filter(|j| self.recovery.crime.contains(j))
+                            .filter(|j| crimes.contains(j))
                             .count() as f64;
                 let target = if score >= 2. {
                     2
@@ -1192,7 +1603,12 @@ impl Town {
                     }
                     profile.1 = target;
                 } else {
+                    let before = WEALTH[usize::from(profile.1)];
                     profile.1 = target.clamp(profile.1.saturating_sub(1), profile.1 + 1);
+                    let step = WEALTH[usize::from(profile.1)] - before;
+                    if step != 0. {
+                        reviewed.push((i, step));
+                    }
                 }
             }
             // L103632–33, L103652. A new power incident invalidates dispatch
@@ -1210,10 +1626,24 @@ impl Town {
             let previous = std::mem::replace(&mut self.market, d.market);
             // L93605–10 assesses existing and new sites *after* fires and
             // outbreaks. Keep the staffing and land values used this morning.
-            let mut tax = market::Census::opening_tax(self, s, &opened, d.opening_rates);
+            let mut tax = market::Census::opening_tax(self, s, &opened, &ailing, d.opening_rates);
             for (i, base) in suspended {
                 if !self.tax_suspended(i) && !self.recovery.ruins.contains(&i) {
                     tax[0] += base * d.opening_rates[0];
+                }
+            }
+            // L93311 precedes L93607: a home pays by its new class at once.
+            for (i, step) in reviewed {
+                if let Some(&people) = s.market.residents.get(&i)
+                    && !self.tax_suspended(i)
+                    && !self.recovery.ruins.contains(&i)
+                    && revised.as_ref().is_none_or(|g| g.powered.contains(&i))
+                {
+                    let land = s.market.land_snapshot.get(&i).copied();
+                    let land =
+                        land.unwrap_or_else(|| market::land_at(self, i, &s.coverage, &s.fumes));
+                    let levy = f64::from(people) * step * (1. + (land - 128.) / 128. * 0.15);
+                    tax[0] += levy * d.opening_rates[0];
                 }
             }
             for (i, sector, base) in d.tax_lots {
@@ -1234,6 +1664,7 @@ impl Town {
                 let delta = after - before;
                 let correction = |x: f64| self.event_income(x) - x;
                 let receipts = delta + (correction(d.gross + delta) - correction(d.gross));
+                d.net += receipts + op_delta as f64 / 100.;
                 let (extra, balance) =
                     cash_carry(self.market.remainder + receipts * 100. + op_delta as f64);
                 self.market.remainder = balance;
@@ -1334,6 +1765,15 @@ impl Town {
                 census: d.stats,
                 previous,
                 redispatched: revised.is_some(),
+                brief: mayor::Brief {
+                    happy: d.city_happy,
+                    demand: d.pressure,
+                    homes: d.home_happy,
+                    net: d.net,
+                    waste: d.refuse[0],
+                    waste_capacity: d.refuse[1],
+                    waste_ratio: d.refuse[2],
+                },
             });
         }
         None
@@ -1574,5 +2014,63 @@ mod commercial_tests {
             25,
             "power loss removes selling capacity"
         );
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+
+    fn marks(id: &str) -> u32 {
+        let k = Project(catalog::find(id).unwrap());
+        service_area(k).unwrap().0
+    }
+
+    #[test]
+    fn every_building_counts_only_where_its_service_is_meant() {
+        // An ambulance nurses people but does not raise the land around it.
+        let (ambulance, clinic) = (marks("ambulance"), marks("clinic"));
+        assert!(ambulance & CLINIC != 0 && clinic & CLINIC != 0);
+        assert_eq!((land_services(ambulance), land_services(clinic)), (0, 1));
+        assert_eq!(land_services(clinic | marks("hospital")), 1);
+        // Parks count twice at most, however many there are.
+        assert_eq!(land_services(service_area(Park).unwrap().0), 1);
+        let green = marks("centralpark") | marks("grandPark") | marks("playground");
+        assert_eq!(land_services(green), 2);
+        // A college is a school, but not the one around the corner.
+        let (college, school) = (marks("university"), marks("school"));
+        assert!(college & SCHOOL != 0 && college & PRIMARY == 0);
+        assert_eq!((land_services(college), land_services(school)), (0, 1));
+        assert_eq!(land_services(u32::MAX), 8);
+        assert_eq!(
+            [false, true].map(|lunch| lessons(school, lunch)),
+            [50., 63.]
+        );
+        assert_eq!(lessons(marks("library") | marks("highschool"), false), 105.);
+        assert_eq!(lessons(u32::MAX, true), 255.);
+    }
+
+    #[test]
+    fn a_hospital_cures_everyone_and_a_clinic_every_second_patient() {
+        let mut t = Town::generate(72, 777, 1);
+        t.cells.fill(Cell::flat(Grass));
+        t.disasters = true;
+        let homes: Vec<_> = (0..60).map(|x| 36 * t.n + 5 + x).collect();
+        for &i in &homes {
+            t.place(i, Home).unwrap();
+            t.cells[i].level = 1;
+        }
+        let mut s = t.stats();
+        let mut ill = |id: &str| {
+            let mut t = t.clone();
+            t.ailments.extend(&homes);
+            s.coverage = homes.iter().map(|&i| (i, marks(id))).collect();
+            t.daily_risks(&s, &[]);
+            t.ailments.len()
+        };
+        assert_eq!([ill("hospital"), ill("ambulance")], [0, 0]);
+        assert!((15..=45).contains(&ill("clinic")));
+        // A library cannot help the sick.
+        assert_eq!(ill("library"), 60);
     }
 }

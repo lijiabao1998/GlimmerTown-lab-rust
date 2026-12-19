@@ -52,6 +52,12 @@ const SERVICE_SPEED: [f64; 3] = [2.6, 2.4, 2.2];
 const FLEET: [usize; 3] = [3, 2, 2];
 const SERVICE_DAY: f32 = 0.9;
 
+/// The day has 18 moments at which vehicles may leave: the last and the next.
+fn moments(clock: f32) -> (f32, f32) {
+    let k = (clock * 20. + 0.001).floor();
+    (k / 20., (k + 1.) / 20.)
+}
+
 // Service, nominal public positions, requires an operating complex.
 // L73136, L73493, L95211–14, L103231–37.
 fn depot(k: Kind) -> Option<(usize, f64, bool)> {
@@ -70,6 +76,14 @@ fn depot(k: Kind) -> Option<(usize, f64, bool)> {
     })
 }
 
+/// One emergency service: its stations and the streets they can reach.
+#[derive(Default)]
+pub(super) struct CrewField {
+    pub online: usize,
+    /// Stations without an open street.
+    pub offline: Vec<usize>,
+    pub reach: HashSet<usize>,
+}
 struct RoadStep {
     station: usize,
     previous: Option<usize>,
@@ -566,7 +580,7 @@ impl Town {
     }
 
     // T445/T455: four-way frontage along every edge of a multi-tile lot.
-    fn frontage(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn frontage(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         footprint(i, self.n, self.cells[i].kind.size())
             .flat_map(|a| adjacent(a, self.n))
             .filter(|&j| self.cells[j].kind.is_road() && !self.incident_closed(j))
@@ -647,23 +661,13 @@ impl Town {
         }
         let mut crews = (half / 2).min(8);
         let modifier = (1.0 + 0.05 * (crews - 1) as f64)
-            * match self.weather {
+            * match self.weather_code() {
                 2 => 0.72,
                 1 => 0.88,
                 _ => 1.0,
             };
         let mut paths = None;
-        let mut order: Vec<_> = self.recovery.repairs.keys().copied().collect();
-        order.sort_by_key(|&i| {
-            let q = self.recovery.repairs[&i];
-            (
-                q.order_priority(self.cells[i].kind),
-                4 - q.severity,
-                q.started,
-                q.sequence,
-            )
-        });
-        for i in order {
+        for i in self.repair_order() {
             let mut q = self.recovery.repairs[&i];
             let k = self.cells[i].kind;
             if day <= q.started {
@@ -741,6 +745,74 @@ impl Town {
             self.incidents.insert(i, eta);
             self.recovery.repairs.insert(i, q);
         }
+    }
+
+    /// Work orders, the most urgent first.
+    fn repair_order(&self) -> Vec<usize> {
+        let mut order: Vec<_> = self.recovery.repairs.keys().copied().collect();
+        order.sort_by_key(|&i| {
+            let q = self.recovery.repairs[&i];
+            (
+                q.order_priority(self.cells[i].kind),
+                4 - q.severity,
+                q.started,
+                q.sequence,
+            )
+        });
+        order
+    }
+    /// T493 (L103633–57). A mayor at work keeps what the town cannot do without
+    /// going on backup supply. One with full authority also orders the repair
+    /// and buys the parts that are missing. Returns what was ordered.
+    pub(super) fn order_repairs(&mut self, alone: bool) -> Vec<Kind> {
+        let mut ordered = Vec::new();
+        for i in self.repair_order() {
+            let (q, k) = (self.recovery.repairs[&i], self.cells[i].kind);
+            let safe = q.stage == Stage::Stable;
+            if safe && !q.temporary && q.order_priority(k) <= 1 {
+                self.temporary(i);
+            }
+            if !alone {
+                continue;
+            }
+            if !q.authorized && self.repair(i) {
+                ordered.push(k);
+            }
+            // Nobody can bring parts to a place without a street.
+            if safe && q.waiting != 2 {
+                self.import_parts(i);
+            }
+        }
+        ordered
+    }
+
+    /// Fire, police and ambulance stations as the mayor reads them (T455).
+    pub(super) fn crews(&self) -> [CrewField; 3] {
+        [
+            &["fire", "fireStation2", "fireHQ"][..],
+            &["police", "policeBox"][..],
+            &["ambulance"][..],
+        ]
+        .map(|ids| {
+            let mut field = CrewField::default();
+            let mut sources = Vec::new();
+            for i in self.occupied() {
+                if !ids.contains(&self.cells[i].kind.id()) || self.availability(i) <= 0.15 {
+                    continue;
+                }
+                let mut front: Vec<_> = self.frontage(i).collect();
+                if front.is_empty() {
+                    field.offline.push(i);
+                    continue;
+                }
+                front.sort_unstable();
+                front.dedup();
+                field.online += 1;
+                sources.extend(front.into_iter().map(|j| (i, j)));
+            }
+            field.reach = self.emergency_roads(&sources).into_keys().collect();
+            field
+        })
     }
 
     // Multi-source breadth-first search, L95229–51. Queue order is station
@@ -949,11 +1021,11 @@ impl Town {
             });
             let speed = SERVICE_SPEED[q.service] * factor * junction;
             let duration = (1. - q.fraction) / speed;
-            if seconds < duration {
+            if seconds + 1e-9 < duration {
                 q.fraction += seconds * speed;
                 return Journey::Driving;
             }
-            seconds -= duration;
+            seconds = (seconds - duration).max(0.);
             q.step += 1;
             q.fraction = 0.;
         }
@@ -991,8 +1063,16 @@ impl Town {
                         .service_staff(q.station, s)
                         .is_some_and(|(ty, _, special)| ty == q.service && special))
         });
-        for service in [AMBULANCE, FIRE, POLICE_CAR] {
-            self.launch_responses(service, s, &mut cars);
+        // While time passes they leave at fixed moments only, so that a few
+        // long frames and many short ones end the day alike.
+        let clock = self.recovery.rescue_clock;
+        if seconds == 0. || clock <= moments(clock).0 {
+            for service in [AMBULANCE, FIRE, POLICE_CAR] {
+                self.launch_responses(service, s, &mut cars);
+            }
+            for q in &mut cars {
+                q.fraction = (q.fraction * 1e9).round() / 1e9;
+            }
         }
         cars.retain_mut(|q| match self.travel_response(q, seconds, s) {
             Journey::Driving => true,
@@ -1009,9 +1089,14 @@ impl Town {
     // Closing a day consumes only its remainder, including in headless runs.
     pub(crate) fn rescue_until(&mut self, elapsed: f32, s: &Stats) {
         let end = elapsed.clamp(0., SERVICE_DAY);
-        if end >= self.recovery.rescue_clock {
-            self.advance_responses(f64::from(end - self.recovery.rescue_clock), Some(s));
-            self.recovery.rescue_clock = end;
+        while end >= self.recovery.rescue_clock {
+            let from = self.recovery.rescue_clock;
+            let to = moments(from).1.min(end);
+            self.advance_responses(f64::from(to) - f64::from(from), Some(s));
+            self.recovery.rescue_clock = to;
+            if to == end {
+                break;
+            }
         }
     }
     pub(super) fn dispatch_with(&mut self, s: &Stats) {
@@ -1191,6 +1276,42 @@ mod response_tests {
         }
         assert_eq!(t.recovery.repairs[&b].spent, spent);
         assert!(t.recovery.repairs[&b].progress > 0.);
+    }
+
+    #[test]
+    fn a_mayor_orders_repairs_and_keeps_what_matters_running() {
+        let mut t = town();
+        let [plant, track] = [5 * N + 3, 5 * N + 6];
+        t.cells[plant + N..=track + N].fill(Cell::flat(Road));
+        t.cells[plant] = Cell::flat(Power);
+        place(&mut t, track, "rail");
+        t.cells[track] = Cell::flat(Road);
+        assert!(t.damage(plant, 2) && t.damage(track, 2));
+        let mut shared = t.clone();
+        for _ in 0..3 {
+            next(&mut shared);
+            assert!(shared.order_repairs(false).is_empty());
+        }
+        // Only the plant is worth a backup. Nobody works without an order.
+        let q = &shared.recovery.repairs;
+        assert!(q[&plant].temporary && !q[&track].temporary);
+        assert!(q.values().all(|q| !q.authorized && !q.paid));
+        // With full authority the work is ordered at once, and once only.
+        assert_eq!(t.order_repairs(true).len(), 2);
+        assert!(t.order_repairs(true).is_empty());
+        (t.steel, t.fuel, t.market.supplies) = (0, 5, 0.);
+        t.market.trade_capacity = 1;
+        for _ in 0..3 {
+            next(&mut t);
+            t.order_repairs(true);
+        }
+        let q = t.recovery.repairs[&plant];
+        assert!(q.temporary && q.paid && q.progress > 0.);
+        for _ in 0..40 {
+            next(&mut t);
+            t.order_repairs(true);
+        }
+        assert!(t.recovery.repairs.is_empty() && t.valid_recovery());
     }
 
     #[test]

@@ -369,6 +369,15 @@ impl Scene<'_> {
     fn served(&self, i: usize) -> bool {
         self.stats.served.get(i).copied().unwrap_or(false)
     }
+    /// T793 L101143 marks a finished building only while it has no power. An
+    /// empty zone, and the classic town, also need a street or water.
+    fn stalled(&self, i: usize) -> bool {
+        if self.town.n == crate::sim::N || self.town.cells[i].level == 0 {
+            !self.served(i)
+        } else {
+            !self.stats.powered.contains(&i)
+        }
+    }
     fn position(&self, p: &Canvas, i: usize, s: usize) -> (i32, i32) {
         let (u, v) = self.view.coords(i);
         if s == 1 || i % self.view.n + s > self.view.n || i / self.view.n + s > self.view.n {
@@ -712,7 +721,7 @@ impl Scene<'_> {
             for &t in &tiles {
                 let c = self.town.cells[t.i];
                 if zone(c.kind)
-                    && !self.served(t.i)
+                    && self.stalled(t.i)
                     && self.layer == 0
                     && z >= 0.5
                     && self.town.anchor(t.i) == t.i
@@ -766,7 +775,7 @@ impl Scene<'_> {
             let served = self.served(t.i);
             let root = self.town.anchor(t.i);
             let flags = self.stats.coverage.get(&root).copied().unwrap_or(0);
-            let coverage = flags.count_ones();
+            let coverage = (flags & 31).count_ones();
             let class = if let Project(a) = k {
                 Some(catalog::get(a).class)
             } else {
@@ -983,6 +992,61 @@ mod tests {
         assert!(view.visible(W, H, 9).len() < 22000);
         view.center_on(0);
         assert_eq!(view.pick(W / 2, H / 2 - 8), None);
+    }
+    #[test]
+    fn only_a_building_without_power_gets_a_mark() {
+        let mut town = Town::generate(72, 777, 0);
+        town.cells.fill(Cell {
+            kind: Grass,
+            level: 0,
+        });
+        let home = 36 * 72 + 36;
+        town.cells[home + 72].kind = Road;
+        town.cells[home] = Cell {
+            kind: Home,
+            level: 1,
+        };
+        let mut stats = town.stats();
+        let mut view = View {
+            n: 72,
+            turn: 0,
+            zoom: 1.,
+            pan: (0, 0),
+        };
+        view.center_on(home);
+        let marked = |town: &Town, stats: &Stats| {
+            let [plain, alert] = [false, true].map(|alerts| {
+                let mut p = Canvas::new(390, 244);
+                let scene = Scene {
+                    town,
+                    stats,
+                    view,
+                    hover: None,
+                    tool: None,
+                    time: 5,
+                    hour: 12.,
+                    layer: 0,
+                    alerts,
+                    life: None,
+                };
+                scene.draw(&mut p);
+                p.rgb
+            });
+            plain != alert
+        };
+        assert!(marked(&town, &stats));
+        // It has power now and still no water.
+        stats.powered.insert(home);
+        assert!(!stats.served[home]);
+        assert!(!marked(&town, &stats));
+        // An empty lot by the street waits for nobody. Far from it nothing
+        // can grow.
+        town.cells[home].level = 0;
+        stats.powered.clear();
+        stats.served[home] = true;
+        assert!(!marked(&town, &stats));
+        stats.served[home] = false;
+        assert!(marked(&town, &stats));
     }
     #[test]
     fn draw_is_deterministic_and_uses_the_destination_viewport() {

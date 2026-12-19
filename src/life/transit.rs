@@ -125,6 +125,38 @@ fn ports(t: &Town, i: usize, mode: Mode) -> Vec<usize> {
     ports.dedup();
     ports
 }
+/// Stops or stations that a line of this mode could join, at least two in a
+/// group, the largest group first.
+pub(in crate::life) fn linked(t: &Town, mode: Mode) -> Vec<Vec<usize>> {
+    let mut part = vec![usize::MAX; t.cells.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in t.occupied() {
+        if t.anchor(i) != i || !mode.station(t, i) {
+            continue;
+        }
+        let Some(&start) = ports(t, i, mode).first() else {
+            continue;
+        };
+        if part[start] == usize::MAX {
+            let mut open = vec![start];
+            part[start] = groups.len();
+            while let Some(j) = open.pop() {
+                for q in nearby(j, t.n) {
+                    if part[q] == usize::MAX && mode.track(t, q) {
+                        part[q] = groups.len();
+                        open.push(q);
+                    }
+                }
+            }
+            groups.push(Vec::new());
+        }
+        groups[part[start]].push(i);
+    }
+    groups.retain(|g| g.len() > 1);
+    groups.iter_mut().for_each(|g| g.sort_unstable());
+    groups.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0].cmp(&b[0])));
+    groups
+}
 fn shortest(t: &Town, a: usize, b: usize, mode: Mode) -> Vec<usize> {
     let targets = ports(t, b, mode);
     if targets.is_empty() {
@@ -485,6 +517,9 @@ pub(super) struct Network {
     pub(super) traffic: super::motion::Traffic,
     #[serde(skip)]
     pub district_scores: BTreeMap<usize, [u8; 5]>,
+    /// Places in the schools, and in the other services, of a district.
+    #[serde(skip)]
+    pub district_places: BTreeMap<usize, [f64; 2]>,
     #[serde(skip)]
     pub fare_trips: f64,
     pub lines: Vec<Line>,

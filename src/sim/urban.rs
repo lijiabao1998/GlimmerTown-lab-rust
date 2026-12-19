@@ -1,5 +1,5 @@
 //! Multi-parcel redevelopment, weather, and persistent disaster effects.
-use super::daily::{CLINIC, FIRE, POLICE, roll};
+use super::daily::{CLINIC, FIRE, POLICE, WARD, roll};
 use super::*;
 
 pub(super) fn runoff_hash(x: u32, y: u32, salt: u32) -> f64 {
@@ -19,6 +19,19 @@ impl Town {
             .filter(|&i| !self.cells[i].kind.terrain() && self.anchor(i) == i)
             .collect();
         self.established.retain(|&i, _| self.sites.contains(&i));
+    }
+
+    /// T499 (L98981–82). How wet and how white the ground is. It dries and
+    /// melts some days after the last rain.
+    pub(crate) fn ground_weather(&self) -> (f64, f64) {
+        let after = |days: f64| (f64::from(self.recovery.rain) / days).min(1.);
+        if self.season() == 3 {
+            let blizzard = if self.hazard_days[8] > 0 { 0.82 } else { 0. };
+            (0., after(6.).max(blizzard))
+        } else {
+            let today = [0., 0.46, 0.82][usize::from(self.weather_code())];
+            (after(5.).max(today), 0.)
+        }
     }
 
     pub(super) fn tower_root(&self, i: usize) -> Option<usize> {
@@ -897,8 +910,9 @@ impl Town {
             if c.kind != Home {
                 continue;
             }
-            if s.coverage.get(&i).copied().unwrap_or(0) & CLINIC != 0 {
-                if self.ailments.contains(&i) && self.sequence.unit() < 0.5 {
+            let care = s.coverage.get(&i).copied().unwrap_or(0);
+            if care & CLINIC != 0 {
+                if self.ailments.contains(&i) && (care & WARD != 0 || self.sequence.unit() < 0.5) {
                     self.clear_illness(i);
                 }
             } else if !self.ailments.contains(&i)
@@ -922,6 +936,25 @@ impl Town {
 #[cfg(test)]
 mod timeline_tests {
     use super::*;
+
+    #[test]
+    fn the_ground_stays_wet_for_days_and_turns_white_in_winter() {
+        let mut t = Town::generate(72, 41021, 1);
+        let mut ground = |day: u32, weather: u8, rain: u8| {
+            (t.day, t.weather, t.recovery.rain) = (day, weather, rain);
+            t.ground_weather()
+        };
+        assert_eq!(ground(10, 0, 0), (0., 0.));
+        // Two days after a rain.
+        assert_eq!(ground(10, 0, 2), (0.4, 0.));
+        assert_eq!(ground(10, 1, 1), (0.46, 0.));
+        assert_eq!(ground(10, 3, 1), (0.82, 0.));
+        assert_eq!(ground(10, 1, 9), (1., 0.));
+        // The same days in winter.
+        assert_eq!(ground(310, 1, 3), (0., 0.5));
+        t.hazard_days[8] = 2;
+        assert_eq!(t.ground_weather(), (0., 0.82));
+    }
 
     #[test]
     fn t315_partial_revaluation_keeps_only_lots_outside_the_union() {

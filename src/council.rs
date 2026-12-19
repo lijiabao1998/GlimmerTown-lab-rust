@@ -11,6 +11,7 @@ mod contracts;
 mod panel;
 mod policy;
 mod programs;
+pub(crate) use policy::streets::survey as junctions;
 
 pub(crate) fn policy_index(name: &str) -> Option<u8> {
     programs::PROGRAMS
@@ -63,6 +64,12 @@ pub struct Effects {
     pub water_conserve: bool,
     pub eco_reg: bool,
     pub critical_reserve: bool,
+    pub reclaim: bool,
+    pub pretreat: bool,
+    pub sponge: bool,
+    /// Funding of fire, police, health and schools in tenths above or
+    /// below the normal level.
+    pub budget: [i8; 4],
     pub(crate) street_settings: [Option<(usize, policy::streets::Settings)>; 52],
 }
 
@@ -99,6 +106,10 @@ impl Default for Effects {
             water_conserve: false,
             eco_reg: false,
             critical_reserve: false,
+            reclaim: false,
+            pretreat: false,
+            sponge: false,
+            budget: [0; 4],
             street_settings: [None; 52],
         }
     }
@@ -136,6 +147,8 @@ pub struct Council {
     park_bonus: u8,
     riders: i32,
     trade_today: [i32; 2],
+    /// T294. Funding of the four services, in tenths above or below normal.
+    budget: [i8; 4],
     #[serde(skip)]
     pending_trade: Option<[i32; 2]>,
     #[serde(skip)]
@@ -277,6 +290,16 @@ impl Council {
 
     pub fn set_riders(&mut self, riders: i32) {
         self.riders = riders.max(0);
+    }
+
+    pub(crate) fn budget(&self) -> [i8; 4] {
+        self.budget
+    }
+    /// T294. More money widens the reach of a service, less money narrows it.
+    pub(crate) fn fund(&mut self, service: usize, step: i8, t: &mut Town) {
+        let level = &mut self.budget[service];
+        *level = level.saturating_add(step).clamp(-5, 5);
+        self.sync(t);
     }
 
     pub fn tick(&mut self, t: &mut Town, s: &Stats) {
@@ -422,6 +445,7 @@ impl Council {
             _ => {}
         }
         self.apply_plans(&mut e);
+        e.budget = self.budget;
         for (slot, (&i, &settings)) in e.street_settings.iter_mut().zip(&self.junctions) {
             *slot = Some((i, settings));
         }
@@ -445,6 +469,7 @@ impl Council {
             && self.population >= 0
             && self.riders >= 0
             && self.trade_today.iter().all(|&value| value >= 0)
+            && self.budget.iter().all(|level| (-5..=5).contains(level))
             && self.valid_commission()
             && self.valid_plans()
             && self.history.len() <= 32

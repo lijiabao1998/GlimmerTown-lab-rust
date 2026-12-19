@@ -122,7 +122,10 @@ struct Lab {
     steel364: Option<f64>,
     cev: Option<extras::Event>,
     aim: Option<u8>,
+    #[serde(rename = "aiR")]
+    reach: Option<usize>,
     aiv470: Option<extras::Mayor>,
+    sb: Option<transit::Table<f64, 8>>,
     sc: Option<extras::Campaign>,
     egoal: Option<extras::Custom>,
     riot: Option<extras::Exposure>,
@@ -157,6 +160,16 @@ struct Lab {
     udl475: Option<String>,
     fly475: Option<String>,
     ix475: Option<String>,
+    pwr471: Option<Charge>,
+}
+
+/// The services with a budget, in the order of the council's own list.
+const SERVICES: [&str; 4] = ["fire", "police", "health", "edu"];
+
+// [battery tile, stored energy]
+#[derive(Deserialize)]
+struct Charge {
+    s: Limited<(usize, f64), 1_000_000>,
 }
 
 // [tile index, web building code, level, artwork, age, fire/size?, density?, wealth?]
@@ -520,11 +533,15 @@ impl Lab {
         town.market.best_stars = self.star.unwrap_or_default();
         town.restore_rank(i32::from(self.rk.unwrap_or_default()) + 1);
         if let Some([days, amount]) = self.ln {
-            if matches!((days, amount), (1..=20, 120) | (1..=40, 150)) {
+            if matches!((days, amount), (1..=30, 40..=120) | (1..=40, 150)) {
                 town.restore_loan(days, amount);
             } else {
                 town.events.push("Lab 的特殊貸款未匯入".into());
             }
+        }
+        if let Some(saved) = &self.pwr471 {
+            let sound = |q: &&(usize, f64)| q.0 < len && (0.0..=440.).contains(&q.1);
+            town.batteries = saved.s.0.iter().filter(sound).copied().collect();
         }
         town.events.push(format!(
             "Lab 配置匯入：還原高樓 {towers} 棟，略過建設 {skipped} 項、附屬設施 {skipped_layers} 項"
@@ -592,6 +609,11 @@ impl Lab {
         }
         Ok(skipped)
     }
+}
+
+/// The buildings with a number in the original's saves.
+pub(crate) fn numbered() -> impl Iterator<Item = (usize, &'static str)> {
+    PROJECTS.iter().copied()
 }
 
 // The serialized building numbers are stable identifiers, not catalog offsets.
@@ -725,6 +747,23 @@ mod tests {
         town.place(22, Kind::Clear).unwrap();
         assert_eq!(town.cells[22].kind, Kind::Water);
         assert!(town.validate());
+    }
+
+    #[test]
+    fn a_small_loan_comes_along_and_an_unknown_one_is_reported() {
+        let load = |days: i32, amount: i32| {
+            let mut input = city();
+            input["ln"] = json!([days, amount]);
+            let t = parse(&input.to_string()).unwrap().town;
+            (t.debt, t.events.iter().any(|e| e.contains("特殊貸款")))
+        };
+        assert_eq!(load(30, 40), (1200, false));
+        assert_eq!(load(7, 52), (364, false));
+        assert_eq!(load(40, 150), (6000, false));
+        // Longer than a month, or an amount that no loan has.
+        for (days, amount) in [(31, 40), (41, 150), (12, 130), (12, 39)] {
+            assert_eq!(load(days, amount), (0, true), "{days} × {amount}");
+        }
     }
 
     #[test]
@@ -946,6 +985,46 @@ mod tests {
         assert_eq!(recorded[&insurance], 32);
         assert_eq!(recorded["0"], 44);
         assert_eq!(recorded.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_mayor_of_a_web_city_keeps_the_orders_of_the_player() {
+        use crate::sim::mayor::{Autonomy, Profile};
+        let mut v = city();
+        let office = |v: &serde_json::Value| {
+            let s = parse(&v.to_string()).unwrap();
+            assert!(s.valid());
+            let m = &s.town.mayor;
+            let desk = serde_json::to_value(m).unwrap();
+            let budget = s.council.budget();
+            (s.automation.on, m.autonomy, m.profile, budget, desk)
+        };
+        let (on, level, profile, budget, _) = office(&v);
+        assert!(!on);
+        assert_eq!((level, profile), (Autonomy::Full, Profile::Balanced));
+        assert_eq!(budget, [0; 4]);
+        v["aim"] = json!(1);
+        v["aiR"] = json!(24);
+        v["sb"] = json!({"police":1.2,"fire":0.9,"health":1,"edu":9.5});
+        v["aiv470"] = json!({"a":"co","p":"livability","m":"growth",
+            "dn":{"metro-line":150,"smr":120,"stadium":70,"nothing":130},
+            "bl":{"edu":80,"fire":999},"fb":{"l":{"tool:nuclear":101,"policy:curfew":95}}});
+        let (on, level, profile, budget, desk) = office(&v);
+        assert!(on);
+        assert_eq!((level, profile), (Autonomy::Shared, Profile::Livability));
+        assert_eq!(budget, [-1, 2, 0, 5]);
+        assert_eq!(desk["radius"], 24);
+        assert_eq!(desk["denials"], json!({"metrort":150,"smr":120}));
+        assert_eq!(desk["locks"], json!({"nuclear":101}));
+        assert_eq!(desk["funded"], json!([87, 0, 0, 80]));
+        for (code, want) in [
+            ("advisor", Autonomy::Advisor),
+            ("auto", Autonomy::Full),
+            ("later", Autonomy::Advisor),
+        ] {
+            v["aiv470"] = json!({"a":code});
+            assert_eq!(office(&v).1, want);
+        }
     }
 
     #[test]

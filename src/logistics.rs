@@ -1,8 +1,10 @@
 //! Temporary Lab experiments. The only city in this module is a private,
 //! seeded sandbox. No live Town, random generator or save handle is accepted.
 use crate::{
+    archive::State,
     canvas::{Canvas, Type},
     catalog,
+    game::{Game, Page},
     life::Life,
     sim::{Cell, Kind, Town},
 };
@@ -447,21 +449,25 @@ struct Survey {
     before: Snapshot,
     after: Snapshot,
 }
+/// Sixty days under the automatic mayor, in a game of its own. A default game
+/// cannot reach the player's slots.
+fn sixty_days() -> State {
+    let mut state = State::new(Town::generate(108, SEED, 1));
+    state.automation.on = true;
+    let mut g = Game::default();
+    g.replace(state);
+    g.page = Page::City;
+    for _ in 0..60 {
+        g.tick(0.9);
+    }
+    g.state
+}
 impl Survey {
     fn run() -> Check<(Fixture, Self)> {
-        let mut town = Town::generate(108, SEED, 1);
-        let mut control = town.clone();
-        let mut residents = Life::default();
-        for _ in 0..60 {
-            town.tick();
-            town.mayor();
-            control.tick();
-            control.mayor();
-            residents.tick(&town, &town.stats());
-        }
-        let rows = trips(&residents);
-        let before = snapshot(&town, &control)?;
-        let mut test = Fixture::new(town)?;
+        let (study, control) = (sixty_days(), sixty_days());
+        let rows = trips(&study.life);
+        let before = snapshot(&study.town, &control.town)?;
+        let mut test = Fixture::new(study.town)?;
         // The two city copies receive the same construction and track edits.
         // Only one dispatches any cargo. Compare complete serialized state.
         let mut other = test.town.clone();

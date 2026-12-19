@@ -78,7 +78,7 @@ impl Life {
                 (p.id, p.at(i), p.at(i + 1), p.motion.distance.fract())
             })
     }
-    pub(super) fn reroute(&mut self, t: &Town, s: &Stats) {
+    pub(crate) fn reroute(&mut self, t: &Town, s: &Stats) {
         for p in &mut self.people {
             let Some(w) = p.work else {
                 p.motion = Motion::default();

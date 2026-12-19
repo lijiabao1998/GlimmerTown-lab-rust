@@ -830,9 +830,17 @@ fn smoke_run(mut smoke: ResMut<Smoke>, mut session: ResMut<Session>, mut command
             click(g, Open(Page::Economy));
         }
         126 => capture("economy"),
-        133 => {
-            assert_eq!(smoke.captures, 12);
-            println!("SMOKE 12 rendered frames verified");
+        129 => {
+            g.apply(Back);
+            if phone {
+                click(g, Open(Page::More));
+            }
+            click(g, Open(Page::Mayor));
+        }
+        136 => capture("office"),
+        143 => {
+            assert_eq!(smoke.captures, 13);
+            println!("SMOKE 13 rendered frames verified");
             commands.write_message(AppExit::Success);
         }
         _ => {}

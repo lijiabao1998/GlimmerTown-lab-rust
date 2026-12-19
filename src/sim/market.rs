@@ -11,14 +11,14 @@ mod growth;
 mod households;
 
 // Morning observations are consumed after the district capability survey.
-pub(super) type PayRow = (usize, i32, f64, f64);
-pub(super) type Payroll = Vec<PayRow>;
-const FOOD: usize = 0;
-const GOODS: usize = 1;
-const FUEL: usize = 2;
-const STEEL: usize = 3;
-const GAS: usize = 4;
-const RAW: usize = 5;
+pub(in crate::sim) type PayRow = (usize, i32, f64, f64);
+pub(in crate::sim) type Payroll = Vec<PayRow>;
+pub(in crate::sim) const FOOD: usize = 0;
+pub(in crate::sim) const GOODS: usize = 1;
+pub(in crate::sim) const FUEL: usize = 2;
+pub(in crate::sim) const STEEL: usize = 3;
+pub(in crate::sim) const GAS: usize = 4;
+pub(in crate::sim) const RAW: usize = 5;
 const BUY: [f64; 6] = [1.35, 2.8, 2.55, 3.20, 1.45, 1.75];
 const SELL: [f64; 6] = [1.05, 2.35, 2., 2.55, 1.10, 1.20];
 
@@ -312,9 +312,15 @@ pub struct MarketReport {
     pub(crate) night_activity: Option<f64>,
     pub(super) access_snapshot: BTreeMap<usize, [u8; 5]>,
     pub(super) parking_snapshot: BTreeMap<usize, u8>,
+    pub(super) place_snapshot: BTreeMap<usize, [f64; 2]>,
     pub public_staff_fill: Option<f64>,
+    /// Share of its seats and beds that each public building had staff for
+    /// last night. The morning's trips go by it (L103398).
+    pub(crate) civic_places: BTreeMap<usize, f64>,
     pub indicators: Option<[f64; 4]>,
     pub active_positions: BTreeMap<usize, f64>,
+    /// Posts open today in each public building (T495).
+    pub public_posts: BTreeMap<usize, f64>,
     pub residents: BTreeMap<usize, i32>,
     pub rating: Option<u8>,
     pub transport_balance: f64,
@@ -348,6 +354,46 @@ pub struct MarketReport {
     pub housing_signal: f64,
     pub(super) industry_jobs: i32,
     pub(super) commerce_jobs: i32,
+    /// The closing figures behind the mayor's list of problems.
+    pub(in crate::sim) desk: Figures,
+}
+
+/// Quantities that the city report only shows as ratios.
+#[derive(Clone, Debug, Default)]
+pub(in crate::sim) struct Figures {
+    /// Food grown today, without earlier orders.
+    pub harvest: i32,
+    /// Demand and local output of each commodity.
+    pub wanted: [f64; 6],
+    pub made: [f64; 6],
+    /// Homes that people with low incomes still need (T488).
+    pub social_need: f64,
+    /// Firms, the posts they could offer and the staff they have (T489).
+    pub firms: usize,
+    pub posts: i32,
+    pub staff: f64,
+    pub use_rate: f64,
+    /// The weakest firm waits for streets, power, water or freight.
+    pub works_first: bool,
+    /// Pulse of the economy and strain on households (T490).
+    pub pulse: f64,
+    pub strain: f64,
+}
+
+/// The firm furthest below its capacity: utilization, idle posts, root and
+/// whether a public work holds it back.
+type Weakest = Option<(f64, f64, usize, bool)>;
+fn weaker(now: &mut Weakest, next: (f64, f64, usize, bool)) {
+    let lower = now.is_none_or(|old| {
+        next.0
+            .total_cmp(&old.0)
+            .then(old.1.total_cmp(&next.1))
+            .then(next.2.cmp(&old.2))
+            .is_lt()
+    });
+    if lower {
+        *now = Some(next);
+    }
 }
 
 // Native save additionally retains the causal one-day lag, so loading a
@@ -358,12 +404,14 @@ pub struct MarketState {
     pub(super) neighbours: BTreeMap<usize, comfort::Neighbourhood>,
     pub(super) night_mood: f64,
     pub(crate) safety_last_night: Option<f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    civic_places: BTreeMap<usize, f64>,
     firms: firm::Firms,
     household: households::Households,
     pub milestones: u8,
     pub best_stars: u8,
     pub plots: BTreeMap<usize, (u8, u8)>,
-    pub(super) housing_demands: [f64; 4],
+    pub(in crate::sim) housing_demands: [f64; 4],
     // T512. The previous close stores option values in ten-thousandths.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     site_options: BTreeMap<usize, u16>,
@@ -382,7 +430,7 @@ pub struct MarketState {
     steel_fraction: f64,
     ships: i32,
     progress: f64,
-    population: i32,
+    pub(in crate::sim) population: i32,
     visitors: i32,
     happiness: f64,
     pub(super) ready: bool,
@@ -394,6 +442,8 @@ pub struct MarketState {
     export_signal: f64,
     multiplier: f64,
     supply: [f64; 6],
+    /// Share of the gas demand that yesterday's wells and imports met.
+    gas_flow: f64,
     employment: f64,
     logistics: f64,
     goods_flow: f64,
@@ -412,6 +462,7 @@ impl Default for MarketState {
             neighbours: Default::default(),
             night_mood: 0.,
             safety_last_night: None,
+            civic_places: BTreeMap::new(),
             firms: Default::default(),
             household: Default::default(),
             milestones: 0,
@@ -446,6 +497,7 @@ impl Default for MarketState {
             export_signal: 0.,
             multiplier: 1.,
             supply: [1.; 6],
+            gas_flow: 1.,
             employment: 1.,
             logistics: 1.,
             goods_flow: 0.,
@@ -461,6 +513,18 @@ impl Default for MarketState {
     }
 }
 impl MarketState {
+    /// A grant sets the purse to whole dollars.
+    pub(in crate::sim) fn drop_cents(&mut self) {
+        self.remainder = 0.;
+    }
+    /// The gas turbines can only burn what arrives (T482).
+    pub(in crate::sim) fn gas_supply(&self) -> f64 {
+        self.gas_flow
+    }
+    /// Something is left in the ground below that well or mine.
+    pub(in crate::sim) fn deposit_left(&self, i: usize) -> bool {
+        self.extracted.get(&i).is_none_or(|&n| n < 240)
+    }
     // L74702, L93729–34 and L93747–76. Population pays one step per
     // settlement. Stars pay the new rating, not the difference in ratings.
     pub(super) fn balance(&mut self, t: &Town, s: &Stats, opened: &[usize], accounts: &[PayRow]) {
@@ -573,6 +637,10 @@ impl MarketState {
                 .safety_last_night
                 .is_none_or(|x| (0.0..=1.0).contains(&x))
             && (-0.012..=0.014).contains(&self.night_mood)
+            && self
+                .civic_places
+                .iter()
+                .all(|(&i, q)| i < 1_000_000 && (0.0..=1.14).contains(q))
             && self.household.valid()
             && self
                 .site_options
@@ -591,6 +659,7 @@ impl MarketState {
                 .housing_demands
                 .iter()
                 .all(|v| (-1.0..=1.0).contains(v))
+            && (0.0..=1.).contains(&self.gas_flow)
             && (0.0..=1e9).contains(&self.supplies)
             && (0..=100_000_000).contains(&self.trade_capacity)
             && (0..=self.trade_capacity).contains(&self.remaining)
@@ -753,6 +822,97 @@ fn public_jobs(id: &str) -> i32 {
         _ => 0,
     }
 }
+fn retailer(e: &catalog::Entry) -> bool {
+    e.class == Class::Commerce && !matches!(e.id, "market" | "tradepost")
+        || e.id == "workersCornerShop"
+}
+fn enterprise(e: &catalog::Entry) -> bool {
+    retailer(e) || PROCESS.contains(&e.id) || LOGISTICS.contains(&e.id)
+}
+
+// L103231–33 (T491). Posts that the daily dispatch can trace to a building.
+fn public_posts(id: &str) -> i32 {
+    match id {
+        "fire" | "school" | "wstation" => 8,
+        "police" | "prison" | "theater" | "tennisCourt" => 10,
+        "hospital" | "airport" | "botanical" | "civiccenter" | "waterTreatment" => 18,
+        "clinic" | "library" | "policeBox" | "kindergarten" | "seniorCenter" | "vetclinic"
+        | "sewerLift" | "detentionBasin" | "constructedWetland" | "valveStation" => 4,
+        "post" | "groundwater" | "serviceReservoir" | "utilityPortal" => 5,
+        "station" | "fireStation2" | "museum" | "playground" => 12,
+        "tramStation" | "ambulance" | "cinema" | "riverIntake" => 6,
+        "university" | "zoo" | "civichall" | "fireHQ" => 20,
+        "aquarium" | "court" | "highschool" | "basketballCourt" | "reclaimedWater" => 14,
+        "amuse" | "advancedSewage" => 24,
+        "grandlib" | "edwardianLibrary" => 16,
+        "convention" => 35,
+        "institute" => 22,
+        "megahosp" => 28,
+        "grandStation" | "hsrStation" => 30,
+        "sportsComplex" => 40,
+        "unicampus" | "cultureComplex" => 70,
+        "megaport" => 60,
+        "substation" | "boosterStation" | "distSubstation" => 3,
+        "switchingStation" => 2,
+        "grandMedical" => 85,
+        "adminCampus" => 120,
+        "researchCampus" => 140,
+        _ => 0,
+    }
+}
+
+/// T495 (L103380–94). Public buildings offer fewer posts when they have
+/// no street or damaged equipment. Covered area is a separate matter.
+#[derive(Clone, Default)]
+struct Workforce {
+    /// Positions in the city's payroll table.
+    listed: i32,
+    /// Root, posts and the share that can work today.
+    posts: Vec<(usize, i32, f64)>,
+    /// Share of the seats and beds that a full staff could look after.
+    places: BTreeMap<usize, f64>,
+}
+impl Workforce {
+    fn add(&mut self, t: &Town, i: usize, id: &str, jobs: i32, equipment: f64) {
+        self.listed += jobs;
+        let n = public_posts(id);
+        if n == 0 {
+            return;
+        }
+        let open = equipment * t.street_share(i);
+        self.posts.push((i, n, open * t.staff_appeal(id)));
+        self.places.insert(i, open * t.service_places(id));
+    }
+    /// Positions open today by building, and those without an address.
+    fn open(&self) -> (BTreeMap<usize, f64>, f64) {
+        let raw = self.posts.iter().map(|q| q.1).sum::<i32>();
+        let mapped = raw.min(self.listed);
+        let scale = if raw > 0 {
+            f64::from(mapped) / f64::from(raw)
+        } else {
+            0.
+        };
+        let active = self
+            .posts
+            .iter()
+            .map(|&(i, n, share)| (i, f64::from(n) * scale * share))
+            .collect();
+        (active, f64::from(self.listed - mapped))
+    }
+}
+impl Town {
+    // L103387. An incident closes the building. One without a usable
+    // street keeps only part of its staff.
+    pub(crate) fn street_share(&self, i: usize) -> f64 {
+        if self.tax_suspended(i) {
+            return 0.;
+        }
+        let road = footprint(i, self.n, self.cells[i].kind.size())
+            .flat_map(|j| adjacent(j, self.n))
+            .any(|j| self.cells[j].kind.is_road() && !self.road_closed(j));
+        if road { 1. } else { 0.42 }
+    }
+}
 const LOGISTICS: [&str; 12] = [
     "warehouse",
     "freight",
@@ -779,19 +939,13 @@ const PROCESS: [&str; 9] = [
     "shipyard",
 ];
 // L76443–69. Inputs to enterprises come from yesterday's closing ledger.
-fn positions(t: &Town, i: usize, id: &str, n: i32, water: f64) -> i32 {
+fn conditions(t: &Town, id: &str) -> [f64; 3] {
     let s = &t.market;
-    let damage = f64::from(t.availability(i));
-    // L76448: an active fire stops the enterprise, not its power line.
-    if damage <= 0.02 || t.tax_suspended(i) {
-        return 0;
-    }
     let pp = s.purchase.clamp(0.45, 1.45);
     let flow = s.supply;
     let logistics = s.logistics.clamp(0.35, 1.12);
-    let shipping = LOGISTICS.contains(&id);
     let industrial = PROCESS.contains(&id) || id == "factory";
-    let (input, access, market) = if shipping {
+    let (input, access, market) = if LOGISTICS.contains(&id) {
         let usage = if s.trade_capacity > 0 {
             1. - s.remaining as f64 / s.trade_capacity as f64
         } else {
@@ -854,7 +1008,18 @@ fn positions(t: &Town, i: usize, id: &str, n: i32, water: f64) -> i32 {
             (0.36 + 0.36 * pp + 0.28 * sales).clamp(0.42, 1.),
         )
     };
-    let access = sat(access);
+    [input, sat(access), market]
+}
+fn positions(t: &Town, i: usize, id: &str, n: i32, water: f64) -> i32 {
+    let s = &t.market;
+    let damage = f64::from(t.availability(i));
+    // L76448: an active fire stops the enterprise, not its power line.
+    if damage <= 0.02 || t.tax_suspended(i) {
+        return 0;
+    }
+    let shipping = LOGISTICS.contains(&id);
+    let industrial = PROCESS.contains(&id) || id == "factory";
+    let [input, access, market] = conditions(t, id);
     let mix = 0.30 * input + 0.28 * access + 0.28 * market + 0.14 * water;
     let weak = input.min(access).min(market).min(water);
     let mut opening = sat(damage
@@ -922,13 +1087,12 @@ pub(super) fn road_class(t: &Town, i: usize, r: usize) -> u8 {
         .unwrap_or(0)
 }
 // L90687–96. Dynamic congestion follows the clamped static assessment.
-pub(super) fn land_at(
+pub(in crate::sim) fn land_at(
     t: &Town,
     i: usize,
-    coverage: &HashMap<usize, u8>,
+    coverage: &HashMap<usize, u32>,
     fumes: &HashMap<usize, u8>,
 ) -> f64 {
-    let flags = coverage.get(&i).copied().unwrap_or_default();
     let incidents = if t.recovery.crime.is_empty() {
         0
     } else {
@@ -936,18 +1100,23 @@ pub(super) fn land_at(
             .filter(|j| t.recovery.crime.contains(j))
             .count()
     };
-    let pollution = f64::from(
-        t.recovery
-            .assessed_pollution
-            .get(&i)
-            .or_else(|| fumes.get(&i))
-            .copied()
-            .unwrap_or_default(),
-    );
-    ((128. + 8. * f64::from(flags.count_ones()) - 1.20 * pollution - 10. * incidents as f64)
+    let air = t
+        .recovery
+        .assessed_pollution
+        .get(&i)
+        .or_else(|| fumes.get(&i))
+        .copied()
+        .unwrap_or_default();
+    let mask = coverage.get(&i).copied().unwrap_or_default();
+    land_value(mask, air, incidents, t.congestion(i))
+}
+/// Services around, pollution, crimes nearby and roads that jam.
+pub(super) fn land_value(mask: u32, air: u8, crimes: usize, jams: u32) -> f64 {
+    let services = f64::from(super::daily::land_services(mask));
+    ((128. + 8. * services - 1.20 * f64::from(air) - 10. * crimes as f64)
         .clamp(0., 255.)
         .floor() // Uint8 static field
-        - (12. * f64::from(t.congestion(i))).min(50.))
+        - (12. * f64::from(jams)).min(50.))
     .max(0.)
 }
 
@@ -1008,9 +1177,20 @@ fn housing_profile(t: &Town, i: usize, cap: i32) -> (usize, i32, f64) {
     };
     (band, cap, wealth)
 }
+impl Town {
+    /// How full the homes of this kind are. Other buildings count as full.
+    pub(in crate::sim) fn lived_in(&self, i: usize) -> f64 {
+        let k = self.cells[i].kind;
+        if k == Home || k.id() == "socialHousing" {
+            self.market.occ[housing_profile(self, i, 1).0]
+        } else {
+            1.
+        }
+    }
+}
 const HOUSING_COST: [f64; 4] = [1.30, 1., 0.74, 0.50];
 impl Housing {
-    fn assess(&mut self, t: &Town, coverage: &HashMap<usize, u8>, fumes: &HashMap<usize, u8>) {
+    fn assess(&mut self, t: &Town, coverage: &HashMap<usize, u32>, fumes: &HashMap<usize, u8>) {
         for &(i, raw, eligible) in &self.roots {
             let (band, cap, _) = housing_profile(t, i, raw);
             let n = f64::from(cap);
@@ -1084,7 +1264,7 @@ impl Housing {
             self.adjustment -= f64::from(residents) * if band == 3 { 0.4 } else { 1. };
         } else if t.cells[i].kind == Home && !t.towers.contains_key(&i) {
             let we = t.market.plots.get(&i).map_or(1, |p| p.1 as usize);
-            self.values.push((i, residents, [0.60, 1., 1.50][we]));
+            self.values.push((i, residents, daily::WEALTH[we]));
         } else if t.cells[i].kind.id() == "britishTerrace" {
             self.values.push((i, residents, 1.));
         }
@@ -1113,6 +1293,7 @@ impl Housing {
             * (1. - next.affordability[2] * 0.45).clamp(0., 0.8))
         .round();
         let shortage = (need - self.bands[3].effective).max(0.);
+        r.desk.social_need = shortage;
         score[3] = sample(signal(score[3] + shortage / prior.max(100.)));
         let total = self.bands.iter().map(|b| b.effective).sum::<f64>();
         let affordability = living / weight;
@@ -1137,13 +1318,17 @@ pub(super) struct Census {
     roads: i32,
     industry: i32,
     commerce: i32,
-    public: i32,
+    staff: Workforce,
     firms: Vec<(&'static str, usize, i32, i32)>,
+    /// Firms whose water falls short, with the share they get.
+    parched: HashMap<usize, f64>,
     buildings: BTreeMap<&'static str, f64>,
     housing: Housing,
     residential_base: Vec<(usize, usize, f64)>,
     resources: Vec<(usize, u16)>,
     construction: Vec<usize>,
+    /// What the gas turbines delivered over the day.
+    pub(super) burned: f64,
 }
 impl Census {
     // L93254–56, L76484–86 and L93605–10. New zones enter the tax roll
@@ -1162,7 +1347,13 @@ impl Census {
         }
     }
 
-    pub(super) fn opening_tax(t: &Town, s: &Stats, lots: &[usize], rates: [f64; 3]) -> [f64; 3] {
+    pub(super) fn opening_tax(
+        t: &Town,
+        s: &Stats,
+        lots: &[usize],
+        ailing: &[usize],
+        rates: [f64; 3],
+    ) -> [f64; 3] {
         let mut sites = Self::default();
         let mut capacity = [0.; 3];
         let mut homes = s.market.taxes[0];
@@ -1178,6 +1369,13 @@ impl Census {
                 Shop | Office => capacity[1] += 5. * shop_location(t, i),
                 Factory => capacity[2] += 7.,
                 _ => {}
+            }
+        }
+        for &i in ailing {
+            let c = t.cells[i];
+            if c.kind == Home && !t.tax_suspended(i) && !t.towers.contains_key(&i) {
+                let cap = [0, 8, 22, 54][usize::from(c.level)];
+                sites.housing.add(t, i, cap, t.market.occ);
             }
         }
         for &(i, residents, wealth) in &sites.housing.values {
@@ -1211,7 +1409,7 @@ impl Census {
     pub(super) fn populate(
         &mut self,
         t: &Town,
-        coverage: &HashMap<usize, u8>,
+        coverage: &HashMap<usize, u32>,
         fumes: &HashMap<usize, u8>,
         closing: bool,
     ) -> i32 {
@@ -1248,6 +1446,15 @@ impl Census {
             && e.class == Class::Housing
         {
             self.housing.roots.push((i, e.value, false));
+        }
+        if let Some(e) = k.entry()
+            && !enterprise(e)
+        {
+            let activity = f64::from(t.availability(i));
+            let jobs = public_jobs(e.id).max(if e.class == Class::Office { e.value } else { 0 });
+            // L103387. A dark building keeps its emergency shift.
+            let light = if powered { 1. } else { 0.3 };
+            self.staff.add(t, i, e.id, jobs, activity * light);
         }
         if !powered {
             return;
@@ -1305,30 +1512,25 @@ impl Census {
                     "workersCornerShop" => n = 4,
                     _ => {}
                 }
-                let is_shop = e.class == Class::Commerce && !matches!(e.id, "market" | "tradepost")
-                    || e.id == "workersCornerShop";
-                if !is_shop && !PROCESS.contains(&e.id) && !LOGISTICS.contains(&e.id) {
-                    self.public += (f64::from(public_jobs(e.id).max(if e.class == Class::Office {
-                        e.value
-                    } else {
-                        0
-                    })) * activity)
-                        .round() as i32;
+                if !enterprise(e) {
                     return;
                 }
                 if !watered {
-                    water = if is_shop { 0.70 } else { 0.34 }
+                    water = if retailer(e) { 0.70 } else { 0.34 }
                 }
                 (e.id, n)
             }
             _ => return,
         };
+        if water < 1. {
+            self.parched.insert(i, water);
+        }
         self.firms.push((id, i, n, positions(t, i, id, n, water)));
     }
     pub(super) fn land_taxes(
         &mut self,
         t: &Town,
-        coverage: &HashMap<usize, u8>,
+        coverage: &HashMap<usize, u32>,
         fumes: &HashMap<usize, u8>,
     ) {
         // L90687–93, L93607. Per-household taxable wealth and assessed land.
@@ -1368,7 +1570,9 @@ impl Census {
         let mut potential = self.firms.iter().map(|row| row.2).sum::<i32>();
         let mut utilization_weight = 0.;
         let active = self.firms.iter().map(|row| row.3).sum::<i32>();
-        let jobs = self.public + active;
+        let (posts, elsewhere) = self.staff.open();
+        let public = (posts.values().sum::<f64>() + elsewhere).round() as i32;
+        let jobs = public + active;
         let workers = (pop as f64 * 0.60).round();
         let fill = rate(workers, jobs as f64);
         let mut staff = 0.;
@@ -1377,6 +1581,7 @@ impl Census {
         let mut totals: BTreeMap<&str, (i32, f64)> = BTreeMap::new();
         let (mut custom, mut tax_c, mut tax_i) = (0., 0., 0.);
         let mut large = 0.;
+        let mut weakest = None;
         for &(id, root, n, open) in &self.firms {
             r.active_positions.insert(root, f64::from(open));
             let accessible = t.access_jobs.get(&root).copied().unwrap_or(1.);
@@ -1393,6 +1598,8 @@ impl Census {
             let utilization = fix(rate(employed, n as f64), 1e4);
             let taxable = n as f64 * utilization;
             utilization_weight += taxable;
+            let idle = f64::from(n) - employed;
+            weaker(&mut weakest, (utilization, idle, root, open == 0));
             if matches!(t.cells[root].kind, Factory | Shop | Office) {
                 accounts.push((root, n, employed, utilization));
             }
@@ -1422,13 +1629,53 @@ impl Census {
             }
         }
         // L76479–82: apportion active positions, then fill the public remainder.
-        let public_employed = (workers - staff).clamp(0., self.public as f64);
+        // L103397–404. Posts that nobody can reach stay empty once the
+        // opening fortnight is over. The rounded plan caps the payroll.
+        let reach = |i: &usize| {
+            if t.mobility_grace > 0 {
+                1.
+            } else {
+                t.access_jobs.get(i).copied().unwrap_or(1.)
+            }
+        };
+        let wanted = posts.iter().map(|(i, &n)| n * reach(i)).sum::<f64>() + elsewhere;
+        let share = rate((workers - staff).max(0.), wanted);
+        r.civic_places.clone_from(&prev.civic_places);
+        next.civic_places = self
+            .staff
+            .places
+            .iter()
+            .map(|(&i, &q)| (i, fix((q * reach(&i) * share).clamp(0., 1.14), 1e4)))
+            .collect();
+        let public_employed = wanted.min((workers - staff).max(0.)).min(f64::from(public));
+        r.public_posts = posts;
         let employed = staff.min(workers) + public_employed;
         // L76482, L103411. An empty, settled public sector is fully staffed.
         r.public_staff_fill = Some(fix(
-            rate(fix(public_employed, 100.), self.public as f64),
+            rate(fix(public_employed, 100.), f64::from(public)),
             1e4,
         ));
+        if let Some((_, _, root, works)) = &mut weakest
+            && !*works
+            && let Some(firm) = self.firms.iter().find(|q| q.1 == *root)
+        {
+            // L76478. The lowest factor, the first of equals.
+            let [input, freight, market] = conditions(t, firm.0).map(sample);
+            let water = self.parched.get(root).copied().unwrap_or(1.);
+            let labor = fill.min(t.access_jobs.get(root).copied().unwrap_or(1.));
+            let mut low = (water, true);
+            for (v, is_work) in [
+                (input, false),
+                (freight, true),
+                (market, false),
+                (labor, false),
+            ] {
+                if v < low.0 {
+                    low = (v, is_work);
+                }
+            }
+            *works = low.1;
+        }
         r.workers = (workers as i32).max(1);
         r.employed = fix(employed, 100.);
         r.vacancies = fix((jobs as f64 - employed).max(0.), 100.);
@@ -1585,6 +1832,7 @@ impl Census {
             * if t.hazard_days[7] > 0 { 0.5 } else { 1. })
         .round()
             + prev.ordered_food as f64;
+        r.desk.harvest = (food - f64::from(prev.ordered_food)) as i32;
         next.ordered_food = 0;
         let meals = ((pop + 9) / 10 + (visitors + 159) / 160) as f64;
         let mut surplus = (food - meals).max(0.);
@@ -1597,7 +1845,7 @@ impl Census {
         let over = if meals > 0. { sat(surplus / meals) } else { 0. };
         let price_food = (ext[FOOD] * (1. + (1. - fed) * 0.32 - over * 0.08)).clamp(0.70, 1.80);
         let gas = count("gaswell") * 8.;
-        let gas_need = fert * 3. + kitchen * 2. + plant;
+        let gas_need = fert * 3. + kitchen * 2. + plant + (self.burned * 0.035).ceil();
         r.imports[GAS] = partners.buy(&mut pool, GAS, gas_need - gas);
         let gas_ratio = rate(gas + r.imports[GAS] as f64, gas_need);
         next.fertilizer = (fert * 6. * gas_ratio).round() > 0.;
@@ -1781,6 +2029,22 @@ impl Census {
             rate(used + supply_extra, input + optional),
         ]
         .map(sample);
+        r.desk.wanted = [
+            meals,
+            need,
+            fuel_need,
+            shipyard + build,
+            gas_need,
+            input + optional,
+        ];
+        r.desk.made = [
+            food,
+            f64::from(r.goods_made),
+            made_fuel,
+            made_steel,
+            gas,
+            oil + ore - made_fuel - made_steel,
+        ];
         r.local = [
             price_food,
             price_goods,
@@ -1810,6 +2074,7 @@ impl Census {
         next.multiplier = sample(multiplier);
         next.logistics = r.logistics;
         next.supply = r.supply;
+        next.gas_flow = gas_ratio;
         next.employment = r.employment;
         next.ready = true;
         next.partners = Partners::close(closing_day, r, ports, 2. * hub);
@@ -1890,7 +2155,18 @@ impl Census {
             potential += n;
             next.hiring.insert(i, (c.kind, 0));
             accounts.push((i, n, 0., 0.));
+            weaker(&mut weakest, (0., f64::from(n), i, true));
         }
+        r.desk.firms = accounts.len()
+            + self
+                .firms
+                .iter()
+                .filter(|q| !matches!(t.cells[q.1].kind, Factory | Shop | Office))
+                .count();
+        r.desk.posts = potential;
+        r.desk.staff = staff;
+        r.desk.use_rate = fix(rate(utilization_weight, potential as f64), 1e4);
+        r.desk.works_first = weakest.is_none_or(|w| w.3);
         accounts.sort_unstable_by_key(|a| a.0);
         Close {
             food_served_ratio: fed,
@@ -2098,6 +2374,8 @@ impl CycleInputs {
                 s.count = 0;
             }
         }
+        r.desk.pulse = pulse;
+        r.desk.strain = fix(stress, 1e4);
         r.indicators = Some([
             demand,
             production,
@@ -2125,6 +2403,27 @@ mod tests {
         assert_eq!(loaded.awards(900, 2), (1000, 0));
         assert_eq!(loaded.awards(900, 3), (1600, 0));
         assert_eq!(loaded.awards(900, 2), (0, 0));
+    }
+    #[test]
+    fn a_home_that_recovers_pays_tax_again_the_same_day() {
+        let mut t = Town::blank();
+        let i = 5 * t.n + 5;
+        t.cells[i] = Cell {
+            kind: Home,
+            level: 1,
+        };
+        t.sites.insert(i);
+        let s = t.stats();
+        let tax = |t: &Town| Census::opening_tax(t, &s, &[], &[i], [0.5, 1., 1.]);
+        assert_eq!(
+            Census::opening_tax(&t, &s, &[], &[], [0.5, 1., 1.]),
+            [0.; 3]
+        );
+        let [home, shop, works] = tax(&t);
+        assert!(home > 0. && shop == 0. && works == 0.);
+        // Still ill: nothing to pay.
+        t.ailments.insert(i);
+        assert_eq!(tax(&t), [0.; 3]);
     }
     #[test]
     fn t482_price_waves_and_trade_quota() {
@@ -2217,9 +2516,9 @@ mod tests {
             t.market.plots.insert(i, (2, 0));
             c.queue_home(&t, i, 8);
         }
-        let empty = HashMap::new();
-        let pop = c.populate(&t, &empty, &empty, true);
-        c.land_taxes(&t, &empty, &empty);
+        let (service, fumes) = (HashMap::new(), HashMap::new());
+        let pop = c.populate(&t, &service, &fumes, true);
+        c.land_taxes(&t, &service, &fumes);
         assert_eq!(pop, 30); // 7 * .928 rounds to 6 per home.
         let close = c.settle(&t, pop, 0, |_, _| 0.60, (0, 1., 0.25));
         assert!((close.state.occ[0] - 0.928).abs() < 1e-9);
@@ -2283,7 +2582,7 @@ mod tests {
         let mut c = Census::default();
         let empty = c.settle(&t, 0, 0, |_, _| 0.60, (0, 1., 0.25));
         assert_eq!(empty.report.public_staff_fill, Some(1.));
-        c.public = 8;
+        c.staff.listed = 8;
         c.firms.push(("factory", 0, 7, 4));
         // 10 residents -> 6 workers, two private employees, four public.
         let mut s = c.settle(&t, 10, 0, |_, _| 0.60, (0, 1., 0.25));

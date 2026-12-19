@@ -161,7 +161,7 @@ impl Ledger {
                 15,
                 MUTED,
                 if let Some(w) = r.work {
-                    format!("工作 {}    通勤 {} 格", xy(w, t.n), r.commute.len())
+                    format!("工作 {}    {}", xy(w, t.n), r.way(w, t.n))
                 } else if let Some(day) = r.departed {
                     format!("第 {day} 天結束紀錄")
                 } else {

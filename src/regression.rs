@@ -17,6 +17,7 @@ use crate::{
 };
 use std::path::Path;
 mod district;
+mod mayor;
 
 const N: usize = 72;
 

@@ -1099,3 +1099,54 @@ fn a06_saved_summer_drought_stops_at_autumn_with_days_remaining() {
     );
     assert_ne!(copy.weather, 4);
 }
+
+#[test]
+fn water_below_a_bridge_still_is_water_and_large_works_measure_from_their_corner() {
+    let n = 40;
+    let mut t = Town {
+        n,
+        cells: vec![Cell::flat(Grass); n * n],
+        cash: 900_000,
+        ..Town::default()
+    };
+    let lot = |id: &str| Project(catalog::find(id).unwrap());
+    let i = 20 * n + 20;
+    let fits = |t: &Town, i: usize, id: &str| t.check_site(i, lot(id), false).is_ok();
+    // A treatment plant between two bridges.
+    for j in [i - n, i - n + 1] {
+        t.cells[j] = Cell::flat(Water);
+    }
+    assert!(fits(&t, i, "sewage"));
+    t.place(i - n, Road).unwrap();
+    t.place(i - n + 1, Road).unwrap();
+    assert!(t.cells[i - n].kind == Road && fits(&t, i, "sewage"));
+    // L88709–18: two cells from the first cell of the lot, whatever its size.
+    let mut t = Town {
+        cells: vec![Cell::flat(Grass); n * n],
+        ..t
+    };
+    t.ground.clear();
+    t.sites.clear();
+    let size = lot("shipyard").size();
+    assert!(size > 1);
+    for y in 0..2 {
+        t.cells[(20 + y) * n + 20 + size + 1] = Cell::flat(Water);
+    }
+    assert!(!fits(&t, i, "shipyard"));
+    for y in 0..2 {
+        t.cells[(20 + y) * n + 18] = Cell::flat(Water);
+    }
+    assert!(fits(&t, i, "shipyard"));
+    // L88553: the four sides of a terminal, not its corners.
+    let i = 5 * n + 5;
+    let size = lot("bulkTerminal").size();
+    let corners = [i - n - 1, i - n + size, i + size * n - 1];
+    for j in corners.into_iter().chain([i + size * n + size]) {
+        t.cells[j] = Cell::flat(Water);
+    }
+    assert!(!fits(&t, i, "bulkTerminal"));
+    for x in 0..4 {
+        t.cells[i - n + x % size] = Cell::flat(Water);
+    }
+    assert_eq!(fits(&t, i, "bulkTerminal"), size >= 4);
+}

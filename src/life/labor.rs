@@ -1,6 +1,6 @@
 //! Daily block-level job matching (Lab 103312–25).
 //! Employment is capped separately by the market on the next day.
-use super::{BTreeMap, Graph, HashMap, Life, Services, Stats, Town, dist, parcels, width};
+use super::{BTreeMap, Graph, HashMap, Life, Services, Stats, Town, dist, parcels};
 
 fn smooth(t: &Town, previous: &BTreeMap<usize, f64>, root: usize, target: f64) -> f64 {
     let prev = t
@@ -26,8 +26,7 @@ fn top(v: &mut Vec<(usize, f64)>, n: usize) {
 }
 
 fn center(i: usize, n: usize) -> usize {
-    let w = width(n);
-    (i / n / w * w + w / 2).min(n - 1) * n + (i % n / w * w + w / 2).min(n - 1)
+    Town::mobility_center(i, n)
 }
 
 // L107280, 107425, 107797. Each wrapper clamps before the next
@@ -63,6 +62,10 @@ impl Life {
     }
     pub(crate) fn take_district_scores(&mut self) -> BTreeMap<usize, [u8; 5]> {
         std::mem::take(&mut self.network.district_scores)
+    }
+    /// L103262. Places in the schools, and in the other services, by district.
+    pub(crate) fn take_district_places(&mut self) -> BTreeMap<usize, [f64; 2]> {
+        std::mem::take(&mut self.network.district_places)
     }
     /// T491 composite opportunity score at each residential anchor.
     pub(crate) fn opportunity_scores(&self, t: &Town) -> BTreeMap<usize, u8> {
@@ -110,12 +113,14 @@ impl Life {
         self.network.parking_costs[1].clear();
         self.network.fare_trips = 0.;
         let jobs = &s.market.active_positions;
+        let posts = &s.market.public_posts;
         let previous = std::mem::take(&mut self.network.opportunities);
         self.network.combined.clear();
         self.network.district_scores.clear();
+        self.network.district_places.clear();
         let raw = std::mem::take(&mut self.network.raw_access);
         // No dense network allocation for vacant cities, even on 1000².
-        if s.pop <= 0 && !jobs.values().any(|&v| v > 0.) {
+        if s.pop <= 0 && !jobs.values().chain(posts.values()).any(|&v| v > 0.) {
             self.network.referrals.clear();
             self.network.connected.clear();
             return jobs
@@ -127,6 +132,11 @@ impl Life {
         let g = Graph::new(t, s);
         let services = Services::new(self, t, &g);
         let b = parcels(t, s, &g);
+        self.network.district_places = b
+            .iter()
+            .map(|q| (q.center, [q.supply[2], q.supply[3]].map(f64::from)))
+            .filter(|(_, places)| *places != [0.; 2])
+            .collect();
         let n = t.n;
         let block = |i| center(i, n);
         let report = super::Report::with_grid(self, t, s, &g, &b);
@@ -145,14 +155,19 @@ impl Life {
             }
         }
         let indices: BTreeMap<_, _> = b.iter().enumerate().map(|(i, q)| (q.center, i)).collect();
-        let mut capacity = vec![0.; b.len()];
-        for (&root, &qty) in jobs {
-            if qty > 0.
-                && let Some(&i) = indices.get(&block(root))
-            {
-                capacity[i] += qty;
+        // L103261: a block offers private and public posts to one labour pool.
+        let mut private = vec![0.; b.len()];
+        let mut public = vec![0.; b.len()];
+        for (map, total) in [(jobs, &mut private), (posts, &mut public)] {
+            for (&root, &qty) in map {
+                if qty > 0.
+                    && let Some(&i) = indices.get(&block(root))
+                {
+                    total[i] += qty;
+                }
             }
         }
+        let capacity: Vec<f64> = private.iter().zip(&public).map(|(a, b)| a + b).collect();
         let mut left = capacity.clone();
         let mut workers: Vec<_> = b
             .iter()
@@ -389,6 +404,7 @@ impl Life {
                 }
             }
             let old = std::mem::take(&mut self.network.connected);
+            let cover = t.district_cover();
             let new_firms = t.occupied().filter(|&i| {
                 t.born_today(i)
                     && matches!(
@@ -411,7 +427,7 @@ impl Life {
                 let district = &b[i];
                 if district.people <= 0.
                     || district.supply[2..].iter().any(|&x| x > 0.)
-                    || s.coverage.get(&center).is_some_and(|&mask| mask != 0)
+                    || cover.contains_key(&center)
                 {
                     continue;
                 }
@@ -440,6 +456,11 @@ impl Life {
                 self.network.referrals.insert(root, referral);
             }
         }
+        // L103318–19. Both kinds of employer receive their part of the match.
+        let share = |i: usize, slots: f64| {
+            let all = capacity[i];
+            (all - left[i]) * slots / all.max(1.) / slots.max(1.)
+        };
         let mut access: BTreeMap<_, _> = jobs
             .iter()
             .filter_map(|(&root, &qty)| {
@@ -447,9 +468,7 @@ impl Life {
                     return None;
                 }
                 let i = *indices.get(&block(root))?;
-                let slots = capacity[i];
-                let matched = (slots - left[i]) * slots / slots.max(1.);
-                let value = smooth(t, &raw, root, matched / slots.max(1.));
+                let value = smooth(t, &raw, root, share(i, private[i]));
                 if let Some(&referral) = self.network.referrals.get(&root) {
                     // Exposure applies to payroll only. The next day's T491
                     // smoothing always starts from the unmodified access.
@@ -459,6 +478,13 @@ impl Life {
                 Some((root, value))
             })
             .collect();
+        for (&root, &qty) in posts {
+            if qty > 0.
+                && let Some(&i) = indices.get(&block(root))
+            {
+                access.insert(root, smooth(t, &raw, root, share(i, public[i])));
+            }
+        }
         for (&root, &referral) in &self.network.referrals {
             if t.born_today(root) {
                 self.network.raw_access.insert(root, 1.);

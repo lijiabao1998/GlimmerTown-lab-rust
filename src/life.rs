@@ -2,6 +2,7 @@
 //! never consume the town's random stream or create extra workers or shoppers.
 mod motion;
 mod panel;
+mod steward;
 pub(crate) use transit::RouteImport;
 mod transit;
 

@@ -137,6 +137,13 @@ impl Town {
             * if self.has(j, "interchange") { 1.55 } else { 1. };
         f64::from(load) / ((cap * 100.).round() / 100.).max(1.)
     }
+    /// Roads that carry more than they were built for.
+    pub(super) fn jams(&self) -> impl Iterator<Item = usize> + '_ {
+        self.road_load
+            .iter()
+            .filter(|q| self.road_pressure(*q.0, *q.1) > 1.)
+            .map(|q| *q.0)
+    }
     pub(super) fn congestion(&self, i: usize) -> u32 {
         if self.road_load.is_empty() {
             return 0;

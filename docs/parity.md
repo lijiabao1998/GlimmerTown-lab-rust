@@ -2,7 +2,7 @@
 
 比較 [Lab T793](source-matrix.md)、[上一版 Rust](https://github.com/lijiabao1998/GlimmerTown-lab-rust/tree/19688e499f4b831949316ee88555d3fda480a966) 和目前分支。這裡的「吻合」只涵蓋指明的輸入、畫面尺寸、日期與數值精度。每一組仍有差異或待測條件，見 [67 項驗收](results.md)。
 
-四座城市各跑 90 次日結。含第 1 天開局，共 364 / 364 筆日紀錄的 16 欄全部吻合。分欄計算有 5,824 / 5,824 項吻合，詳查企業和銀行帳仍有差異。原版存檔另測 54 個日期，18 欄全部通過。十張畫面仍有目視差異，尚無手機實機結果。
+四座城市各跑 90 次日結。含第 1 天開局，共 364 / 364 筆日紀錄的 16 欄全部吻合。分欄計算有 5,824 / 5,824 項吻合，詳查企業和銀行帳仍有差異。原版存檔另測 54 個日期，18 欄全部通過。自動市長另在十座城共 1,740 天逐日核對，683 個施工階段有 680 個相同，見[自動市長對照紀錄](mayor.md)。十張畫面仍有目視差異，尚無手機實機結果。
 
 ## 四城季度回放
 
@@ -230,6 +230,8 @@ node qa/district-compare.mjs
 node qa/district-probe.mjs "$lab" --quarter
 GLIMMER_H02_STAGES=1 cargo test --locked quarter_lab -- --ignored --nocapture --test-threads=1 > target/quarter-test.log 2>&1
 node qa/quarter-compare.mjs
+node qa/mayor-probe.mjs "$lab"
+cargo test --locked the_mayor_beside_the_web_version -- --ignored --nocapture --test-threads=1
 cargo test --locked quarter_v2_continue
 cargo test --locked lab_t793_continuation_through_day60 -- --ignored --nocapture --test-threads=1
 cargo test --locked lab_t793_raw_d7_to_d8 -- --ignored --nocapture --test-threads=1

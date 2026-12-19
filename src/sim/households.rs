@@ -96,6 +96,13 @@ struct District {
 #[derive(Default)]
 struct LocalWork {
     positions: f64,
+    /// Posts in public buildings, and places in the schools and services.
+    public: f64,
+    places: [f64; 2],
+    /// L107249. 0.1 in a district without public buildings.
+    cohesion: f64,
+    /// Services that reach the middle of the district.
+    cover: u32,
     count: f64,
     night: f64,
     variability: f64,
@@ -264,7 +271,7 @@ impl District {
 
     // L107250–52 and L107271. Use the district centre for coverage.
     // Composite accessibility stands in for purpose-specific T491 scores.
-    fn observe(&mut self, t: &Town, s: &Stats, center: usize, passes: usize) {
+    fn observe(&mut self, t: &Town, s: &Stats, center: usize, passes: usize, work: &LocalWork) {
         let scores = s
             .market
             .access_snapshot
@@ -282,27 +289,31 @@ impl District {
             .round()
                 / 100.;
         }
-        let flags = s.coverage.get(&center).copied().unwrap_or_default();
-        let covered = |bit: u8| if flags & bit != 0 { 1. } else { 0. };
-        let edu = covered(SCHOOL);
-        let health = covered(CLINIC);
+        let covered = |bits: u32| if work.cover & bits != 0 { 1. } else { 0. };
+        let edu = covered(TAUGHT);
+        let health = covered(NURSED);
         self.safety = covered(POLICE);
-        let services = (edu + health + self.safety + covered(GREEN)) * 0.25;
+        let services = (edu + health + self.safety + covered(STROLL)) * 0.25;
         self.service = (services + edu + health) / 4.;
         let diversity = sat(1.5
             * (1.
                 - self.low.powi(2)
                 - self.middle.powi(2)
                 - self.high.unwrap_or_default().powi(2)));
+        let inst = work.cohesion;
+        let [pupils, visitors] = work.places;
         let activity = sat((self.jobs.min(self.residents * 0.8)
-            + self.shopping.min(self.residents * 0.6))
+            + self.shopping.min(self.residents * 0.6)
+            + pupils.min(self.residents * 0.5)
+            + visitors.min(self.residents * 0.4))
             / (self.residents * 1.5).max(1.));
-        let exposure = sat(diversity * 0.48 + activity * 0.22 + self.access * 0.20 + 0.01);
-        let bias = (0.64 - 0.025 - diversity * 0.13 + if self.residents > 18. { 0.07 } else { 0. })
+        let exposure = sat(diversity * 0.48 + activity * 0.22 + self.access * 0.20 + inst * 0.10);
+        let crowded = self.residents > (pupils + visitors).max(1.) * 18.;
+        let bias = (0.64 - inst * 0.25 - diversity * 0.13 + if crowded { 0.07 } else { 0. })
             .clamp(0.08, 0.88);
         let connected = exposure * (1. - bias);
         let civic = milli(sat(0.22
-            + 0.034
+            + inst * 0.34
             + services * 0.22
             + admin_capacity(t, s) * 0.1
             + connected * 0.08));
@@ -314,7 +325,7 @@ impl District {
         let parking =
             f64::from(s.market.parking_snapshot.get(&center).copied().unwrap_or(0)) / 255.;
         let environment = sat(1.
-            - sat(self.jobs / (self.jobs + self.residents * 0.25).max(1.)) * 0.28
+            - sat(work.positions / (self.jobs + self.residents * 0.25).max(1.)) * 0.28
             - parking * 0.12);
         let aff = self.affordability;
         let common = connected * 0.08;
@@ -356,11 +367,11 @@ impl District {
             self.incumbent = 1.;
             self.connected = milli(connected);
             self.civic = civic;
-            self.bond = milli(0.694 - diversity * 0.06);
+            self.bond = milli(0.68 + inst * 0.14 - diversity * 0.06);
         }
         for _ in 0..passes.max(1) {
-            self.bond =
-                self.bond * 0.94 + milli(0.414 + self.incumbent * 0.28 - diversity * 0.06) * 0.06;
+            self.bond = self.bond * 0.94
+                + milli(0.40 + inst * 0.14 + self.incumbent * 0.28 - diversity * 0.06) * 0.06;
             self.connected = self.connected * 0.94 + milli(connected) * 0.06;
             self.civic = self.civic * 0.94 + civic * 0.06;
             self.incumbent = milli(
@@ -369,14 +380,14 @@ impl District {
             );
         }
         // L107397: districts use the centre cell for air exposure.
-        let industrial = sat(self.jobs / (self.jobs + self.residents * 0.2).max(1.));
+        let industrial = sat(work.positions / (self.jobs + self.residents * 0.2).max(1.));
         self.heat = sat(0.08
             + if t.season() == 1 { 0.38 } else { 0. }
             + if t.weather == 4 { 0.22 } else { 0. }
             + industrial * 0.15
-            - covered(GREEN) * 0.13);
+            - covered(STROLL) * 0.13);
         self.air = sat(f64::from(survey_pollution(t, center)) / 255. * 0.72 + industrial * 0.25);
-        self.education = sat(school * 0.55 + covered(SCHOOL) * 0.25);
+        self.education = sat(school * 0.55 + covered(TAUGHT) * 0.25);
         // Each T506 review calls one additional social survey. The
         // startup sequence runs both T507 and T509 before the first close.
         let reviews = if !self.mobility_ready && t.day <= 2 {
@@ -734,7 +745,10 @@ impl Households {
             );
             region.skills = rounded(sat(advanced / workers.max(1.) * 2.8));
         }
-        region = region.with_jobs(work.count, work.positions);
+        region = region.with_jobs(
+            work.count,
+            work.positions + work.public + work.places.iter().sum::<f64>(),
+        );
         if let Some(q) = district.filter(|q| q.mobility_ready) {
             let share = rounded(sat(q.newcomers / q.start.max(1.)));
             let link = rounded(sat(
@@ -980,6 +994,24 @@ impl Households {
             block.night += night;
             block.variability += var;
         }
+        // L103261–62. Public buildings employ people too, and schools, clinics
+        // and the like are places to go. The morning's posts and places count.
+        for &i in totals.keys() {
+            jobs.entry(i).or_default();
+        }
+        for (&i, &posts) in s.market.public_posts.iter().filter(|q| *q.1 > 0.) {
+            let district = comfort::block(i, t.n);
+            if let Some(b) = totals.get_mut(&district) {
+                b.institution(t.cells[i].kind.id());
+            }
+            if let Some(work) = jobs.get_mut(&district) {
+                work.public += posts;
+            }
+        }
+        for (&i, work) in &mut jobs {
+            let places = s.market.place_snapshot.get(&Town::mobility_center(i, t.n));
+            work.places = places.copied().unwrap_or_default();
+        }
         // T507 sees the active slots and sites opened today. Include
         // commercial districts without households in this same snapshot.
         let key = |i: usize| ((i / t.n / w) * 10000 + i % t.n / w) as u32;
@@ -989,6 +1021,7 @@ impl Households {
                 regions.insert(key(i), Self::work_region(self.talent, None, work));
             }
         }
+        let cover = t.district_cover();
         let rebuild = t.lost_generation_today();
         let passes = 6 * usize::from(rebuild)
             + 2 * usize::from(t.day.is_multiple_of(5))
@@ -1015,12 +1048,14 @@ impl Households {
             q.high = Some(rounded(b.incomes[2] / n));
             q.cost = milli(b.costs / n).max(0.45);
             q.affordability = milli(b.buying / n);
+            let center = Town::mobility_center(i, t.n);
             let work = jobs.entry(i).or_default();
-            q.jobs = work.positions;
+            work.cohesion = b.cohesion();
+            work.cover = cover.get(&center).copied().unwrap_or_default();
+            q.jobs = work.positions + work.public;
             q.shopping = work.retail;
             q.night_shift = work.night / work.count.max(1.);
             q.variability = work.variability / work.count.max(1.);
-            let center = (i / t.n + w / 2).min(t.n - 1) * t.n + (i % t.n + w / 2).min(t.n - 1);
             q.access = t
                 .opportunity_scores
                 .get(&center)
@@ -1029,10 +1064,10 @@ impl Households {
                 // L107536 precedes the two social passes inside T509.
                 // Never advance the actual social stocks twice.
                 let mut early = q.clone();
-                early.observe(t, s, center, passes - 2);
+                early.observe(t, s, center, passes - 2, work);
                 regions.insert(k, Self::work_region(self.talent, Some(&early), work));
             }
-            q.observe(t, s, center, passes);
+            q.observe(t, s, center, passes, work);
             regions
                 .entry(k)
                 .or_insert_with(|| Self::work_region(self.talent, Some(q), work));

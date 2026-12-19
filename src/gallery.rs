@@ -195,9 +195,11 @@ fn render(
     };
     view.center_on(y * N + x);
     let mut stats = town.stats();
-    // In the display fixture the Lab assigns both utilities to all roots.
+    // In the display fixture the Lab assigns both utilities to all roots, so
+    // people live there. Its solar plants could not start a grid by themselves.
     if showcase {
         stats.served.fill(true);
+        stats.pop = stats.pop.max(1);
     }
     let mut canvas = Canvas::new(w, h);
     Scene {

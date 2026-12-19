@@ -63,6 +63,8 @@ struct Probe {
     residents: f64,
     four: bool,
     powered: bool,
+    /// Share of the road's capacity that gets through the junction.
+    flow: f64,
 }
 fn rounded(n: f64, p: f64) -> f64 {
     (n * p).round() / p
@@ -217,7 +219,8 @@ fn probe(t: &Town, s: &Stats, i: usize, setting: Option<Settings>) -> Option<Pro
     let cap = (capacity * 0.62).max(1.);
     let conflict = (walk * if foot { 0.12 } else { 0.44 } + bike * if cycle { 0.12 } else { 0.48 })
         / (cap + 5.);
-    let load = total / (cap * factor * (1. - (conflict * 0.10).clamp(0., 0.18))).max(0.5);
+    let flow = factor * (1. - (conflict * 0.10).clamp(0., 0.18));
+    let load = total / (cap * flow).max(0.5);
     let delay = (wait + (load - 0.58).max(0.) * 24. + conflict * 7.
         - if priority { (bus * 0.14).min(2.2) } else { 0. })
     .clamp(0.4, 58.);
@@ -230,11 +233,8 @@ fn probe(t: &Town, s: &Stats, i: usize, setting: Option<Settings>) -> Option<Pro
     }) + (load - 0.7).max(0.) * 8.
         - if pedestrian { 2. } else { 0. })
     .clamp(1., 35.);
-    let weather = match t.weather {
-        1 => 0.10,
-        2 => 0.12,
-        _ => 0.,
-    };
+    let (wet, snow) = t.ground_weather();
+    let weather = wet * 0.10 + snow * 0.12;
     let protection = shield + if foot { 0.13 } else { 0. } + if cycle { 0.10 } else { 0. };
     let risk =
         (0.18 + load * 0.22 + classes / count.max(1) as f64 * 0.035 + conflict * 0.30 + weather
@@ -259,10 +259,47 @@ fn probe(t: &Town, s: &Stats, i: usize, setting: Option<Settings>) -> Option<Pro
         residents,
         four,
         powered,
+        flow: flow.clamp(0.38, 1.45),
     })
 }
 
 type Map = BTreeMap<usize, Settings>;
+
+/// All junctions of the town under the settings now in force (T503), and how
+/// much of its capacity each of them lets through.
+pub(crate) fn survey(
+    t: &Town,
+    s: &Stats,
+) -> (
+    crate::sim::mayor::Junctions,
+    std::collections::HashMap<usize, f64>,
+) {
+    let set: Map = t.policy.street_settings.iter().copied().flatten().collect();
+    let mut sum = crate::sim::mayor::Junctions::default();
+    let mut flows = std::collections::HashMap::new();
+    for i in t.occupied() {
+        let Some(p) = probe(t, s, i, set.get(&i).copied()) else {
+            continue;
+        };
+        let [safe, _, delay, transit, _, emergency] = p.values;
+        flows.insert(i, p.flow);
+        sum.count += 1.;
+        sum.safety += safe;
+        sum.delay += delay;
+        sum.transit += transit;
+        sum.emergency += emergency;
+        sum.saturated += f64::from(u8::from(p.load > 1.));
+        sum.late_bus |= transit > 8. && p.bus > 0.;
+        sum.late_rescue |= emergency > 10.;
+    }
+    if sum.count > 0. {
+        sum.safety = rounded(sum.safety / sum.count, 1000.);
+        for v in [&mut sum.delay, &mut sum.transit, &mut sum.emergency] {
+            *v = rounded(*v / sum.count, 100.);
+        }
+    }
+    (sum, flows)
+}
 
 impl Effects {
     pub(crate) fn junction_factor(&self, t: &Town, s: &Stats, i: usize, mode: u8) -> f64 {

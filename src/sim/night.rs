@@ -57,16 +57,11 @@ impl Inputs {
         (change * 1e4).round() / 1e4
     }
 }
-pub(super) fn feedback(
-    t: &Town,
-    report: &mut daily::MarketReport,
-    lighting: f64,
-    tourists: i32,
-) -> f64 {
+/// The shops, works, sights and stops of the morning, and the homes and
+/// shops that want a patrol.
+fn read(t: &Town) -> (Inputs, Vec<usize>) {
     let mut inputs = Inputs::default();
     let mut targets = Vec::new();
-    let mut patrol = HashSet::new();
-    let mut zoned = false;
     for i in t.occupied() {
         let c = t.cells[i];
         let k = c.kind;
@@ -80,7 +75,6 @@ pub(super) fn feedback(
             continue;
         }
         if c.level == 0 && k.zone().is_some() {
-            zoned |= matches!(k, Home | Shop | Office);
             continue;
         }
         let size = t.towers.get(&i).copied().unwrap_or_else(|| k.size());
@@ -156,11 +150,6 @@ pub(super) fn feedback(
                 ) {
                     inputs.nodes += size as f64;
                 }
-                if matches!(e.id, "police" | "policeBox" | "boroughPolice")
-                    && t.availability(i) > 0.
-                {
-                    patrol.extend(around(i, t.n, size, e.value.max(0) as usize));
-                }
             }
             _ => {}
         }
@@ -168,14 +157,43 @@ pub(super) fn feedback(
             targets.push(i);
         }
     }
-    // L74128 runs after growth. When the first residences have not opened
-    // yet at evaluation, planned private zones stand in for that first group.
-    let police = if targets.is_empty() {
-        if zoned { 0. } else { 1. }
-    } else {
-        targets.iter().filter(|i| patrol.contains(*i)).count() as f64 / targets.len() as f64
-    };
-    inputs.delta(report, lighting.clamp(0., 1.), tourists, police)
+    (inputs, targets)
+}
+fn patrolled(t: &Town) -> HashSet<usize> {
+    t.occupied()
+        .filter_map(|i| Some((i, t.service_reach(t.cells[i].kind)?)))
+        .filter(|(_, (mask, _))| mask & daily::POLICE != 0)
+        .flat_map(|(i, (_, radius))| around(i, t.n, 1, radius))
+        .collect()
+}
+
+/// L74091 reads the town in the morning. L93501 closes the night after the
+/// openings, fires and illnesses of the day.
+#[derive(Default)]
+pub(super) struct Evening {
+    inputs: Inputs,
+    lighting: f64,
+    tourists: i32,
+}
+impl Evening {
+    pub(super) fn new(t: &Town, lighting: f64, tourists: i32) -> Self {
+        Self {
+            inputs: read(t).0,
+            lighting: lighting.clamp(0., 1.),
+            tourists,
+        }
+    }
+    pub(super) fn close(&self, t: &Town, report: &mut daily::MarketReport) -> f64 {
+        let targets = read(t).1;
+        let police = if targets.is_empty() {
+            1.
+        } else {
+            let patrol = patrolled(t);
+            targets.iter().filter(|i| patrol.contains(*i)).count() as f64 / targets.len() as f64
+        };
+        self.inputs
+            .delta(report, self.lighting, self.tourists, police)
+    }
 }
 
 #[cfg(test)]
@@ -204,16 +222,22 @@ mod tests {
         }
     }
     #[test]
-    fn t487_empty_town_and_first_zones_do_not_share_police_coverage() {
+    fn t487_empty_town_and_first_homes_do_not_share_police_coverage() {
         let mut t = Town::blank();
         let mut report = daily::MarketReport::default();
         report.purchasing = 0.484;
-        let empty = feedback(&t, &mut report, 1., 0);
+        let empty = Evening::new(&t, 1., 0).close(&t, &mut report);
         t.cells[10] = Cell::flat(Power);
         t.cells[11] = Cell::flat(Home);
-        assert_eq!(feedback(&t, &mut report, 1., 0), -0.0016);
+        // The first home opens after the morning's count.
+        let light = Evening::new(&t, 1., 0);
+        let dark = Evening::new(&t, 0., 0);
+        light.close(&t, &mut report);
+        assert_eq!(report.night_safety, Some(0.8));
+        t.cells[11].level = 1;
+        assert_eq!(light.close(&t, &mut report), -0.0016);
         assert_eq!(report.night_safety, Some(0.49));
-        assert!(empty > feedback(&t, &mut report, 0., 0));
+        assert!(empty > dark.close(&t, &mut report));
         assert_eq!(report.night_safety, Some(0.12));
     }
 }

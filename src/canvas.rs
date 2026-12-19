@@ -114,6 +114,14 @@ impl Canvas {
     }
 }
 
+/// Microsoft JhengHei has no minus sign. Its en dash takes the place.
+fn glyph(font: FontRef<'_>, ch: char) -> u16 {
+    match font.charmap().map(ch) {
+        0 if ch == '−' => font.charmap().map('–'),
+        id => id,
+    }
+}
+
 type Glyph = (i32, Image);
 pub struct Type {
     data: Vec<u8>,
@@ -161,7 +169,7 @@ impl Type {
                     offset: self.offset,
                     key: self.key,
                 };
-                let id = font.charmap().map(ch);
+                let id = glyph(font, ch);
                 let advance = font
                     .glyph_metrics(&[])
                     .scale(size as f32)

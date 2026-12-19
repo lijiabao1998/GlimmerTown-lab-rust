@@ -106,7 +106,7 @@ impl Default for Goal {
 }
 // T793 scenarioCoverage counts residential zone tiles, including undeveloped
 // lots and each tile in a merged building. The city safety score mixes services.
-fn residential_percent(town: &Town, s: &Stats, service: u8) -> i32 {
+fn residential_percent(town: &Town, s: &Stats, service: u32) -> i32 {
     let mut total = 0;
     let mut covered = 0;
     for i in town

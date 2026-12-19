@@ -1,9 +1,12 @@
 //! Optional Lab v1 fields. Source lines refer to the T793 save/load pair.
-use super::{Lab, Limited};
+use super::{Lab, Limited, transit::Table};
 use crate::{
     archive::State,
     goals::Mode,
-    sim::{Kind, Town},
+    sim::{
+        Kind, Town,
+        mayor::{Autonomy, Profile},
+    },
 };
 use serde::Deserialize;
 
@@ -29,7 +32,15 @@ pub(super) enum Event {
 #[derive(Deserialize)]
 pub(super) struct Mayor {
     a: Option<String>,
-    pub(super) pl: Option<super::transit::Table<i64, 128>>,
+    p: Option<String>,
+    pub(super) pl: Option<Table<i64, 128>>,
+    dn: Option<Table<i64, 400>>,
+    bl: Option<Table<i64, 8>>,
+    fb: Option<Review>,
+}
+#[derive(Deserialize)]
+struct Review {
+    l: Option<Table<i64, 400>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -260,6 +271,40 @@ fn conditions(src: &Lab, t: &mut Town) -> Result<(), String> {
     Ok(())
 }
 
+/// 91575–91582 and 106121. The mayor keeps the orders of the player. Cities
+/// without a governance profile used the full automatic mayor, and a level
+/// that we do not know only gives advice.
+fn office(src: &Lab, t: &mut Town) {
+    let (day, m) = (t.day, &mut t.mayor);
+    if let Some(reach) = src.reach {
+        m.reach(reach);
+    }
+    let Some(desk) = &src.aiv470 else { return };
+    m.autonomy = match desk.a.as_deref() {
+        None | Some("auto") => Autonomy::Full,
+        Some("co") => Autonomy::Shared,
+        Some(_) => Autonomy::Advisor,
+    };
+    m.profile = match desk.p.as_deref() {
+        Some("growth") => Profile::Growth,
+        Some("livability") => Profile::Livability,
+        Some("fiscal") => Profile::Fiscal,
+        _ => Profile::Balanced,
+    };
+    let dates = |list: Option<&Table<i64, 400>>| -> Vec<(String, u32)> {
+        list.into_iter()
+            .flat_map(|q| &q.0)
+            .filter_map(|(id, &d)| Some((id.clone(), u32::try_from(d).ok()?)))
+            .collect()
+    };
+    m.refuse(dates(desk.dn.as_ref()), day);
+    m.rest(dates(desk.fb.as_ref().and_then(|q| q.l.as_ref())), day);
+    if let Some(last) = &desk.bl {
+        let moved = |id| last.0.get(id).and_then(|&d| u32::try_from(d).ok());
+        m.funded(super::SERVICES.map(|id| moved(id).unwrap_or(0)), day);
+    }
+}
+
 pub(super) fn restore(src: &Lab, s: &mut State) -> Result<(), String> {
     let t = &mut s.town;
     t.event = match src.cev {
@@ -283,21 +328,8 @@ pub(super) fn restore(src: &Lab, s: &mut State) -> Result<(), String> {
         .take(32)
         .collect();
     s.goal.best = src.star.unwrap_or_default();
-    // 91575–91582 and 106121. Never promote advice/co-management into
-    // full autonomy. Legacy cities without a governance profile used auto.
-    if src.aim == Some(1) {
-        if src
-            .aiv470
-            .as_ref()
-            .and_then(|m| m.a.as_deref())
-            .is_none_or(|v| v == "auto")
-        {
-            s.automation.on = true;
-        } else {
-            t.events
-                .push("原城使用非全自動市長，未代為啟用自治。".into());
-        }
-    }
+    s.automation.on = src.aim == Some(1);
+    office(src, t);
     if let Some(log) = &src.nl {
         let mut recent: Vec<_> = log
             .0

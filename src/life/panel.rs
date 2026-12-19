@@ -713,6 +713,19 @@ impl Ledger {
     }
 }
 
+impl Resident {
+    /// A plot inside a block has no street beside it, so nobody is seen walking
+    /// there. The straight distance still tells how far the work is.
+    pub(super) fn way(&self, work: usize, n: usize) -> String {
+        if !self.commute.is_empty() {
+            return format!("步行 {} 格", self.commute.len());
+        }
+        let (x, y) = (self.home % n, self.home / n);
+        let apart = x.abs_diff(work % n) + y.abs_diff(work / n);
+        format!("相距 {apart} 格")
+    }
+}
+
 fn profile(u: &mut Ui<'_>, r: &Resident, n: usize, history: usize) {
     let (x, y) = (676, 259);
     let jacket = [0x80d6bd, 0xfbba83, 0x9ec5ed, 0xcdabe5][r.id as usize % 4];
@@ -744,15 +757,11 @@ fn profile(u: &mut Ui<'_>, r: &Resident, n: usize, history: usize) {
         format!("住宅 {}    編號 {}", xy(r.home, n), r.id),
     );
     let commute = if let Some(work) = r.work {
-        let road = if r.commute.is_empty() {
-            "未通路".into()
-        } else {
-            format!("步行 {} 格", r.commute.len())
-        };
         format!(
-            "職業 {}    工作地點 {}    {road}",
+            "職業 {}    工作地點 {}    {}",
             r.profession,
-            xy(work, n)
+            xy(work, n),
+            r.way(work, n)
         )
     } else if let Some(day) = r.departed {
         format!("紀錄截止於第 {day} 天")
@@ -977,6 +986,17 @@ mod tests {
         ui.open(0, None);
         assert!(!ui.click(1138, 252, &mut l, &mut t));
         assert_eq!(ui.follow(&l, 3.2), None);
+    }
+    #[test]
+    fn a_home_inside_a_block_shows_how_far_the_work_is() {
+        let t = Town::new();
+        let mut l = Life::default();
+        l.tick(&t, &t.stats());
+        let r = &mut l.people[0];
+        (r.home, r.commute) = (3 * 20 + 5, vec![]);
+        assert_eq!(r.way(6 * 20 + 1, 20), "相距 7 格");
+        r.commute = vec![206, 207];
+        assert_eq!(r.way(208, 20), "步行 2 格");
     }
     #[test]
     fn click_filtered_obituary_opens_linked_profile() {

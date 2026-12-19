@@ -56,6 +56,9 @@ struct MarketMetrics {
 pub(super) struct Baseline {
     #[serde(default)]
     market: Option<MarketMetrics>,
+    /// Unmet demand, spare water, reuse, dirty water and storm water.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cycle: Option<[f64; 5]>,
     income: i32,
     demand: [i32; 3],
     pop: i32,
@@ -121,6 +124,7 @@ impl Baseline {
             );
         Self {
             market,
+            cycle: (t.n != 20).then(|| crate::sim::mayor::water_shares(t)),
             income: s.income,
             demand: s.demand,
             pop: s.pop,
@@ -173,6 +177,16 @@ impl Baseline {
         // 0.12 review scale represents six display points, not twelve.
         let demand = |i: usize| change(self.demand[i], old.demand[i]) / 6.;
         let business = diff(|m| m.demand, change(self.demand[1], old.demand[1]) / 50.);
+        // L106939–42 and L106927. The water policies answer for the water
+        // cycle. Less is better, except for spare and reused water.
+        let cycle = self.cycle.zip(old.cycle);
+        let water = |k: usize, scale: f64, legacy: f64| {
+            cycle.map_or(legacy, |(a, b)| {
+                (a[k] - b[k]) / if matches!(k, 1 | 2) { scale } else { -scale }
+            })
+        };
+        let supply =
+            change(self.water, old.water) / (f64::from(old.water.saturating_abs().max(10)) * 0.10);
         let normalized = |v: f64| v.clamp(-2., 2.);
         let weighted = |a, weight_a, b, weight_b| {
             (normalized(a) * weight_a + normalized(b) * weight_b) / (weight_a + weight_b)
@@ -187,7 +201,10 @@ impl Baseline {
                 net / 18.,
             ),
             5 => (change(self.tourists, old.tourists) / 120., 0.),
-            6 => (weighted(air / 15., 1., joy / 3., 0.5), production / 0.1),
+            6 => (
+                weighted(water(3, 0.15, air / 15.), 1., joy / 3., 0.5),
+                production / 0.1,
+            ),
             7 => (weighted(trips / 0.07, 1., congestion / 7., 0.8), net / 24.),
             8 => (
                 weighted(
@@ -225,13 +242,19 @@ impl Baseline {
                 ),
                 diff(|m| m.affordability, 0.) / 0.08,
             ),
-            18 | 19 => (
-                change(self.water, old.water)
-                    / (f64::from(old.water.saturating_abs().max(10)) * 0.10),
+            18 => (
+                weighted(water(0, 0.08, supply), 1., water(1, 0.10, supply), 0.8),
                 0.,
             ),
-            20 => (air / 12., production / 0.08),
-            21 => ((old.incident_rate() - self.incident_rate()) / 0.12, 0.),
+            19 => (
+                weighted(water(2, 0.12, supply), 1., water(0, 0.06, supply), 0.6),
+                0.,
+            ),
+            20 => (water(3, 0.12, air / 12.), production / 0.08),
+            21 => {
+                let incidents = old.incident_rate() - self.incident_rate();
+                (water(4, 0.12, incidents / 0.12), 0.)
+            }
             22 => (
                 weighted(
                     -diff(|m| m.supply_stress, -fallback * 0.12) / 0.12,
@@ -320,5 +343,26 @@ impl Plan {
             (magnitude.copysign(v) * 1000.).round() as i16
         }));
         self.breached = breached;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_water_policy_answers_for_the_water_cycle_and_not_for_growth() {
+        let t = Town::generate(72, 777, 1);
+        let old = Baseline::capture(&t, &t.stats(), 0);
+        let mut now = old.clone();
+        // More people drink, but everyone still gets enough.
+        now.water -= 40;
+        assert_eq!(now.compare(&old, 18, true, 0.), (0., false));
+        // Eight points more of the demand goes unmet.
+        now.cycle.as_mut().unwrap()[0] += 0.08;
+        let (score, _) = now.compare(&old, 18, true, 0.);
+        assert!((score + 1. / 1.8).abs() < 1e-9, "{score}");
+        // A sample taken by an older version only knows the balance.
+        now.cycle = None;
+        assert_eq!(now.compare(&old, 18, true, 0.), (-2., false));
     }
 }

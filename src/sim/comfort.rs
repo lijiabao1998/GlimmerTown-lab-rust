@@ -228,6 +228,115 @@ impl Sanitation {
     }
 }
 
+/// T445, T452. Today's rounds of the refuse trucks, as the mayor reads them.
+#[derive(Default)]
+pub(in crate::sim) struct Collection {
+    map: Sanitation,
+    demand: Vec<f64>,
+    pub total: f64,
+    /// Refuse on a street that no facility reaches, and without any street.
+    pub dead: f64,
+    pub roadless: f64,
+    pub overflow: f64,
+    pub overloaded: usize,
+    /// Separate street networks, with or without a facility.
+    pub districts: usize,
+    /// Facilities without a street, and homes or firms that nobody visits.
+    pub offline: Vec<usize>,
+    pub missed: Vec<usize>,
+}
+impl Collection {
+    pub fn survey(
+        t: &Town,
+        residents: &BTreeMap<usize, i32>,
+        staff: &super::market::Payroll,
+    ) -> Self {
+        let map = Sanitation::build(t, true, 0);
+        let mut out = Self {
+            demand: vec![0.; map.districts.len()],
+            ..Self::default()
+        };
+        let rate = if t.policy.garbage < 1. { 0.85 } else { 1. };
+        for i in t.occupied() {
+            let c = t.cells[i];
+            let housing = c.kind == Home && c.level > 0
+                || c.kind.entry().is_some_and(|e| e.class == Class::Housing);
+            let client = housing || matches!(c.kind, Shop | Factory) && c.level > 0;
+            if matches!(
+                c.kind.id(),
+                "dump" | "wasteIncinerator" | "recycling" | "compost" | "upcycle"
+            ) && frontage(t, i).next().is_none()
+            {
+                out.offline.push(i);
+            }
+            if !client {
+                continue;
+            }
+            let route = map.route(t, i);
+            if route.is_none() {
+                out.missed.push(i);
+            }
+            let made = if housing {
+                f64::from(residents.get(&i).copied().unwrap_or(0)) * 0.05
+            } else if c.kind == Factory {
+                staff.iter().find(|q| q.0 == i).map_or(0., |q| q.2) * 0.08
+            } else {
+                0.
+            } * rate;
+            out.total += made;
+            match route {
+                Some((_, d)) => out.demand[d] += made,
+                None if frontage(t, i).next().is_some() => out.dead += made,
+                None => out.roadless += made,
+            }
+        }
+        out.overflow = out.dead;
+        for (d, &q) in map.districts.iter().zip(&out.demand) {
+            out.overflow += (q - d.capacity).max(0.);
+            out.overloaded += usize::from(d.capacity > 0. && q > d.capacity + 1e-9);
+        }
+        let mut seen: HashSet<usize> = map.roads.keys().copied().collect();
+        out.districts = map.districts.len();
+        for i in t.occupied() {
+            if !t.cells[i].kind.is_road() || !seen.insert(i) {
+                continue;
+            }
+            out.districts += 1;
+            let mut stack = vec![i];
+            while let Some(i) = stack.pop() {
+                stack.extend(
+                    adjacent(i, t.n).filter(|&j| t.cells[j].kind.is_road() && seen.insert(j)),
+                );
+            }
+        }
+        out.map = map;
+        out
+    }
+    /// The network that runs over most: its number, load and overflow.
+    pub fn worst(&self) -> Option<(usize, f64, f64)> {
+        let mut worst: Option<(usize, f64, f64)> = None;
+        for (id, (d, &q)) in self.map.districts.iter().zip(&self.demand).enumerate() {
+            let load = q / d.capacity;
+            if d.capacity > 0. && q > d.capacity && worst.is_none_or(|w| load > w.1) {
+                worst = Some((id, load, q - d.capacity));
+            }
+        }
+        worst
+    }
+    pub fn capacity(&self) -> f64 {
+        self.map.capacity
+    }
+    pub fn reaches(&self, road: usize) -> bool {
+        self.map.roads.contains_key(&road)
+    }
+    /// A site of that size stands on a street of the network.
+    pub fn touches(&self, t: &Town, i: usize, size: usize, id: usize) -> bool {
+        footprint(i, t.n, size)
+            .flat_map(|j| adjacent(j, t.n))
+            .any(|j| self.map.roads.get(&j).is_some_and(|q| q.1 == id))
+    }
+}
+
 // T505, L107247–252, 107271, 107281. District housing stress is a
 // previous-close input, not a citywide surcharge. Keep the unrounded stock.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -269,10 +378,26 @@ pub(super) struct Group {
 }
 
 impl Group {
+    /// L107249. A public building that employs someone this morning.
+    pub(super) fn institution(&mut self, id: &str) {
+        self.count += 1;
+        self.institutions += match id {
+            "school" | "library" | "university" | "grandlib" | "kindergarten" | "highschool"
+            | "unicampus" | "civiccenter" | "cultureComplex" | "adminCampus" | "researchCampus" => {
+                1.15
+            }
+            "botanical" | "faithCenter" | "seniorCenter" | "market" | "dogpark" | "centralpark"
+            | "basketballCourt" | "tennisCourt" | "playground" | "shelterPark" | "grandPark" => 1.,
+            _ => 0.55,
+        };
+    }
+    pub(super) fn cohesion(&self) -> f64 {
+        (0.10 + self.institutions / (2 + self.count) as f64).min(1.)
+    }
     fn observe(&self, previous: Option<Neighbourhood>) -> Neighbourhood {
         let shares = self.incomes.map(|q| q / self.people);
         let diversity = ((1. - shares.iter().map(|a| a * a).sum::<f64>()) * 1.5).clamp(0., 1.);
-        let inst = (0.10 + self.institutions / (2 + self.count) as f64).min(1.);
+        let inst = self.cohesion();
         let stay = previous.map_or(1., |p| p.incumbents);
         let new = milli(0.40 + stay * 0.28 + inst * 0.14 - diversity * 0.06);
         let bond = previous.map_or(new, |p| p.bond * 0.94 + new * 0.06);
@@ -293,11 +418,7 @@ impl Group {
     }
 }
 
-pub(super) fn update_neighbours(
-    t: &Town,
-    next: &mut MarketState,
-    mut groups: BTreeMap<usize, Group>,
-) {
+pub(super) fn update_neighbours(t: &Town, next: &mut MarketState, groups: BTreeMap<usize, Group>) {
     let day = t.day;
     // T505 and T506 each rebuild on day 5. T507 and T509 invoke both
     // on day 7. Coincident settlements use the updated stock each time.
@@ -307,31 +428,6 @@ pub(super) fn update_neighbours(
         + 2 * usize::from(day.saturating_sub(2).is_multiple_of(7));
     if passes == 0 && !next.neighbours.is_empty() {
         return;
-    }
-    if !groups.is_empty() {
-        for i in t.occupied() {
-            let k = t.cells[i].kind;
-            let Some(g) = groups.get_mut(&block(i, t.n)) else {
-                continue;
-            };
-            let score = match k.id() {
-                "school" | "library" | "university" | "museum" | "kindergarten" | "highSchool"
-                | "grandLibrary" => 1.15,
-                "park" | "seniorCenter" | "dogpark" | "playground" => 1.,
-                _ if k.entry().is_some_and(|e| {
-                    matches!(
-                        e.class,
-                        Class::Health | Class::Culture | Class::Education | Class::Safety
-                    )
-                }) =>
-                {
-                    0.55
-                }
-                _ => continue,
-            };
-            g.count += 1;
-            g.institutions += score;
-        }
     }
     let old = std::mem::take(&mut next.neighbours);
     for (i, g) in groups {
@@ -372,8 +468,60 @@ pub(crate) struct Drainage {
     pipes: HashMap<usize, (usize, u16)>,
     allocation: HashMap<usize, Option<(usize, bool)>>,
     load: Vec<f64>,
+    demand: Vec<f64>,
+    capacity: Vec<f64>,
+    outlet: Vec<bool>,
+    /// Today's storm water, and the part that meets a main without a pump.
+    pub(in crate::sim) total: f64,
+    pub(in crate::sim) dead: f64,
 }
 impl Drainage {
+    /// Buildings without any main nearby, and the sum of their columns and rows.
+    pub(in crate::sim) fn undrained(&self, t: &Town) -> (usize, (usize, usize)) {
+        self.allocation
+            .iter()
+            .filter(|&(&i, a)| a.is_none() && !t.cells[i].kind.is_road())
+            .fold((0, (0, 0)), |(n, (x, y)), (&i, _)| {
+                (n + 1, (x + i % self.n, y + i / self.n))
+            })
+    }
+    /// Mains within reach of a working pump, district by district.
+    pub(in crate::sim) fn live(&self) -> Vec<usize> {
+        let mut cells: Vec<_> = self
+            .pipes
+            .iter()
+            .filter(|q| q.1.1 <= 90)
+            .map(|(&i, &(d, _))| (d, i))
+            .collect();
+        cells.sort_unstable();
+        cells.into_iter().map(|q| q.1).collect()
+    }
+    /// The most loaded district: its mains, whether it has an outlet, and
+    /// whether it runs over.
+    pub(in crate::sim) fn worst(&self) -> Option<(Vec<usize>, bool, bool)> {
+        let mut worst = None;
+        for (d, &load) in self.load.iter().enumerate() {
+            if self.demand[d] > 0. && worst.is_none_or(|w: usize| load > self.load[w]) {
+                worst = Some(d);
+            }
+        }
+        let d = worst?;
+        let mut cells: Vec<_> = self
+            .pipes
+            .iter()
+            .filter(|q| q.1.0 == d)
+            .map(|q| *q.0)
+            .collect();
+        cells.sort_unstable();
+        Some((cells, self.outlet[d], self.load[d] > 1.))
+    }
+    pub(in crate::sim) fn overflow(&self) -> f64 {
+        self.demand
+            .iter()
+            .zip(&self.capacity)
+            .map(|(d, c)| (d - c).max(0.))
+            .sum()
+    }
     fn district(&self, i: usize, radius: usize) -> Option<(usize, bool)> {
         if self.pipes.is_empty() {
             return None;
@@ -506,6 +654,7 @@ impl Town {
                 }
             }
             capacities.push(capacity);
+            out.outlet.push(outlet);
         }
         while let Some((i, hop)) = sources.pop_front() {
             let Some((_, distance)) = out.pipes.get_mut(&i) else {
@@ -519,7 +668,7 @@ impl Town {
                 sources.extend(adjacent(i, n).map(|j| (j, hop + 1)));
             }
         }
-        out.load.resize(capacities.len(), 0.);
+        out.demand.resize(capacities.len(), 0.);
         if rain > 0. {
             let mut green = HashSet::new();
             if !pipes.is_empty() {
@@ -543,9 +692,6 @@ impl Town {
                 }
                 let a = out.district(i, if road { 1 } else { 2 });
                 out.allocation.insert(i, a);
-                let Some((d, _)) = a else {
-                    continue;
-                };
                 let base = match k {
                     _ if road => 0.06,
                     Home => 0.38,
@@ -569,12 +715,22 @@ impl Town {
                 } else {
                     0.72
                 };
-                out.load[d] += base * (1. + (area - 1) as f64 * 0.22) * relief * out.factor;
+                let water = base * (1. + (area - 1) as f64 * 0.22) * relief * out.factor;
+                out.total += water;
+                let Some((d, live)) = a else { continue };
+                out.demand[d] += water;
+                if !live && capacities[d] <= 0. {
+                    out.dead += water;
+                }
             }
         }
-        for (load, cap) in out.load.iter_mut().zip(capacities) {
-            *load = if cap > 0. { *load / cap } else { f64::INFINITY };
-        }
+        out.load = out
+            .demand
+            .iter()
+            .zip(&capacities)
+            .map(|(&load, &cap)| if cap > 0. { load / cap } else { f64::INFINITY })
+            .collect();
+        out.capacity = capacities;
         out
     }
 }
@@ -582,6 +738,7 @@ impl Town {
 struct HomeMood {
     i: usize,
     h: f64,
+    burden: f64,
     rebate: f64,
     pickup: Option<(usize, usize)>,
 }
@@ -767,10 +924,12 @@ impl<'a> Moods<'a> {
                 t.day + 1
             );
         }
-        h -= (base + extra).clamp(0., 0.09);
+        let burden = (base + extra).clamp(0., 0.09);
+        h -= burden;
         self.homes.push(HomeMood {
             i,
             h: h.clamp(0.05, 1.),
+            burden,
             rebate: if self.sewage && collected {
                 f64::from(factories) * 0.025
             } else {
@@ -778,6 +937,10 @@ impl<'a> Moods<'a> {
             },
             pickup: self.sanitation.route(t, i),
         });
+    }
+
+    pub(super) fn burdens(&self) -> Vec<(usize, f64)> {
+        self.homes.iter().map(|a| (a.i, a.burden)).collect()
     }
 
     // L92912–14: buying power uses the mean after collection and before food.
@@ -828,6 +991,10 @@ impl<'a> Moods<'a> {
         (city, local, ratio)
     }
 
+    /// What the connected facilities can take in a day.
+    pub(super) fn waste_capacity(&self) -> f64 {
+        self.sanitation.capacity
+    }
     pub(super) fn collect_waste(&mut self, industrial_employed: f64) -> f64 {
         let multiplier = if self.t.policy.garbage < 1. { 0.85 } else { 1. };
         let waste = (f64::from(self.pop) * 0.05 + industrial_employed * 0.08) * multiplier;
@@ -937,6 +1104,20 @@ mod tests {
 
     fn near(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-10, "{a} vs {b}");
+    }
+
+    #[test]
+    fn public_buildings_tie_a_district_together() {
+        let mut group = Group::default();
+        near(group.cohesion(), 0.10);
+        group.institution("school");
+        near(group.cohesion(), 0.10 + 1.15 / 3.);
+        group.institution("police");
+        near(group.cohesion(), 0.10 + 1.70 / 4.);
+        for _ in 0..40 {
+            group.institution("library");
+        }
+        near(group.cohesion(), 1.);
     }
 
     #[test]

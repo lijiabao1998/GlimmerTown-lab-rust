@@ -223,6 +223,18 @@ fn close_days(c: &mut Council, t: &mut Town, s: &Stats, count: usize) {
 }
 
 #[test]
+fn work_on_a_policy_of_the_mayor_begins_the_day_after_the_order() {
+    let mut t = Town::blank();
+    let s = t.stats();
+    let mut c = Council::default();
+    c.tick(&mut t, &s);
+    c.order(18, 0, &t, &s);
+    assert_eq!((c.plans[&18].work, c.plans[&18].started), (0, t.day));
+    close_days(&mut c, &mut t, &s, 1);
+    assert!(c.plans[&18].work > 0);
+}
+
+#[test]
 fn contract_groups_round_separately_and_cancel_without_refunding_setup() {
     let mut t = Town::blank();
     let s = t.stats();

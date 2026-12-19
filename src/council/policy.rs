@@ -41,6 +41,9 @@ pub(super) struct Plan {
     pub breached: bool,
     #[serde(default)]
     road: Option<streets::Rollout>,
+    /// Ordered by the mayor. A failed review restores the old setting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
 impl Plan {
@@ -190,34 +193,96 @@ impl Council {
             }
             t.cash -= spec.fee;
         }
-        self.plans.insert(
-            key,
-            Plan {
-                old,
-                target,
-                work: 0,
-                completed_work: None,
-                started: t.day,
-                live: 0,
-                next: 0,
-                reviews: 0,
-                baseline: spec.metric.read(s, self.riders),
-                delta: 0,
-                verdict: 0,
-                shock: false,
-                retained: false,
-                sample: Some(Baseline::capture(t, s, self.riders)),
-                confidence: 0,
-                score: 0,
-                review_milli: None,
-                breached: false,
-                road,
-            },
-        );
+        let plan = self.plan(key, [old, target], road, t, s);
+        self.plans.insert(key, plan);
         self.record(
             t.day,
             format!("已核准　{}　預計需要 {} 個工作日", spec.name, spec.days),
         );
+    }
+
+    fn plan(
+        &self,
+        key: u8,
+        [old, target]: [i32; 2],
+        road: Option<streets::Rollout>,
+        t: &Town,
+        s: &Stats,
+    ) -> Plan {
+        let spec = &PROGRAMS[usize::from(key)];
+        Plan {
+            old,
+            target,
+            work: 0,
+            completed_work: None,
+            started: t.day,
+            live: 0,
+            next: 0,
+            reviews: 0,
+            baseline: spec.metric.read(s, self.riders),
+            delta: 0,
+            verdict: 0,
+            shock: false,
+            retained: false,
+            sample: Some(Baseline::capture(t, s, self.riders)),
+            confidence: 0,
+            score: 0,
+            review_milli: None,
+            breached: false,
+            road,
+            auto: false,
+        }
+    }
+
+    /// T504 L107017. The mayor leaves every programme alone that is under way
+    /// or in force, and waits until the last change has settled.
+    pub(crate) fn open_to(&self, key: u8, day: u32) -> bool {
+        !self.plans.contains_key(&key)
+            && self
+                .last_changes
+                .get(&key)
+                .is_none_or(|&last| day >= last.saturating_add(PROGRAMS[usize::from(key)].cooldown))
+    }
+
+    /// T504 L107019. An order of the mayor: a city policy, or one step of a
+    /// tax. The offices close their day before the mayor decides (L107060),
+    /// so the first instalment counts tomorrow.
+    pub(crate) fn order(&mut self, key: u8, change: i32, t: &Town, s: &Stats) -> &'static str {
+        let old = if key < 3 { 100 } else { 0 };
+        let target = if key < 3 { old + change } else { 1 };
+        let plan = Plan {
+            auto: true,
+            ..self.plan(key, [old, target], None, t, s)
+        };
+        self.approve(key, plan, t.day)
+    }
+    fn approve(&mut self, key: u8, plan: Plan, day: u32) -> &'static str {
+        let spec = &PROGRAMS[usize::from(key)];
+        self.plans.insert(key, plan);
+        self.record(
+            day,
+            format!("市長核准　{}　預計需要 {} 個工作日", spec.name, spec.days),
+        );
+        spec.name
+    }
+
+    /// T504 L107023. A street programme that the mayor starts on its own.
+    pub(crate) fn launch(&mut self, key: u8, t: &mut Town, s: &Stats) -> Option<&'static str> {
+        let spec = &PROGRAMS[usize::from(key)];
+        if self.plans.contains_key(&key) || !t.sandbox && t.cash < spec.fee {
+            return None;
+        }
+        let road = streets::Rollout::new(key, t, s, &self.junctions)?;
+        if !t.sandbox {
+            t.cash -= spec.fee;
+        }
+        let plan = Plan {
+            auto: true,
+            ..self.plan(key, [0, 1], Some(road), t, s)
+        };
+        let name = self.approve(key, plan, t.day);
+        self.sync(t);
+        Some(name)
     }
 
     pub(super) fn advance_plans(&mut self, t: &Town, s: &Stats, admin: u32) {
@@ -313,6 +378,16 @@ impl Council {
         }
         for text in messages {
             self.record(t.day, text);
+        }
+        // T504 L107030. The mayor takes back what its review rejects.
+        let failed: Vec<_> = self
+            .plans
+            .iter()
+            .filter(|(_, p)| p.auto && p.verdict == 3)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in failed {
+            self.decide(key, 2, t.day);
         }
     }
 

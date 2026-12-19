@@ -283,6 +283,12 @@ pub enum Action {
     Reserve(i32),
     Pace(i32),
     Step,
+    Mandate,
+    Priority,
+    Approve,
+    Decline,
+    /// One of the four services, and the change in tenths.
+    Funding(u8, i8),
     Loan,
     Repay,
     Tax(i32),
@@ -749,6 +755,35 @@ impl Game {
             Err(e) => self.error(e),
         }
     }
+    /// T793's mayor runs every mapped town. The player's reserve only binds
+    /// the mayor once it is raised above the default.
+    fn mayor_day(&mut self, survey: &crate::sim::ClosingSurvey) {
+        let s = &mut self.state;
+        let floor = if self.reserve > 250 { self.reserve } else { 0 };
+        crate::sim::mayor::day(&mut s.town, survey, &mut s.council, &mut s.life, floor);
+        if let Some(text) = s.town.mayor.digest(s.town.day) {
+            s.history.insert(0, text);
+            s.history.truncate(40);
+        }
+    }
+    /// One day under the mayor, whatever the switch and the interval say.
+    /// Undo takes it back.
+    fn mayor_trial(&mut self) {
+        let before = self.state.clone();
+        let terms = (self.mayor, self.pace);
+        (self.mayor, self.pace) = (true, 1);
+        self.day();
+        (self.mayor, self.pace) = terms;
+        let day = self.state.town.day;
+        let works = self.state.town.mayor.digest(day).is_some();
+        self.snapshot(before, format!("第 {day} 天 · 市長試行一日"));
+        self.say(if works {
+            "市長已試行一日"
+        } else {
+            "市長試行一日，沒有施工"
+        });
+    }
+    /// The classic 20×20 town keeps its own simple mayor.
     fn mayor_step(&mut self) {
         let before = self.state.town.clone();
         if let Some(i) = self.state.town.mayor() {
@@ -765,6 +800,7 @@ impl Game {
         }
     }
     fn day(&mut self) {
+        let asked = self.state.town.mayor.proposal.as_ref().map(|p| p.expires);
         self.state
             .observatory
             .begin_day(&self.state.town, &self.stats);
@@ -778,7 +814,8 @@ impl Game {
             self.state.town.commute = self.state.life.commute_penalties(&self.state.town);
         }
         let survey = self.state.town.tick_before_survey();
-        if self.mayor && self.state.town.day.is_multiple_of(self.pace) {
+        let office = self.mayor && self.state.town.day.is_multiple_of(self.pace);
+        if office && survey.is_none() {
             self.mayor_step();
         }
         self.stats = self.state.town.reported_stats();
@@ -791,12 +828,23 @@ impl Game {
         if self.state.town.n != 20 {
             let t = &mut self.state.town;
             t.access_jobs = self.state.life.labor_access(t, &self.stats);
+            // T491 L92909: people's ways are surveyed in the morning. What
+            // the mayor builds today counts from tomorrow.
+            if office && let Some(survey) = &survey {
+                self.mayor_day(survey);
+                self.stats = self.state.town.reported_stats();
+                // People on foot take the new streets at once.
+                let life = &mut self.state.life;
+                life.reroute(&self.state.town, &self.stats);
+            }
+            let t = &mut self.state.town;
             t.opportunity_scores = self.state.life.opportunity_scores(t);
             if let Some(survey) = survey {
                 t.finish_survey(
                     survey,
                     self.state.life.take_district_scores(),
                     self.state.life.district_parking(),
+                    self.state.life.take_district_places(),
                 );
                 self.state.life.apply_work_access(t);
             }
@@ -814,6 +862,15 @@ impl Game {
         self.stats.market.transport_balance = if t.sandbox { 0. } else { transport };
         self.state.council.set_riders(self.state.life.riders());
         self.state.council.tick(t, &self.stats);
+        if self.mayor && t.n != 20 {
+            crate::sim::mayor::evening(t, &mut self.state.council, &self.stats);
+            // A proposal waits in the office. Tell the player once.
+            let pending = t.mayor.proposal.as_ref();
+            if let Some(p) = pending.filter(|p| Some(p.expires) != asked) {
+                self.message = format!("市長提案：{}，請到市長辦公室決定", p.title());
+                self.expires = self.seconds + 3.;
+            }
+        }
         if let Some(info) =
             self.state
                 .awards
@@ -852,6 +909,9 @@ impl Game {
                 (self.state.elapsed_day + dt * SPEEDS[self.speed] as f32).min(7.2);
             while self.state.elapsed_day >= 0.9 {
                 self.state.elapsed_day -= 0.9;
+                // What the rescue vehicles still settle today no longer
+                // weighs on the evening, however long a frame takes.
+                self.state.town.rescue_until(0.9, &self.stats);
                 self.day();
             }
             // The paused dispatcher may reserve a vehicle. Its position
@@ -1105,7 +1165,40 @@ impl Game {
             ToggleMayor => self.mayor = !self.mayor,
             Pace(d) => self.pace = self.pace.saturating_add_signed(d).clamp(1, 30),
             Reserve(d) => self.reserve = (self.reserve + d).clamp(0, 100_000),
-            Step => self.mayor_step(),
+            Step if self.state.town.n == 20 => self.mayor_step(),
+            Step => self.mayor_trial(),
+            Mandate => {
+                let m = &mut self.state.town.mayor;
+                m.autonomy = m.autonomy.next();
+            }
+            Priority => {
+                let m = &mut self.state.town.mayor;
+                m.profile = m.profile.next();
+            }
+            Approve => {
+                let before = self.state.clone();
+                let s = &mut self.state;
+                match crate::sim::mayor::approve(&mut s.town, &self.stats, &mut s.life) {
+                    Some(note) => {
+                        let entry = format!("第 {} 天 · {note}", s.town.day);
+                        self.snapshot(before, entry);
+                        self.say(note);
+                    }
+                    None => self.error("目前沒有等待核准的提案"),
+                }
+            }
+            Decline => {
+                if crate::sim::mayor::decline(&mut self.state.town) {
+                    self.say("提案延後 90 天");
+                } else {
+                    self.error("目前沒有等待核准的提案");
+                }
+            }
+            Funding(service, step) => {
+                let s = &mut self.state;
+                s.council.fund(usize::from(service), step, &mut s.town);
+                self.refresh();
+            }
             Loan | Repay => {
                 let ok = if a == Loan {
                     self.state.town.borrow()
@@ -1235,7 +1328,10 @@ impl Game {
             pace: self.pace,
             reserve: self.reserve,
         };
-        if matches!(a, ToggleMayor | Pace(_) | Reserve(_)) {
+        if matches!(
+            a,
+            ToggleMayor | Pace(_) | Reserve(_) | Mandate | Priority | Decline
+        ) {
             self.dirty = true;
         }
     }
